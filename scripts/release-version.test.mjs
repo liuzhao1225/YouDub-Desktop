@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { parseReleaseTag, validateReleaseVersion } from './release-version.mjs'
+import { parseReleaseTag, resolveRelease, validateReleaseVersion } from './release-version.mjs'
 
 test('parseReleaseTag classifies stable and prerelease tags', () => {
   assert.deepEqual(parseReleaseTag('v0.1.4'), {
@@ -31,12 +31,20 @@ test('parseReleaseTag rejects malformed or unsupported tags', () => {
   }
 })
 
-test('validateReleaseVersion enforces base version and channel alignment', () => {
+test('resolveRelease and validateReleaseVersion enforce base version and channel alignment', () => {
   assert.equal(validateReleaseVersion('0.1.4'), '0.1.4')
+  assert.deepEqual(resolveRelease('0.1.4', 'v0.1.4', { channel: 'stable' }), {
+    tag: 'v0.1.4',
+    version: '0.1.4',
+    channel: 'stable',
+  })
+  assert.deepEqual(resolveRelease('0.1.4', 'v0.1.4-rc.1', { channel: 'prerelease' }), {
+    tag: 'v0.1.4-rc.1',
+    version: '0.1.4',
+    channel: 'prerelease',
+  })
   assert.equal(validateReleaseVersion('0.1.4', 'v0.1.4'), '0.1.4')
-  assert.equal(validateReleaseVersion('0.1.4', 'v0.1.4', { channel: 'stable' }), '0.1.4')
   assert.equal(validateReleaseVersion('0.1.4', 'v0.1.4-rc.1'), '0.1.4')
-  assert.equal(validateReleaseVersion('0.1.4', 'v0.1.4-rc.1', { channel: 'prerelease' }), '0.1.4')
 
   assert.throws(() => validateReleaseVersion('0.1.4-rc.1'), /stable major\.minor\.patch/)
   assert.throws(() => validateReleaseVersion('0.1.4', 'v0.1.5'), /must match package\.json version/)

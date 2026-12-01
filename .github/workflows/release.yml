@@ -17,8 +17,13 @@ on:
         options:
           - prerelease
           - stable
+      promote_from:
+        description: 可选（推荐用于 stable 晋升）：已验收的 Pre-release tag（如 v0.1.4-rc.1），锁定其精确提交
+        required: false
+        default: ''
+        type: string
       commit:
-        description: 可选：指定已合入 main 且已构建候选包的提交 SHA（留空则使用 tag 指向提交或 main 最新提交）
+        description: 可选：指定已合入 main 的提交 SHA（未填 promote_from 时生效，留空则用 tag 提交或 main 最新提交）
         required: false
         default: ''
         type: string
@@ -40,7 +45,6 @@ jobs:
       version: ${{ steps.release.outputs.version }}
       channel: ${{ steps.release.outputs.channel }}
       sha: ${{ steps.release.outputs.sha }}
-      tag-exists: ${{ steps.release.outputs.tag-exists }}
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
@@ -52,16 +56,34 @@ jobs:
       - name: 校验 tag、发布通道、版本和 main 来源
         id: release
         env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
           INPUT_CHANNEL: ${{ inputs.channel || '' }}
+          PROMOTE_FROM: ${{ inputs.promote_from || '' }}
           INPUT_COMMIT: ${{ inputs.commit || '' }}
         run: |
           if [ "$GITHUB_EVENT_NAME" = push ]; then
             release_sha="$(git rev-parse "refs/tags/$RELEASE_TAG^{commit}")"
             test "$release_sha" = "$GITHUB_SHA"
-            tag_exists=true
           else
-            if existing_sha="$(git rev-parse --verify --quiet "refs/tags/$RELEASE_TAG^{commit}")"; then
+            if [ -n "$PROMOTE_FROM" ]; then
+              if [ "$INPUT_CHANNEL" != "stable" ]; then
+                echo "::error::promote_from 仅可用于将已验收的 Pre-release 晋升为 stable 正式版。"
+                exit 1
+              fi
+              promote_sha="$(git rev-parse --verify "refs/tags/$PROMOTE_FROM^{commit}")"
+              gh api "repos/$GH_REPO/releases/tags/$PROMOTE_FROM" --jq '{draft, prerelease, tag_name}' > promote_release.json
+              jq -e --arg tag "$PROMOTE_FROM" '.draft == false and .prerelease == true and .tag_name == $tag' promote_release.json >/dev/null
+              if [ -n "$INPUT_COMMIT" ]; then
+                requested_sha="$(git rev-parse --verify "$INPUT_COMMIT^{commit}")"
+                if [ "$promote_sha" != "$requested_sha" ]; then
+                  echo "::error::promote_from ($PROMOTE_FROM -> $promote_sha) 与指定 commit ($requested_sha) 不一致。"
+                  exit 1
+                fi
+              fi
+              release_sha="$promote_sha"
+            elif existing_sha="$(git rev-parse --verify --quiet "refs/tags/$RELEASE_TAG^{commit}")"; then
               if [ -n "$INPUT_COMMIT" ]; then
                 requested_sha="$(git rev-parse --verify "$INPUT_COMMIT^{commit}")"
                 if [ "$existing_sha" != "$requested_sha" ]; then
@@ -70,21 +92,27 @@ jobs:
                 fi
               fi
               release_sha="$existing_sha"
-              tag_exists=true
             else
               target_ref="${INPUT_COMMIT:-origin/main}"
               release_sha="$(git rev-parse --verify "$target_ref^{commit}")"
-              tag_exists=false
+            fi
+            if existing_sha="$(git rev-parse --verify --quiet "refs/tags/$RELEASE_TAG^{commit}")"; then
+              if [ "$existing_sha" != "$release_sha" ]; then
+                echo "::error::Tag $RELEASE_TAG 已指向 $existing_sha，与目标提交 $release_sha 不一致。"
+                exit 1
+              fi
             fi
           fi
           git checkout --detach "$release_sha"
           git merge-base --is-ancestor "$release_sha" origin/main
           parsed="$(node --input-type=module -e '
-            import { appVersion, parseReleaseTag, validateReleaseVersion } from "./scripts/release-version.mjs"
+            import { appVersion, resolveRelease } from "./scripts/release-version.mjs"
             const tag = process.env.RELEASE_TAG
             const channel = process.env.INPUT_CHANNEL || undefined
-            validateReleaseVersion(appVersion, tag, channel ? { channel } : {})
-            const info = parseReleaseTag(tag)
+            const info = resolveRelease(appVersion, tag, channel ? { channel } : {})
+            if (process.env.PROMOTE_FROM) {
+              resolveRelease(appVersion, process.env.PROMOTE_FROM, { channel: "prerelease" })
+            }
             console.log(`${info.version} ${info.channel}`)
           ')"
           read -r version channel <<< "$parsed"
@@ -96,7 +124,6 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "channel=$channel" >> "$GITHUB_OUTPUT"
           echo "sha=$release_sha" >> "$GITHUB_OUTPUT"
-          echo "tag-exists=$tag_exists" >> "$GITHUB_OUTPUT"
 
   quality:
     needs: validate
@@ -240,30 +267,67 @@ jobs:
           RELEASE_VERSION: ${{ needs.validate.outputs.version }}
           RELEASE_CHANNEL: ${{ needs.validate.outputs.channel }}
           RELEASE_SHA: ${{ needs.validate.outputs.sha }}
-          TAG_EXISTS: ${{ needs.validate.outputs.tag-exists }}
         working-directory: release
         run: |
+          resolve_remote_tag_commit() {
+            local http_code obj_type obj_sha
+            http_code="$(curl -sS -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+              -o tag_ref.json -w "%{http_code}" "https://api.github.com/repos/$GH_REPO/git/ref/tags/$RELEASE_TAG")"
+            if [ "$http_code" = "404" ]; then
+              return 1
+            fi
+            if [ "$http_code" != "200" ]; then
+              cat tag_ref.json >&2
+              exit 1
+            fi
+            obj_type="$(jq -r '.object.type' tag_ref.json)"
+            obj_sha="$(jq -r '.object.sha' tag_ref.json)"
+            while [ "$obj_type" = "tag" ]; do
+              gh api "repos/$GH_REPO/git/tags/$obj_sha" > tag_obj.json
+              obj_type="$(jq -r '.object.type' tag_obj.json)"
+              obj_sha="$(jq -r '.object.sha' tag_obj.json)"
+            done
+            if [ "$obj_type" != "commit" ] || [ -z "$obj_sha" ]; then
+              echo "::error::Tag $RELEASE_TAG 未指向有效 commit。"
+              exit 1
+            fi
+            printf '%s\n' "$obj_sha"
+          }
+
+          verify_or_create_remote_tag() {
+            local remote_sha
+            if remote_sha="$(resolve_remote_tag_commit)"; then
+              if [ "$remote_sha" != "$RELEASE_SHA" ]; then
+                echo "::error::远端 tag $RELEASE_TAG 指向 $remote_sha，与已签名构建提交 $RELEASE_SHA 不一致。"
+                exit 1
+              fi
+              return 0
+            fi
+            gh api -X POST "repos/$GH_REPO/git/refs" \
+              -f ref="refs/tags/$RELEASE_TAG" \
+              -f sha="$RELEASE_SHA" >/dev/null
+            remote_sha="$(resolve_remote_tag_commit)"
+            test "$remote_sha" = "$RELEASE_SHA"
+          }
+
           version="$RELEASE_VERSION"
           for suffix in macOS-arm64.dmg macOS-arm64.zip windows-x64.zip windows-x64-Setup.exe; do
             sha256sum --check "YouDub-$version-$suffix.sha256"
           done
 
-          tag_args=(--verify-tag)
-          if [ "$TAG_EXISTS" != "true" ]; then
-            tag_args=(--target "$RELEASE_SHA")
-          fi
+          verify_or_create_remote_tag
 
           if [ "$RELEASE_CHANNEL" = "prerelease" ]; then
             {
               echo "> 先行测试版（Pre-release），构建自 \`main\` 提交 \`${RELEASE_SHA:0:12}\`。本版本仅供社区实机验证，不会触发正式版自动更新。"
               echo ""
               if [ -f "../docs/releases/v$version.md" ]; then
-                grep -v "/releases/download/v$version/" "../docs/releases/v$version.md" || true
+                awk -v needle="/releases/download/v$version/" 'index($0, needle) == 0' "../docs/releases/v$version.md"
                 echo ""
               fi
               echo "[Windows x64 安装程序](https://github.com/$GH_REPO/releases/download/$RELEASE_TAG/YouDub-$version-windows-x64-Setup.exe) · [Windows x64 ZIP](https://github.com/$GH_REPO/releases/download/$RELEASE_TAG/YouDub-$version-windows-x64.zip) · [macOS Apple Silicon DMG](https://github.com/$GH_REPO/releases/download/$RELEASE_TAG/YouDub-$version-macOS-arm64.dmg)"
             } > notes.md
-            gh release create "$RELEASE_TAG" "${tag_args[@]}" --draft --prerelease --latest=false \
+            gh release create "$RELEASE_TAG" --verify-tag --draft --prerelease --latest=false \
               --title "YouDub $RELEASE_TAG (Pre-release)" --notes-file notes.md \
               "./YouDub-$version-macOS-arm64.dmg" "./YouDub-$version-macOS-arm64.dmg.sha256" \
               "./YouDub-$version-macOS-arm64.zip" "./YouDub-$version-macOS-arm64.zip.sha256" \
@@ -272,9 +336,16 @@ jobs:
             mkdir downloaded
             gh release download "$RELEASE_TAG" --dir downloaded --pattern 'YouDub-*'
             (cd downloaded && sha256sum --check ./*.sha256)
+            test "$(resolve_remote_tag_commit)" = "$RELEASE_SHA"
             gh release edit "$RELEASE_TAG" --draft=false --prerelease --latest=false
-            latest_tag="$(gh api "repos/$GH_REPO/releases/latest" --jq .tag_name 2>/dev/null || true)"
-            test "$latest_tag" != "$RELEASE_TAG"
+            latest_code="$(curl -sS -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+              -o latest.json -w "%{http_code}" "https://api.github.com/repos/$GH_REPO/releases/latest")"
+            if [ "$latest_code" = "200" ]; then
+              test "$(jq -r '.tag_name' latest.json)" != "$RELEASE_TAG"
+            elif [ "$latest_code" != "404" ]; then
+              cat latest.json >&2
+              exit 1
+            fi
             exit 0
           fi
 
@@ -287,7 +358,7 @@ jobs:
           node ../scripts/desktop-update-feed.mjs verify . "$version" darwin
           node ../scripts/desktop-update-feed.mjs verify . "$version" win32
           cp "../docs/releases/$RELEASE_TAG.md" notes.md
-          gh release create "$RELEASE_TAG" "${tag_args[@]}" --draft --latest=false \
+          gh release create "$RELEASE_TAG" --verify-tag --draft --latest=false \
             --title "YouDub $RELEASE_TAG" --notes-file notes.md \
             ./YouDub-*.dmg ./YouDub-*.dmg.sha256 ./YouDub-*.zip ./YouDub-*.zip.sha256 \
             ./YouDub-*.exe ./YouDub-*.exe.sha256 ./latest*.yml ./latest*.yml.sha256
@@ -297,6 +368,7 @@ jobs:
           (cd downloaded && sha256sum --check ./*.sha256)
           node ../scripts/desktop-update-feed.mjs verify downloaded "$version" darwin
           node ../scripts/desktop-update-feed.mjs verify downloaded "$version" win32
+          test "$(resolve_remote_tag_commit)" = "$RELEASE_SHA"
           gh release edit "$RELEASE_TAG" --draft=false --prerelease=false --latest
           test "$(gh api "repos/$GH_REPO/releases/latest" --jq .tag_name)" = "$RELEASE_TAG"
           for feed in latest.yml latest-mac.yml; do

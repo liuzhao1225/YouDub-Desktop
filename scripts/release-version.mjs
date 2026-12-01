@@ -19,25 +19,33 @@ export function parseReleaseTag(tag) {
   )
 }
 
-export function validateReleaseVersion(version, tag, options = {}) {
+export function resolveRelease(version, tag, options = {}) {
   if (typeof version !== 'string' || !STABLE_VERSION_RE.test(version)) {
     throw new Error('Application version must be a stable major.minor.patch version.')
   }
+  const parsed = parseReleaseTag(tag)
+  if (parsed.version !== version) {
+    throw new Error(`Release tag "${tag}" must match package.json version "${version}".`)
+  }
+  if (options.channel !== undefined) {
+    if (options.channel !== 'stable' && options.channel !== 'prerelease') {
+      throw new Error(`Unsupported release channel "${options.channel}".`)
+    }
+    if (parsed.channel !== options.channel) {
+      throw new Error(
+        `Release tag "${tag}" belongs to channel "${parsed.channel}", not "${options.channel}".`,
+      )
+    }
+  }
+  return parsed
+}
+
+export function validateReleaseVersion(version, tag, options = {}) {
   if (tag !== undefined) {
-    const parsed = parseReleaseTag(tag)
-    if (parsed.version !== version) {
-      throw new Error(`Release tag "${tag}" must match package.json version "${version}".`)
-    }
-    if (options.channel !== undefined) {
-      if (options.channel !== 'stable' && options.channel !== 'prerelease') {
-        throw new Error(`Unsupported release channel "${options.channel}".`)
-      }
-      if (parsed.channel !== options.channel) {
-        throw new Error(
-          `Release tag "${tag}" belongs to channel "${parsed.channel}", not "${options.channel}".`,
-        )
-      }
-    }
+    return resolveRelease(version, tag, options).version
+  }
+  if (typeof version !== 'string' || !STABLE_VERSION_RE.test(version)) {
+    throw new Error('Application version must be a stable major.minor.patch version.')
   }
   return version
 }
