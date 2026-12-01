@@ -101,6 +101,24 @@ describe('TaskErrorAlert and taskErrorSummary', () => {
       <SettingsActionContext.Provider value={openSettings}>
         <LanguageProvider>
           <TaskErrorAlert
+            error={{
+              code: 'STAGE_FAILED',
+              message:
+                'DownloadError: SABR-only streaming experiment for the current session. YouTube may have enabled the SABR-only streaming experiment for your account.',
+            }}
+            navigate={navigate}
+          />
+        </LanguageProvider>
+      </SettingsActionContext.Provider>,
+    )
+    expect(screen.getByText('未能解析到可下载的视频格式')).toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: '前往更新 yt-dlp' }))
+    expect(navigate).toHaveBeenLastCalledWith('/resources')
+
+    rerender(
+      <SettingsActionContext.Provider value={openSettings}>
+        <LanguageProvider>
+          <TaskErrorAlert
             error={{ code: 'DOWNLOAD_NETWORK_ERROR', message: 'Unable to download webpage: timed out' }}
             navigate={navigate}
           />

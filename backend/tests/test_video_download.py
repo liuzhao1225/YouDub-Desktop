@@ -296,6 +296,16 @@ def test_download_options_populate_js_runtimes_and_cookiefile(tmp_path, monkeypa
             "DOWNLOAD_NO_FORMATS",
         ),
         (
+            "ERROR: [youtube] jNQXAC9IVRw: YouTube may have enabled the SABR-only streaming experiment for your account.",
+            False,
+            "DOWNLOAD_NO_FORMATS",
+        ),
+        (
+            "ERROR: [youtube] jNQXAC9IVRw: Only images are available for download.",
+            False,
+            "DOWNLOAD_NO_FORMATS",
+        ),
+        (
             "ERROR: [youtube] aaaaaaaaaaa: Video unavailable",
             False,
             "VIDEO_UNAVAILABLE",
@@ -347,3 +357,81 @@ def test_download_classifies_yt_dlp_errors_and_preserves_raw_message(
         )
     assert exc_info.value.code == expected_code
     assert raw_error in exc_info.value.message
+
+
+@pytest.mark.parametrize(
+    ("with_cookies", "expected_clients"),
+    [
+        (False, ["android_vr", "tv_embedded", "web_safari"]),
+        (True, ["tv_embedded", "web_safari", "web"]),
+    ],
+)
+def test_youtube_sabr_error_retries_with_fallback_player_client(
+    tmp_path, monkeypatch, with_cookies, expected_clients
+):
+    cookie_path = None
+    if with_cookies:
+        cookie_path = tmp_path / "cookies.txt"
+        cookie_path.write_text("# Netscape HTTP Cookie File\n", encoding="utf-8")
+
+    seen_options: list[dict] = []
+
+    class SabrFallbackDownloader:
+        def __init__(self, options):
+            self.options = options
+            seen_options.append(options)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            pass
+
+        def extract_info(self, *_args, **_kwargs):
+            if len(seen_options) == 1:
+                (tmp_path / "source.mp4.part").write_bytes(b"partial")
+                raise yt_dlp.utils.DownloadError(
+                    "ERROR: [youtube] jNQXAC9IVRw: SABR-only streaming experiment for the current session"
+                )
+            assert not (tmp_path / "source.mp4.part").exists()
+            (tmp_path / "source.mp4").write_bytes(b"recovered-video")
+            return {"title": "Recovered", "duration": 12}
+
+        def prepare_filename(self, _info):
+            return str(tmp_path / "source.mp4")
+
+    monkeypatch.setattr(yt_dlp, "YoutubeDL", SabrFallbackDownloader)
+    path, meta = download_video(
+        "https://youtu.be/jNQXAC9IVRw",
+        tmp_path,
+        cookiefile=str(cookie_path) if cookie_path else None,
+    )
+    assert len(seen_options) == 2
+    assert "extractor_args" not in seen_options[0]
+    assert seen_options[1]["extractor_args"] == {"youtube": {"player_client": expected_clients}}
+    assert path.read_bytes() == b"recovered-video"
+    assert meta["title"] == "Recovered"
+
+
+def test_non_youtube_format_error_does_not_trigger_youtube_fallback(tmp_path, monkeypatch):
+    attempts = 0
+
+    class FailingBilibiliDownloader:
+        def __init__(self, _options):
+            nonlocal attempts
+            attempts += 1
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            pass
+
+        def extract_info(self, *_args, **_kwargs):
+            raise yt_dlp.utils.DownloadError("ERROR: No video formats found!")
+
+    monkeypatch.setattr(yt_dlp, "YoutubeDL", FailingBilibiliDownloader)
+    with pytest.raises(AppError) as exc_info:
+        download_video("https://www.bilibili.com/video/BV1xx411c7mD/", tmp_path)
+    assert attempts == 1
+    assert exc_info.value.code == "DOWNLOAD_NO_FORMATS"

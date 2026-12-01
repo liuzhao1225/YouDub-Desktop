@@ -32,6 +32,37 @@ _YOUTUBE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{6,32}$")
 _THUMBNAIL_SUFFIXES = {".jpg", ".jpeg", ".png", ".webp"}
 _TEMP_SUFFIXES = {".part", ".ytdl", ".temp"}
 _BILIBILI_VIDEO_RE = re.compile(r"^/video/((?:BV[A-Za-z0-9]+|av\d+))/?$", re.IGNORECASE)
+_SABR_OR_FORMAT_TOKENS = (
+    "sabr-only",
+    "sabr streaming",
+    "po token",
+    "only images are available",
+    "no video formats found",
+    "requested format is not available",
+    "n challenge solving failed",
+    "signature extraction failed",
+)
+
+
+def _is_youtube_url(url: str) -> bool:
+    host = (urllib.parse.urlsplit(url).hostname or "").lower().rstrip(".")
+    return host == "youtu.be" or host == "youtube.com" or host.endswith(".youtube.com")
+
+
+def _youtube_fallback_clients(*, has_cookies: bool) -> list[str]:
+    """Choose yt-dlp fallback player clients that avoid YouTube SABR-only web experiments."""
+    return ["tv_embedded", "web_safari", "web"] if has_cookies else ["android_vr", "tv_embedded", "web_safari"]
+
+
+def _is_sabr_or_format_error(exc: Exception) -> bool:
+    msg = (str(exc) or "").lower()
+    return any(token in msg for token in _SABR_OR_FORMAT_TOKENS)
+
+
+def _cleanup_partial_downloads(work_dir: Path) -> None:
+    for item in list(work_dir.iterdir()):
+        if item.is_file() and (item.name.startswith("source.") or item.name in {"cover.jpg", "cover.jpg.temp"}):
+            item.unlink(missing_ok=True)
 
 
 def _check_public_host(hostname: str) -> None:
@@ -182,15 +213,7 @@ def _classify_download_error(exc: Exception, *, has_cookies: bool) -> AppError |
     ):
         expired = has_cookies or "cookies are no longer valid" in msg or "cookies have been rotated" in msg
         return AppError(422, "YOUTUBE_COOKIES_EXPIRED" if expired else "YOUTUBE_COOKIES_REQUIRED", raw_msg)
-    if any(
-        token in msg
-        for token in (
-            "no video formats found",
-            "requested format is not available",
-            "n challenge solving failed",
-            "signature extraction failed",
-        )
-    ):
+    if any(token in msg for token in _SABR_OR_FORMAT_TOKENS):
         return AppError(502, "DOWNLOAD_NO_FORMATS", raw_msg)
     if any(
         token in msg
@@ -389,8 +412,8 @@ def _download_media(
         options["js_runtimes"] = js_runtimes
     has_cookiefile = bool(options.get("cookiefile"))
 
-    try:
-        with yt_dlp.YoutubeDL(options) as ydl:
+    def _run_download(ydl_options: dict[str, Any]) -> tuple[Path, dict[str, Any]]:
+        with yt_dlp.YoutubeDL(ydl_options) as ydl:
             info = ydl.extract_info(target_url, download=True)
             if not isinstance(info, dict):
                 raise ApiError(502, "UNSUPPORTED_MEDIA", "Live streams or empty responses are not supported.", stage="download")
@@ -420,11 +443,25 @@ def _download_media(
                 if cover is not None:
                     meta["coverPath"] = str(cover)
             return downloaded_path, meta
+
+    try:
+        try:
+            return _run_download(options)
+        except yt_dlp.utils.DownloadError as first_exc:
+            if not (_is_youtube_url(target_url) and _is_sabr_or_format_error(first_exc)):
+                raise
+            _cancel_guard()
+            _cleanup_partial_downloads(work_dir)
+            fallback_options = {
+                **options,
+                "extractor_args": {"youtube": {"player_client": _youtube_fallback_clients(has_cookies=has_cookiefile)}},
+            }
+            if progress is not None:
+                progress(None, f"Retrying source {media_type} download with fallback client")
+            return _run_download(fallback_options)
     except BaseException as exc:
         # Never leave half-downloaded files when aborted or rejected cleanly.
-        for item in list(work_dir.iterdir()):
-            if item.is_file() and (item.name.startswith("source.") or item.name in {"cover.jpg", "cover.jpg.temp"}):
-                item.unlink(missing_ok=True)
+        _cleanup_partial_downloads(work_dir)
         if isinstance(exc, yt_dlp.utils.RejectedVideoReached):
             raise AppError(422, "UNSUPPORTED_MEDIA", str(exc) or "Live streams are not supported.") from exc
         if isinstance(exc, yt_dlp.utils.DownloadError):

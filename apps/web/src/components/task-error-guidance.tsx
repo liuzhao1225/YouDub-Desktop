@@ -35,7 +35,7 @@ const COOKIE_ROTATED_RE = /cookies are no longer valid|cookies have been rotated
 const COOKIE_REQUIRED_RE =
   /sign in to confirm you|not a bot|use --cookies|confirm your age|login required|members-only/i
 const NO_FORMATS_RE =
-  /no video formats found|requested format is not available|n challenge solving failed|signature extraction failed/i
+  /sabr(?:-only|\s+streaming)|po\s*token|only images are available|no video formats found|requested format is not available|n challenge solving failed|signature extraction failed/i
 const VIDEO_UNAVAILABLE_RE =
   /video(?: is)? unavailable|private video|this video is private|this video has been removed|no longer available|not available in your country|not made this video available|geo-restricted|account associated with this video has been terminated/i
 const DOWNLOAD_NETWORK_RE =
