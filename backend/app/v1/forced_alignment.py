@@ -39,6 +39,9 @@ def _letters(text: str) -> str:
 
 def word_cues(parts: list[str], words: object, start_ms: int, end_ms: int) -> list[tuple[int, int, str]]:
     """Map unchanged display text onto measured word boundaries, never split a word."""
+    duration = end_ms - start_ms
+    if duration <= 0:
+        raise _invalid("Dubbed audio utterance must have positive duration.")
     if not isinstance(words, list) or not words:
         raise _invalid("Qwen returned no aligned words.")
     normalized, timed, cursor = "", [], 0
@@ -51,7 +54,6 @@ def word_cues(parts: list[str], words: object, start_ms: int, end_ms: int) -> li
             raise _invalid("Qwen returned an invalid word timestamp.")
         begin, end = [round(value * 1000) for value in values]
         letters = _letters(word["text"])
-        duration = end_ms - start_ms
         if not letters or begin < previous_end or end < begin or end > duration + TIMESTAMP_GRID_MS:
             raise _invalid("Qwen word timing lies outside the complete dubbed audio or is not monotonic.")
         # A final predicted 80 ms class can straddle the audio endpoint. Map
@@ -78,7 +80,11 @@ def word_cues(parts: list[str], words: object, start_ms: int, end_ms: int) -> li
         word_start, pending = word_end, ""
     if pending:
         if not cues:
-            raise _invalid("Qwen returned no positive-duration subtitle interval.")
+            # All aligned words matched the complete text and were monotonic
+            # within Qwen's 80 ms timestamp grid, but collapsed to one grid
+            # point (common on short utterances). Display the complete
+            # utterance across its measured dubbed audio span.
+            return [(start_ms, end_ms, pending)]
         begin, end, text = cues[-1]
         cues[-1] = (begin, start_ms + timed[-1][3], text + pending)
     return cues

@@ -101,6 +101,23 @@ def test_final_timestamp_class_mapped_to_zero_duration_keeps_its_text():
     assert json.dumps(words) == original
 
 
+@pytest.mark.parametrize("parts,words,start_ms,end_ms,expected", [
+    (["好。"], [word("好", 0.0, 0.0)], 1000, 1240, [(1000, 1240, "好。")]),
+    (["hello"], [word("hello", 0.5, 0.5)], 1000, 2000, [(1000, 2000, "hello")]),
+    (["甲，", "乙。"], [word("甲", 0.08, 0.08), word("乙", 0.08, 0.08)], 2000, 2400, [(2000, 2400, "甲，乙。")]),
+    (["对。"], [word("对", 0.24, 0.24)], 500, 700, [(500, 700, "对。")]),
+])
+def test_all_zero_duration_valid_words_fallback_to_measured_utterance_span(parts, words, start_ms, end_ms, expected):
+    original = json.dumps(words, ensure_ascii=False)
+
+    cues = forced_alignment.word_cues(parts, words, start_ms, end_ms)
+
+    assert cues == expected
+    assert json.dumps(words, ensure_ascii=False) == original
+    segment = Segment(id="short", start_ms=start_ms, end_ms=end_ms, text="".join(parts))
+    export._validate_prepared_cues(cues, [(segment, "".join(parts))], end_ms)
+
+
 @pytest.mark.parametrize("words", [
     None,
     [],
@@ -113,12 +130,18 @@ def test_final_timestamp_class_mapped_to_zero_duration_keeps_its_text():
     [word("hello", 0, float("inf"))],
     [word("hello", False, 0.5)],
     [word("hello", "0", 0.5)],
-    [word("hello", 0.5, 0.5)],
     [word("hel", 0.1, 0.6), word("lo", 0.4, 0.8)],
 ])
 def test_unusable_alignment_fails_explicitly_instead_of_estimating_cues(words):
     with pytest.raises(ApiError) as error:
         forced_alignment.word_cues(["hello"], words, 1000, 2000)
+    assert error.value.content["error"]["code"] == "INVALID_PROVIDER_RESULT"
+    assert error.value.content["error"]["stage"] == "export"
+
+
+def test_non_positive_utterance_span_is_rejected():
+    with pytest.raises(ApiError) as error:
+        forced_alignment.word_cues(["hello"], [word("hello", 0.0, 0.0)], 1000, 1000)
     assert error.value.content["error"]["code"] == "INVALID_PROVIDER_RESULT"
     assert error.value.content["error"]["stage"] == "export"
 
