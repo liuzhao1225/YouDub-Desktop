@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import builtins
 import json
+import os
 import subprocess
 import sys
 from dataclasses import replace
@@ -350,7 +352,7 @@ def test_child_loads_local_model_once_and_calls_generate_once_per_exact_text(con
     assert loaded == [((str(tts.model_directory().resolve()),), {
         "local_files_only": True, "load_denoiser": False, "optimize": False, "device": "cpu",
     })]
-    assert generated == [{"text": clip["text"], "reference_wav_path": clip["reference_path"],
+    assert generated == [{"text": clip["text"], "max_len": 1024,
                           "prompt_wav_path": clip["reference_path"], "prompt_text": clip["reference_text"],
                           "normalize": False, "denoise": False, "retry_badcase": False} for clip in clips]
     assert all(sf.info(clip["output_path"]).samplerate == 48000 for clip in clips)
@@ -374,6 +376,220 @@ def test_child_preserves_ffmpeg_dll_error_before_importing_model(context, monkey
     assert not any(Path(clip["output_path"]).exists() for clip in clips)
 
 
+@pytest.fixture
+def small_audio_vae():
+    module = pytest.importorskip("voxcpm.modules.audiovae.audio_vae_v2")
+    return module.AudioVAE(module.AudioVAEConfig(
+        encoder_dim=4, encoder_rates=[2], decoder_dim=16, decoder_rates=[3, 2], latent_dim=4,
+    )).eval()
+
+
+def test_chunked_vae_matches_full_decode_across_boundaries_and_between_clips(small_audio_vae):
+    import torch
+
+    vae = small_audio_vae
+    rng = torch.Generator().manual_seed(211)
+    latent = torch.randn(1, 4, 137, generator=rng)
+    next_clip = latent[..., 5:75]
+    rate = torch.tensor([16000])
+    with torch.inference_mode():
+        expected = vae.decode(latent, rate)
+        expected_next = vae.decode(next_clip)
+        sizes = []
+        vae.decoder.register_forward_pre_hook(lambda _, args: sizes.append(args[0].shape[-1]))
+        tts_process._configure_audio_vae(SimpleNamespace(audio_vae=vae))
+        actual = vae.decode(latent, rate)
+        actual_next = vae.decode(next_clip)
+        # A caller that already opened a stream owns its chunk sizes and state.
+        with vae.streaming_decode() as stream:
+            native = torch.cat([stream.decode_chunk(next_clip[..., :66]), stream.decode_chunk(next_clip[..., 66:])], -1)
+    assert sizes == [64, 64, 9, 64, 6, 66, 4]
+    # Compare all samples, including the prompt warm-up prefix that VoxCPM trims later.
+    torch.testing.assert_close(actual, expected, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(actual_next, expected_next, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(native, expected_next, atol=1e-5, rtol=1e-5)
+
+
+def test_offloaded_vae_routes_reference_to_cpu(small_audio_vae):
+    import torch
+
+    vae = small_audio_vae
+    audio = torch.linspace(-0.5, 0.5, 128).reshape(1, -1)
+    device = "cuda" if torch.cuda.is_available() else "mps" if torch.backends.mps.is_available() else "cpu"
+    # Exercise the transfer boundary on CPU-only CI as well.
+    source = audio.to(device) if device != "cpu" else SimpleNamespace(cpu=lambda: audio)
+    with torch.inference_mode():
+        expected = vae.encode(audio, 16000)
+        vae.to(device)
+        tts_process._configure_audio_vae(SimpleNamespace(audio_vae=vae))
+        actual = vae.encode(source, 16000)
+    assert next(vae.encoder.parameters()).device.type == actual.device.type == "cpu"
+    assert next(vae.decoder.parameters()).device.type == device
+    torch.testing.assert_close(actual, expected)
+
+
+@pytest.mark.parametrize(("platform", "cuda_override", "alloc_override", "expected"), [
+    ("win32", None, None, "max_split_size_mb:128"),
+    ("linux", None, None, "expandable_segments:True"),
+    ("linux", "backend:cudaMallocAsync", None, "backend:cudaMallocAsync"),
+    ("linux", None, "expandable_segments:True", None),
+    ("darwin", None, None, None),
+])
+def test_allocator_is_configured_before_model_import(context, monkeypatch, platform, cuda_override, alloc_override, expected):
+    from backend.app import config
+
+    _, args = child_request(context)
+    monkeypatch.setattr(sys, "platform", platform)
+    monkeypatch.setattr(config, "configure_windows_ffmpeg_dll_directory", lambda: None)
+    monkeypatch.delenv("PYTORCH_CUDA_ALLOC_CONF", raising=False)
+    monkeypatch.delenv("PYTORCH_ALLOC_CONF", raising=False)
+    if cuda_override:
+        monkeypatch.setenv("PYTORCH_CUDA_ALLOC_CONF", cuda_override)
+    if alloc_override:
+        monkeypatch.setenv("PYTORCH_ALLOC_CONF", alloc_override)
+    original_import = builtins.__import__
+    observed = []
+
+    def observe_import(name, *args, **kwargs):
+        if name in {"torch", "voxcpm"}:
+            observed.append(os.getenv("PYTORCH_CUDA_ALLOC_CONF"))
+            raise ImportError(name)
+        return original_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", observe_import)
+    assert tts_process.main(args) == 1
+    assert observed == [expected]
+
+
+@pytest.mark.parametrize("device", ["cuda:0", "mps"])
+def test_cleanup_after_each_clip_including_failure(context, monkeypatch, capsys, device):
+    calls = []
+    accelerator = SimpleNamespace(is_available=lambda: True, empty_cache=lambda: calls.append("empty_cache"))
+    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(
+        cuda=accelerator, mps=accelerator, backends=SimpleNamespace(mps=accelerator)))
+    monkeypatch.setattr(tts_process.gc, "collect", lambda: calls.append("collect"))
+    clips, args = child_request(context)
+
+    def generate(**kwargs):
+        calls.append("generate")
+        if kwargs["text"] == clips[1]["text"]:
+            raise RuntimeError("out of memory while allocating 64 MiB")
+        return np.zeros(100)
+
+    model = SimpleNamespace(tts_model=SimpleNamespace(sample_rate=48000, device=device), generate=generate)
+    monkeypatch.setitem(sys.modules, "voxcpm", SimpleNamespace(VoxCPM=SimpleNamespace(from_pretrained=lambda *a, **k: model)))
+    assert tts_process.main(args) == 1
+    assert calls == ["generate", "collect", "empty_cache"] * 2
+    captured = capsys.readouterr()
+    error = json.loads(captured.err.splitlines()[-1])
+    assert error["code"] == "INVALID_PROVIDER_RESULT"
+    assert "2/2 (segment_id=1)" in error["message"]
+    assert "RuntimeError: out of memory while allocating 64 MiB" in error["message"]
+    assert "Free GPU memory" in error["message"]
+    assert [json.loads(line)["event"] for line in captured.out.splitlines()] == ["loaded", "clip"]
+
+
+def test_sticky_cuda_cleanup_error_preserves_terminal_stderr_json(context, monkeypatch, capsys):
+    def broken_empty_cache():
+        raise RuntimeError("CUDA error: device-side assert triggered")
+
+    accelerator = SimpleNamespace(is_available=lambda: True, empty_cache=broken_empty_cache)
+    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(
+        cuda=accelerator, mps=accelerator, backends=SimpleNamespace(mps=accelerator)))
+    monkeypatch.setattr(tts_process.gc, "collect", lambda: None)
+    _, args = child_request(context)
+
+    def generate(**kwargs):
+        raise RuntimeError("CUDA error: illegal memory access")
+
+    model = SimpleNamespace(tts_model=SimpleNamespace(sample_rate=48000, device="cuda:0"), generate=generate)
+    monkeypatch.setitem(sys.modules, "voxcpm", SimpleNamespace(VoxCPM=SimpleNamespace(from_pretrained=lambda *a, **k: model)))
+    assert tts_process.main(args) == 1
+    captured = capsys.readouterr()
+    error = json.loads(captured.err.splitlines()[-1])
+    assert error["code"] == "INVALID_PROVIDER_RESULT"
+    assert "1/2 (segment_id=0)" in error["message"]
+    assert "RuntimeError: CUDA error: illegal memory access" in error["message"]
+
+
+def test_chunked_vae_restores_state_after_mid_decode_exception(small_audio_vae):
+    import torch
+
+    vae = small_audio_vae
+    latent = torch.randn(1, 4, 80, generator=torch.Generator().manual_seed(7))
+    with torch.inference_mode():
+        expected = vae.decode(latent)
+        tts_process._configure_audio_vae(SimpleNamespace(audio_vae=vae))
+        hook_calls = 0
+
+        def fail_second_chunk(_, _args):
+            nonlocal hook_calls
+            hook_calls += 1
+            if hook_calls == 2:
+                raise RuntimeError("simulated decode failure")
+
+        handle = vae.decoder.register_forward_pre_hook(fail_second_chunk)
+        try:
+            with pytest.raises(RuntimeError, match="simulated decode failure"):
+                vae.decode(latent)
+        finally:
+            handle.remove()
+        recovered = vae.decode(latent)
+    torch.testing.assert_close(recovered, expected, atol=1e-5, rtol=1e-5)
+
+
+def test_long_reference_uses_bounded_audio_only_and_preserves_source(context):
+    clips, _ = child_request(context)
+    clip = clips[0]
+    source = np.linspace(-0.5, 0.5, 20 * 16000, dtype=np.float32)
+    sf.write(clip["reference_path"], source, 16000, subtype="FLOAT")
+    paths = []
+
+    def generate(**kwargs):
+        assert "prompt_text" not in kwargs and "prompt_wav_path" not in kwargs
+        paths.append(Path(kwargs["reference_wav_path"]))
+        excerpt, rate = sf.read(paths[-1], dtype="float32")
+        assert rate == 16000
+        np.testing.assert_array_equal(excerpt, source[:15 * rate])
+        assert kwargs["text"] == clip["text"] and kwargs["max_len"] == 1024
+        return np.zeros(100)
+
+    tts_process._generate_clip(SimpleNamespace(generate=generate), clip, 48000)
+    assert sf.info(clip["reference_path"]).frames == len(source)
+    assert len(paths) == 1 and not paths[0].exists()
+
+
+def test_rerun_regenerates_and_replaces_only_after_complete_write(context, monkeypatch):
+    clips, _ = child_request(context)
+    clip = clips[0]
+    output = Path(clip["output_path"])
+    texts = []
+
+    def generate(**kwargs):
+        texts.append(kwargs["text"])
+        return np.full(10, len(texts) / 4)
+
+    model = SimpleNamespace(generate=generate)
+    original_text = clip["text"]
+    tts_process._generate_clip(model, clip, 48000)
+    previous = output.read_bytes()
+    clip["text"] = "Edited translation."
+
+    def interrupted_write(path, *args, **kwargs):
+        Path(path).write_bytes(b"partial")
+        raise OSError("write interrupted")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sf, "write", interrupted_write)
+        with pytest.raises(OSError, match="write interrupted"):
+            tts_process._generate_clip(model, clip, 48000)
+    assert output.read_bytes() == previous
+    assert not list(output.parent.glob(".voxcpm-*"))
+    tts_process._generate_clip(model, clip, 48000)
+    assert texts == [original_text, clip["text"], clip["text"]]
+    np.testing.assert_array_equal(sf.read(output)[0], np.full(10, 0.75))
+
+
 @pytest.mark.parametrize("reference_text", [None, "", " \n", 12])
 def test_child_rejects_missing_reference_transcript_before_model_loading(context, monkeypatch, capsys, reference_text):
     loaded = []
@@ -389,17 +605,19 @@ def test_child_rejects_missing_reference_transcript_before_model_loading(context
     assert not any(Path(clip["output_path"]).exists() for clip in clips)
 
 
-def test_child_missing_model_package_is_explicit(context, monkeypatch, capsys):
+@pytest.mark.parametrize("package", ["voxcpm", "soundfile"])
+def test_child_missing_model_package_is_explicit(context, monkeypatch, capsys, package):
     monkeypatch.setenv("HF_HUB_OFFLINE", "0")
     monkeypatch.setenv("TRANSFORMERS_OFFLINE", "0")
-    monkeypatch.setitem(sys.modules, "voxcpm", None)
+    monkeypatch.setitem(sys.modules, package, None)
     clips, arguments = child_request(context)
     assert tts_process.main(arguments) == 1
     assert json.loads(capsys.readouterr().err.strip().splitlines()[-1])["code"] == "MODEL_NOT_READY"
     assert not any(Path(clip["output_path"]).exists() for clip in clips)
 
 
-@pytest.mark.parametrize("waveform", [np.array([]), np.array([float("nan")]), np.array([1.1]), np.zeros((2, 100))])
+@pytest.mark.parametrize("waveform", [np.array([]), np.array([float("nan")]), np.array([float("inf")]),
+                                     np.array([1.1]), np.array([-128], dtype=np.int8), np.zeros((2, 100))])
 def test_child_invalid_model_output_is_not_retried(context, monkeypatch, capsys, waveform):
     monkeypatch.setenv("HF_HUB_OFFLINE", "0")
     monkeypatch.setenv("TRANSFORMERS_OFFLINE", "0")

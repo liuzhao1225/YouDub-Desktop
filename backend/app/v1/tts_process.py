@@ -3,11 +3,109 @@
 from __future__ import annotations
 
 import argparse
+import gc
 import json
 import os
 import sys
 import traceback
+from contextlib import contextmanager
 from pathlib import Path
+from tempfile import TemporaryDirectory
+
+
+_DECODE_FRAMES = 64
+_REFERENCE_SECONDS = 15
+# VoxCPM2 generates 6.25 patches per second and also applies its own text-length limit.
+_MAX_GENERATION_PATCHES = 1024
+
+
+def _configure_audio_vae(tts_model) -> None:
+    vae = getattr(tts_model, "audio_vae", None)
+    if vae is None:
+        return
+    import torch
+
+    # VoxCPM sends the padded reference to its LM device and immediately copies
+    # the encoded result to CPU. Keep the fp32 encoder and its activations on CPU.
+    vae.encoder.cpu()
+    encode = vae.encode
+
+    def encode_reference(audio_data, sample_rate):
+        return encode(audio_data.cpu(), sample_rate)
+
+    vae.encode = encode_reference
+    decode = vae.decode
+    native_stream = vae.streaming_decode
+
+    @contextmanager
+    def streaming_decode():
+        # 2.0.3 patches causal convolutions in place. Its decode_chunk calls
+        # vae.decode, so keep the native method inside an active stream.
+        with native_stream() as decoder:
+            vae.decode = decode
+            try:
+                yield decoder
+            finally:
+                vae.decode = decode_waveform
+
+    def decode_waveform(z, sr_cond=None):
+        if z.shape[-1] <= _DECODE_FRAMES:
+            return decode(z, sr_cond).cpu()
+        with streaming_decode():
+            chunks = [decode(chunk, sr_cond).cpu() for chunk in z.split(_DECODE_FRAMES, dim=-1)]
+        return torch.cat(chunks, dim=-1)
+
+    vae.decode = decode_waveform
+    vae.streaming_decode = streaming_decode
+
+
+def _release_clip_memory(device: str) -> None:
+    gc.collect()
+    torch = sys.modules.get("torch")
+    if torch is None:
+        return
+    backend = device.partition(":")[0]
+    if backend == "cuda" and torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    elif backend == "mps" and torch.backends.mps.is_available():
+        torch.mps.empty_cache()
+
+
+def _generate_clip(model, clip: dict, sample_rate: int) -> None:
+    import numpy as np
+    import soundfile as sf
+
+    output = Path(clip["output_path"])
+    with TemporaryDirectory(prefix=".voxcpm-", dir=output.parent) as scratch:
+        with sf.SoundFile(clip["reference_path"]) as reference:
+            limit = _REFERENCE_SECONDS * reference.samplerate
+            if reference.frames <= limit:
+                prompt = {"prompt_wav_path": clip["reference_path"], "prompt_text": clip["reference_text"]}
+            else:
+                # An excerpt no longer matches the complete transcript. Use VoxCPM2's
+                # isolated voice-cloning mode and read only the bounded excerpt.
+                excerpt = Path(scratch) / "reference.wav"
+                sf.write(excerpt, reference.read(limit, dtype="float32"), reference.samplerate, subtype="FLOAT")
+                prompt = {"reference_wav_path": str(excerpt)}
+        waveform = np.asarray(model.generate(
+            text=clip["text"], **prompt, max_len=_MAX_GENERATION_PATCHES,
+            normalize=False, denoise=False, retry_badcase=False,
+        ))
+        if (waveform.ndim != 1 or waveform.size == 0 or not np.isfinite(waveform).all()
+                or waveform.min() < -1 or waveform.max() > 1):
+            raise ValueError("VoxCPM2 returned an empty or invalid mono waveform")
+        staged = Path(scratch) / "clip.wav"
+        sf.write(staged, waveform, sample_rate, format="WAV", subtype="PCM_16")
+        os.replace(staged, output)
+
+
+def _exception_detail(exc: Exception, device: str) -> str:
+    detail = " ".join(str(exc).split())[:400]
+    hint = ""
+    if ((device.startswith("cuda") or device == "mps")
+            and (type(exc).__name__ == "OutOfMemoryError" or "out of memory" in detail.lower())):
+        hint = " Free GPU memory or select the CPU device."
+    return f"{type(exc).__name__}: {detail}{hint}"
 
 
 def _fail(code: str, message: str) -> int:
@@ -52,9 +150,12 @@ def main(argv: list[str] | None = None) -> int:
     sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
     from backend.app.config import configure_windows_ffmpeg_dll_directory
     configure_windows_ffmpeg_dll_directory()
+    if sys.platform in ("win32", "linux") and not os.environ.get("PYTORCH_ALLOC_CONF"):
+        allocator = "max_split_size_mb:128" if sys.platform == "win32" else "expandable_segments:True"
+        os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", allocator)
     try:
-        import numpy as np
-        import soundfile as sf
+        # Check WAV I/O before loading model weights or emitting a ready event.
+        import soundfile  # noqa: F401
         from voxcpm import VoxCPM
     except ImportError:
         return _fail("MODEL_NOT_READY", "Install VoxCPM2 and its audio dependencies in the backend environment.")
@@ -62,32 +163,38 @@ def main(argv: list[str] | None = None) -> int:
         model = VoxCPM.from_pretrained(
             str(model_path), local_files_only=True, load_denoiser=False, optimize=False, device=options.device,
         )
+        _configure_audio_vae(model.tts_model)
         sample_rate = model.tts_model.sample_rate
         if type(sample_rate) is not int or sample_rate <= 0:
             raise ValueError("Invalid model output sample rate")
     except Exception as exc:
         traceback.print_exc()
-        return _fail("MODEL_NOT_READY", f"The local VoxCPM2 model could not be loaded ({type(exc).__name__}).")
+        return _fail("MODEL_NOT_READY", f"The local VoxCPM2 model could not be loaded. {_exception_detail(exc, options.device)}")
     device_name = str(getattr(getattr(model, "tts_model", None), "device", None) or options.device)
     print(json.dumps({"event": "loaded", "device": device_name, "total": len(clips)}), flush=True)
-    try:
-        for index, clip in enumerate(clips, start=1):
-            waveform = np.asarray(model.generate(
-                text=clip["text"], reference_wav_path=clip["reference_path"],
-                prompt_wav_path=clip["reference_path"], prompt_text=clip["reference_text"],
-                normalize=False, denoise=False, retry_badcase=False,
-            ))
-            if (waveform.ndim != 1 or waveform.size == 0 or not np.isfinite(waveform).all()
-                    or np.max(np.abs(waveform)) > 1):
-                raise ValueError("VoxCPM2 returned an empty or invalid mono waveform")
-            sf.write(clip["output_path"], waveform, sample_rate, format="WAV", subtype="PCM_16")
-            print(
-                json.dumps({"event": "clip", "done": index, "total": len(clips), "segment_id": clip["segment_id"]}),
-                flush=True,
+    for index, clip in enumerate(clips, start=1):
+        failure: str | None = None
+        try:
+            _generate_clip(model, clip, sample_rate)
+        except Exception as exc:
+            traceback.print_exc()
+            failure = (
+                f"VoxCPM2 clip {index}/{len(clips)} (segment_id={clip['segment_id']}) failed. "
+                f"{_exception_detail(exc, device_name)}"
             )
-    except Exception as exc:
-        traceback.print_exc()
-        return _fail("INVALID_PROVIDER_RESULT", f"VoxCPM2 speech generation failed ({type(exc).__name__}).")
+        if failure is not None:
+            # Release device memory before printing the terminal stderr JSON line
+            # so a sticky CUDA error or finalizer warning never clobbers the IPC payload.
+            try:
+                _release_clip_memory(device_name)
+            except Exception:
+                traceback.print_exc()
+            return _fail("INVALID_PROVIDER_RESULT", failure)
+        _release_clip_memory(device_name)
+        print(
+            json.dumps({"event": "clip", "done": index, "total": len(clips), "segment_id": clip["segment_id"]}),
+            flush=True,
+        )
     return 0
 
 
