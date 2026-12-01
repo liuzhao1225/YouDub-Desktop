@@ -426,8 +426,15 @@ def test_child_uses_local_path_and_selected_device_language_without_downloading(
     monkeypatch.setitem(sys.modules, "whisper", SimpleNamespace(load_model=load_model))
     assert asr_process.main(child_arguments(context, device=device, language=language)) == 0
     assert calls[0] == ("load", str((asr.model_directory() / "small.pt").resolve()), {"device": device})
-    assert calls[1][2] == {"language": None if language == "auto" else language, "task": "transcribe",
-                           "fp16": device.startswith("cuda:"), "word_timestamps": True, "verbose": False}
+    assert calls[1][2] == {
+        "language": None if language == "auto" else language,
+        "task": "transcribe",
+        "fp16": device.startswith("cuda:"),
+        "word_timestamps": True,
+        "condition_on_previous_text": False,
+        "hallucination_silence_threshold": 2.0,
+        "verbose": False,
+    }
     assert json.loads((context.work_dir.parent / "child.json").read_text()) == raw_result
 
 

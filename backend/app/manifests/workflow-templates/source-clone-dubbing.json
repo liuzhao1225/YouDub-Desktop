@@ -24,7 +24,7 @@
       "id": "recognize",
       "type": "youdub.transcribe",
       "typeVersion": "1.0.0",
-      "provider": { "id": "whisper", "model": "tiny", "device": "auto" },
+      "provider": { "id": "whisper", "model": "large-v3-turbo", "device": "auto" },
       "config": { "sourceLanguage": "auto" },
       "autoContinue": true
     },

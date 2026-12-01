@@ -18,6 +18,8 @@ import httpx
 from .errors import AppError
 from .settings import LLMProviderConfig, provider_requires_api_key
 
+_COMPLETION_TIMEOUT = 180.0
+
 PRESETS: dict[str, dict[str, Any]] = {
     "deepseek": {
         "id": "deepseek",
@@ -156,13 +158,13 @@ def _build_client(
     base_url: str,
     *,
     proxy_url: str = "",
-    timeout: float = 60.0,
+    timeout: float = _COMPLETION_TIMEOUT,
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> httpx.AsyncClient:
     effective_proxy = None if (not proxy_url.strip() or _is_loopback_url(base_url)) else proxy_url.strip()
     return httpx.AsyncClient(
         proxy=effective_proxy,
-        timeout=httpx.Timeout(timeout),
+        timeout=httpx.Timeout(connect=20.0, read=timeout, write=30.0, pool=20.0),
         trust_env=False,
         transport=transport,
     )
@@ -237,6 +239,7 @@ async def complete_chat(
     json_mode: bool = False,
     max_tokens: int | None = None,
     proxy_url: str = "",
+    timeout: float = _COMPLETION_TIMEOUT,
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> str:
     """Execute one chat completion across OpenAI, Anthropic, or Gemini protocols."""
@@ -247,7 +250,7 @@ async def complete_chat(
     if requires_key and not api_key.strip():
         raise AppError(422, "PROVIDER_NOT_CONFIGURED", f"API key is missing for provider {provider.name}.")
 
-    async with _build_client(provider.base_url, proxy_url=proxy_url, transport=transport) as client:
+    async with _build_client(provider.base_url, proxy_url=proxy_url, timeout=timeout, transport=transport) as client:
         if provider.protocol == "openai":
             base = _normalize_openai_base(provider.base_url)
             headers = {"Content-Type": "application/json"}
@@ -403,6 +406,7 @@ async def probe_connection(
         system="You are a connectivity check. Reply briefly.",
         messages=[{"role": "user", "content": "Reply with OK."}],
         max_tokens=16,
+        timeout=30.0,
         proxy_url=proxy_url,
         transport=transport,
     )
@@ -446,6 +450,7 @@ async def translate_transcript(
     model: str | None = None,
     max_completion_tokens: int | None = None,
     proxy_url: str = "",
+    timeout: float = _COMPLETION_TIMEOUT,
     on_progress: Callable[[float | None, str], None] | None = None,
     on_log: Callable[[str], None] | None = None,
     check_cancel: Callable[[], None] | None = None,
@@ -514,6 +519,7 @@ async def translate_transcript(
                         model=chosen_model,
                         json_mode=True,
                         max_tokens=max_completion_tokens,
+                        timeout=timeout,
                         proxy_url=proxy_url,
                         transport=transport,
                     )

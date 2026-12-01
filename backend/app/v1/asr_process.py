@@ -54,6 +54,8 @@ def main(argv: list[str] | None = None) -> int:
             task="transcribe",
             fp16=options.device.startswith("cuda:"),
             word_timestamps=True,
+            condition_on_previous_text=False,
+            hallucination_silence_threshold=2.0,
             verbose=False,
             **({"initial_prompt": options.initial_prompt} if options.initial_prompt else {}),
         )

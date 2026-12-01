@@ -3,11 +3,19 @@
 from __future__ import annotations
 
 import re
+from bisect import bisect_left
 from typing import Any
 
 import sentencex
 
 from .errors import AppError
+
+_MAX_DURATION_MS = 25_000
+_CJK_MAX_CHARS = 220
+_MAX_CHARS = 350
+_MIN_PAUSE_MS = 350
+_BREAK_PUNCTUATION = tuple(",，;；:：、—–…。.?？!！")
+_CLOSING_PUNCTUATION = "\"'”’」』》）】)]"
 
 _SRT_TIMESTAMP_RE = re.compile(
     r"^(\d{2,}):(\d{2}):(\d{2})[,.](\d{3})\s*-->\s*(\d{2,}):(\d{2}):(\d{2})[,.](\d{3})(?:\s.*)?$"
@@ -28,136 +36,154 @@ def _strip_ws(text: str) -> str:
     return "".join(text.split())
 
 
-def resegment_whisper(raw_text: str, transcript: dict[str, Any]) -> dict[str, Any]:
-    """Re-group Whisper word timestamps into sentencex sentences (#196).
+def _bounds(words: list[dict[str, Any]]) -> tuple[int, int]:
+    return min(w["start_ms"] for w in words), max(w["end_ms"] for w in words)
 
-    Invariants preserved:
-    - No timed word is ever split across sentence boundaries.
-    - Zero-duration buckets (start_ms == end_ms) are merged into their nearest neighbor.
-    - Segment intervals remain strictly positive (end_ms > start_ms) and non-overlapping.
-    - When timed words are unavailable or empty, the original transcript is returned intact.
-    """
+
+def _split_long_bucket(words: list[dict[str, Any]], max_chars: int) -> list[list[dict[str, Any]]]:
+    chunks = []
+    start = 0
+    while start < len(words):
+        low, high = words[start]["start_ms"], words[start]["end_ms"]
+        chars = 0
+        stop = start
+        while stop < len(words):
+            word = words[stop]
+            low, high = min(low, word["start_ms"]), max(high, word["end_ms"])
+            chars += word["size"]
+            if stop > start and (high - low > _MAX_DURATION_MS or chars > max_chars):
+                break
+            stop += 1
+
+        if stop < len(words):
+            # Prefer the last clause ending in the latter half of the fitting
+            # window. Otherwise choose its longest pause, breaking ties late.
+            middle = start + (stop - start + 1) // 2
+            cut = next((i for i in range(stop, middle - 1, -1)
+                        if words[i - 1]["text"].rstrip().rstrip(_CLOSING_PUNCTUATION).endswith(_BREAK_PUNCTUATION)), None)
+            if cut is None:
+                gap, i = max((words[i]["start_ms"] - words[i - 1]["end_ms"], i)
+                             for i in range(start + 1, stop + 1))
+                cut = i if gap >= _MIN_PAUSE_MS else stop
+            stop = cut
+        chunks.append(words[start:stop])
+        start = stop
+    return chunks
+
+
+def _merge_zero_duration(buckets: list[list[dict[str, Any]]], max_chars: int) -> None:
+    i = 0
+    while i < len(buckets):
+        start, end = _bounds(buckets[i])
+        if start == end:
+            neighbors = []
+            for j in (i - 1, i + 1):
+                if 0 <= j < len(buckets):
+                    low, high = _bounds(buckets[j])
+                    chars = sum(w["size"] for w in buckets[i]) + sum(w["size"] for w in buckets[j])
+                    if max(end, high) - min(start, low) <= _MAX_DURATION_MS and chars <= max_chars:
+                        gap = abs(start - high) if j < i else abs(low - end)
+                        neighbors.append((gap, j))
+            if neighbors:
+                _, nearest = min(neighbors)
+                i = min(i, nearest)
+                buckets[i].extend(buckets.pop(i + 1))
+                continue
+            # Neither neighbor fits. Materialization gives this cue one millisecond.
+        i += 1
+
+
+def resegment_whisper(raw_text: str, transcript: dict[str, Any]) -> dict[str, Any]:
+    """Group timed words into sentences and bound long cues without cutting a word."""
     segments = transcript.get("segments")
-    if not isinstance(segments, list) or not segments or not raw_text or not raw_text.strip():
+    if not isinstance(segments, list) or not segments:
         return transcript
 
-    all_words: list[dict[str, Any]] = []
+    lang = _normalize_sentencex_lang(transcript.get("detected_language"))
+    cjk = lang in {"zh", "ja", "ko"}
+    max_chars = _CJK_MAX_CHARS if cjk else _MAX_CHARS
+    source_buckets = []
+    original_word_timings_valid = True
     for seg in segments:
         words = seg.get("words") if isinstance(seg, dict) else None
         if not isinstance(words, list) or not words:
             return transcript
-        speaker_id = seg.get("speaker_id")
+        bucket = []
+        leading_space = ""
         for word in words:
             text = word.get("text")
             start_ms = word.get("start_ms")
             end_ms = word.get("end_ms")
             if not isinstance(text, str) or type(start_ms) is not int or type(end_ms) is not int:
                 return transcript
-            compact = _strip_ws(text)
-            if not compact:
-                if all_words:
-                    all_words[-1] = {
-                        **all_words[-1],
-                        "text": all_words[-1]["text"] + text,
-                    }
+            if not 0 <= start_ms <= end_ms:
+                original_word_timings_valid = False
+            if not text.strip():
+                if bucket:
+                    bucket[-1]["text"] += text
+                    if not cjk:
+                        bucket[-1]["size"] += len(text)
+                else:
+                    leading_space += text
                 continue
-            all_words.append(
-                {
-                    "text": text,
-                    "compact": compact,
-                    "start_ms": max(0, start_ms),
-                    "end_ms": max(start_ms, end_ms),
-                    "speaker_id": speaker_id,
-                }
-            )
+            text = leading_space + text
+            leading_space = ""
+            bucket.append({
+                "text": text,
+                "size": len(_strip_ws(text)) if cjk else len(text),
+                "start_ms": max(0, start_ms),
+                "end_ms": max(0, start_ms, end_ms),
+                "speaker_id": seg.get("speaker_id"),
+            })
+        if not bucket:
+            return transcript
+        source_buckets.append(bucket)
 
-    if not all_words:
-        return transcript
-
-    words_compact = "".join(word["compact"] for word in all_words)
+    all_words = [w for bucket in source_buckets for w in bucket]
     raw_compact = _strip_ws(raw_text)
-    if words_compact != raw_compact:
-        # Whisper sometimes normalizes punctuation between segment.text and words;
-        # avoid corrupting timestamps when the non-whitespace character streams diverge.
-        return transcript
+    word_stream = _strip_ws("".join(w["text"] for w in all_words))
+    buckets = source_buckets
+    if raw_compact == word_stream:
+        sentences = [_strip_ws(item) for item in sentencex.segment(lang, raw_text) if item.strip()]
+        if len(sentences) > 1:
+            # A sentence boundary inside a timed word snaps to the end of that word.
+            word_ends = []
+            offset = 0
+            for word in all_words:
+                offset += len(_strip_ws(word["text"]))
+                word_ends.append(offset)
+            buckets = []
+            start = offset = 0
+            for sentence in sentences[:-1]:
+                offset += len(sentence)
+                stop = bisect_left(word_ends, offset) + 1
+                if start < stop <= len(all_words):
+                    buckets.append(all_words[start:stop])
+                    start = stop
+            if start < len(all_words):
+                buckets.append(all_words[start:])
 
-    lang = _normalize_sentencex_lang(transcript.get("detected_language"))
-    sentences = [item for item in sentencex.segment(lang, raw_text) if _strip_ws(item)]
-    if len(sentences) <= 1:
-        return transcript
-
-    # Compute cumulative non-whitespace char bounds per word and per sentence.
-    word_ends: list[int] = []
-    cursor = 0
-    for word in all_words:
-        cursor += len(word["compact"])
-        word_ends.append(cursor)
-
-    buckets: list[list[dict[str, Any]]] = []
-    word_idx = 0
-    target_chars = 0
-    for sentence in sentences:
-        target_chars += len(_strip_ws(sentence))
-        bucket: list[dict[str, Any]] = []
-        while word_idx < len(all_words):
-            word = all_words[word_idx]
-            word_end = word_ends[word_idx]
-            bucket.append(word)
-            word_idx += 1
-            if word_end >= target_chars:
-                break
-        if bucket:
-            buckets.append(bucket)
-
-    while word_idx < len(all_words):
-        if buckets:
-            buckets[-1].append(all_words[word_idx])
-        else:
-            buckets.append([all_words[word_idx]])
-        word_idx += 1
-
-    if not buckets:
-        return transcript
-
-    # Materialize timing bounds for each bucket and merge zero-duration segments
-    # into their nearest temporal neighbor.
-    def _bounds(bucket: list[dict[str, Any]]) -> tuple[int, int]:
-        return min(w["start_ms"] for w in bucket), max(w["end_ms"] for w in bucket)
-
-    i = 0
-    while i < len(buckets) and len(buckets) > 1:
-        start_ms, end_ms = _bounds(buckets[i])
-        if end_ms <= start_ms:
-            if i == 0:
-                buckets[1] = buckets[0] + buckets[1]
-                buckets.pop(0)
-                continue
-            if i == len(buckets) - 1:
-                buckets[i - 1] = buckets[i - 1] + buckets[i]
-                buckets.pop(i)
-                i -= 1
-                continue
-            _, prev_end = _bounds(buckets[i - 1])
-            next_start, _ = _bounds(buckets[i + 1])
-            gap_before = abs(start_ms - prev_end)
-            gap_after = abs(next_start - end_ms)
-            if gap_before <= gap_after:
-                buckets[i - 1] = buckets[i - 1] + buckets[i]
-                buckets.pop(i)
-                i -= 1
-            else:
-                buckets[i + 1] = buckets[i] + buckets[i + 1]
-                buckets.pop(i)
-            continue
-        i += 1
+    chunks = [chunk for bucket in buckets for chunk in _split_long_bucket(bucket, max_chars)]
+    if buckets is source_buckets and len(chunks) == len(segments) and original_word_timings_valid:
+        # Preserve existing cue bounds and IDs when no resegmentation is needed.
+        if all(
+            seg["start_ms"] >= 0
+            and 0 < seg["end_ms"] - seg["start_ms"] <= _MAX_DURATION_MS
+            and (i == 0 or segments[i - 1]["end_ms"] <= seg["start_ms"])
+            and len(seg["words"]) == len(chunks[i])
+            and seg["text"] == "".join(w["text"] for w in chunks[i])
+            for i, seg in enumerate(segments)
+        ):
+            return transcript
+    buckets = chunks
+    _merge_zero_duration(buckets, max_chars)
 
     rebuilt: list[dict[str, Any]] = []
     prev_end = 0
     for index, bucket in enumerate(buckets, start=1):
-        start_ms = max(prev_end, min(w["start_ms"] for w in bucket))
-        end_ms = max(start_ms, max(w["end_ms"] for w in bucket))
-        if end_ms <= start_ms:
-            end_ms = start_ms + 1
+        start_ms, end_ms = _bounds(bucket)
+        start_ms = max(prev_end, start_ms)
+        end_ms = max(start_ms + 1, end_ms)
         prev_end = end_ms
 
         speakers = [w["speaker_id"] for w in bucket if w.get("speaker_id")]

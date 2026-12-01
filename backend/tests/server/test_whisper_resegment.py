@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+
 from backend.app.server.whisper_resegment import parse_srt_transcript, resegment_whisper
 from backend.app.v1 import asr
 from backend.app.v1.segments import Transcript
@@ -86,6 +88,83 @@ def test_resegment_real_issue_184_fixtures():
         validated = Transcript.model_validate(resegmented)
         assert len(validated.segments) >= 1
         assert all(seg.end_ms > seg.start_ms for seg in validated.segments)
+
+
+def _segment(words, segment_id="segment-000001"):
+    return {
+        "id": segment_id,
+        "start_ms": words[0]["start_ms"],
+        "end_ms": words[-1]["end_ms"],
+        "text": "".join(w["text"] for w in words),
+        "words": words,
+        "speaker_id": "spk-1",
+    }
+
+
+@pytest.mark.parametrize("raw_form", ["unpunctuated", "different_punctuation", "two_sentences"])
+def test_resegment_long_whisper_output_preserves_every_timed_word(raw_form):
+    words = [
+        {"text": " Repetition", "start_ms": 500 + i * 1000, "end_ms": 1500 + i * 1000}
+        for i in range(1000)
+    ]
+    intro = _segment([{"text": "Intro.", "start_ms": 0, "end_ms": 500}])
+    long_segment = _segment(words, "segment-000002")
+    segments = {
+        "unpunctuated": [long_segment],
+        "different_punctuation": [intro, long_segment],
+        "two_sentences": [_segment(intro["words"] + words)],
+    }[raw_form]
+    raw_text = "".join(s["text"] for s in segments)
+    if raw_form == "different_punctuation":
+        raw_text = raw_text.replace("Intro.", "Intro,")
+    result = resegment_whisper(raw_text, {"detected_language": "en", "segments": segments})
+    cues = Transcript.model_validate(result).segments
+    assert len(cues) > len(segments)
+    if raw_form != "unpunctuated":
+        assert cues[0].text == "Intro."
+    assert all(0 < cue.end_ms - cue.start_ms <= 25_000 and len(cue.text) <= 350 for cue in cues)
+    assert all(a.end_ms <= b.start_ms for a, b in zip(cues, cues[1:]))
+    assert all(cue.speaker_id == "spk-1" and cue.text == "".join(w.text for w in cue.words) for cue in cues)
+    assert [w.model_dump() for cue in cues for w in cue.words] == [w for seg in segments for w in seg["words"]]
+
+
+@pytest.mark.parametrize(("use_comma", "first_count"), [(True, 18), (False, 12)])
+def test_resegment_prefers_clause_then_longest_pause(use_comma, first_count):
+    words = [
+        {"text": " word," if use_comma and i == 17 else " word",
+         "start_ms": i * 1000, "end_ms": i * 1000 + {11: 300, 21: 500}.get(i, 1000)}
+        for i in range(32)
+    ]
+    segment = _segment(words)
+    cues = Transcript.model_validate(resegment_whisper(
+        segment["text"], {"detected_language": "en", "segments": [segment]},
+    )).segments
+    assert [len(cue.words) for cue in cues] == [first_count, len(words) - first_count]
+
+
+@pytest.mark.parametrize(("lang", "token", "limit"), [("zh-CN", " 字", 220), ("en", "a ", 350)])
+def test_resegment_fast_speech_at_character_limit(lang, token, limit):
+    words = [{"text": token, "start_ms": i, "end_ms": i + 1} for i in range(500)]
+    segment = _segment(words)
+    cues = Transcript.model_validate(resegment_whisper(
+        segment["text"], {"detected_language": lang, "segments": [segment]},
+    )).segments
+    assert "".join(cue.text for cue in cues) == segment["text"]
+    lengths = [len(cue.text.replace(" ", "") if lang == "zh-CN" else cue.text) for cue in cues]
+    assert lengths[0] == limit and max(lengths) == limit
+
+
+def test_resegment_keeps_single_overlong_word_and_bounds_zero_duration_tail():
+    words = [
+        {"text": "unalterable", "start_ms": 0, "end_ms": 30_000},
+        {"text": " end", "start_ms": 30_000, "end_ms": 30_000},
+    ]
+    segment = _segment(words)
+    cues = Transcript.model_validate(resegment_whisper(
+        segment["text"], {"detected_language": "en", "segments": [segment]},
+    )).segments
+    assert [(cue.start_ms, cue.end_ms) for cue in cues] == [(0, 30_000), (30_000, 30_001)]
+    assert [w.model_dump() for cue in cues for w in cue.words] == words
 
 
 def test_parse_srt_transcript():

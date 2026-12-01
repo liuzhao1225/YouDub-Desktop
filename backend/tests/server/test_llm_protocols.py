@@ -26,6 +26,9 @@ async def test_test_connection_and_discover_models_all_protocols(protocol, url_p
     seen_requests: list[tuple[str, str, dict, dict | None]] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
+        assert request.extensions["timeout"] == {
+            "connect": 20.0, "read": 20.0 if request.method == "GET" else 30.0, "write": 30.0, "pool": 20.0,
+        }
         body = json.loads(request.content.decode()) if request.content else None
         seen_requests.append((request.method, str(request.url), dict(request.headers), body))
         if request.method == "GET":
@@ -61,10 +64,14 @@ async def test_test_connection_and_discover_models_all_protocols(protocol, url_p
 
 
 @pytest.mark.anyio
-async def test_translate_rolling_context_and_checkpoint_resume(tmp_path):
+@pytest.mark.parametrize("timeout_options", [{}, {"timeout": 75.0}])
+async def test_translate_rolling_context_and_checkpoint_resume(tmp_path, timeout_options):
     calls: list[dict] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
+        assert request.extensions["timeout"] == {
+            "connect": 20.0, "read": timeout_options.get("timeout", 180.0), "write": 30.0, "pool": 20.0,
+        }
         payload = json.loads(request.content.decode())
         calls.append(payload)
         user_msg = json.loads(payload["messages"][-1]["content"])
@@ -103,6 +110,7 @@ async def test_translate_rolling_context_and_checkpoint_resume(tmp_path):
         api_key="sk-test",
         checkpoint_root=tmp_path,
         transport=transport,
+        **timeout_options,
     )
     assert result == {
         "source_language": "en",
