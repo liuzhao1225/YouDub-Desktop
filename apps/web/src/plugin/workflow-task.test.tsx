@@ -6,6 +6,7 @@ import { StudioDraftStore } from '@/runtime/studio-draft'
 import { LanguageProvider } from '@/test/language-provider'
 import { type NodeTypeDefinition, type SlotMap, type TaskNodeDetail, type TaskStatus, type TaskView } from './sdk'
 import { TaskNodePage as TaskNodePageView, TaskWorkflowPanel as TaskWorkflowPanelView, TranscriptNodeDetails, TranslationNodeDetails } from './builtin/workflow-task'
+import { detectSegmentAnomalies, splitTextByPunctuation, splitTranscriptSegment } from './builtin/transcript-utils'
 
 import { bindTestComponent } from './test-bindings'
 const TaskNodePage = bindTestComponent(TaskNodePageView, ['request', 'navigate', 'blockNavigation', 'useQuery', 'useSlot'])
@@ -279,4 +280,61 @@ it('retains the derived task submission after leaving and ignores its late navig
   request.show()
   await userEvent.click(await screen.findByRole('button', { name: '查询创建结果' }))
   expect(request.push).toHaveBeenCalledWith('/tasks/derived')
+})
+
+it('flags overlong, repetitive, and ultra-short transcript segments, filters anomalies, and splits by punctuation', async () => {
+  const user = userEvent.setup()
+  const data = fixture('transcript')
+  const transcript = {
+    detected_language: 'en',
+    segments: [
+      { id: 'seg-1', start_ms: 0, end_ms: 2000, text: 'Normal short line' },
+      { id: 'seg-2', start_ms: 2000, end_ms: 22000, text: 'First long sentence. Second long sentence!' },
+      { id: 'seg-3', start_ms: 22000, end_ms: 24000, text: 'thank you thank you thank you thank you' },
+      { id: 'seg-4', start_ms: 24000, end_ms: 24080, text: 'Ok' },
+    ],
+  }
+  data.detail.step.outputs = { transcript }
+  data.detail.resultRevisions[0].outputs = { transcript }
+  mount(data)
+
+  await screen.findByLabelText('原文 1')
+  expect(screen.getByText('过长句')).toBeVisible()
+  expect(screen.getByText('疑似重复')).toBeVisible()
+  expect(screen.getByText('极短句')).toBeVisible()
+
+  const filterBtn = screen.getByRole('button', { name: '仅看异常 (3)' })
+  await user.click(filterBtn)
+  expect(filterBtn).toHaveAttribute('aria-pressed', 'true')
+  expect(screen.queryByLabelText('原文 1')).not.toBeInTheDocument()
+  expect(screen.getByLabelText('原文 2')).toHaveValue('First long sentence. Second long sentence!')
+
+  await user.click(screen.getByRole('button', { name: '按标点拆分 2' }))
+  expect(screen.getByRole('button', { name: '保存订正' })).toBeEnabled()
+  await user.click(filterBtn)
+  expect(screen.getByLabelText('原文 2')).toHaveValue('First long sentence.')
+  expect(screen.getByLabelText('原文 3')).toHaveValue('Second long sentence!')
+})
+
+it('preserves decimals, domains, and valid contiguous timestamps when splitting transcript segments', () => {
+  expect(splitTextByPunctuation('Use v1.2 on example.com. Then finish.')).toEqual([
+    'Use v1.2 on example.com.',
+    'Then finish.',
+  ])
+  expect(splitTextByPunctuation('售价 1,000 元，今天上线')).toEqual(['售价 1,000 元，', '今天上线'])
+  expect(detectSegmentAnomalies({ id: 'a', start_ms: 0, end_ms: 1000, text: '感谢观看感谢观看感谢观看感谢观看' })).toContain(
+    'repetitive',
+  )
+
+  const split = splitTranscriptSegment(
+    [{ id: 'seg-1', start_ms: 1000, end_ms: 5000, text: '第一句。第二句。', words: [{ text: 'x' }] }],
+    0,
+  )
+  expect(split).not.toBeNull()
+  expect(split).toHaveLength(2)
+  expect(split![0]).toMatchObject({ id: 'seg-1', start_ms: 1000, text: '第一句。', words: null })
+  expect(split![1]).toMatchObject({ id: 'seg-1-part-2', end_ms: 5000, text: '第二句。', words: null })
+  expect(split![0].end_ms).toBe(split![1].start_ms)
+  expect(split![0].end_ms).toBeGreaterThan(split![0].start_ms)
+  expect(split![1].end_ms).toBeGreaterThan(split![1].start_ms)
 })

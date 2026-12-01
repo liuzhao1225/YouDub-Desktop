@@ -768,6 +768,11 @@
     "workflow.task.cover.source.video": "来源是视频，没有可对比的原封面，仅显示翻译后的封面。",
     "workflow.task.cover.original": "原封面",
     "workflow.task.cover.translated": "翻译后封面",
-    "workflow.task.cover.prompt": "生图提示词"
+    "workflow.task.cover.prompt": "生图提示词",
+    "workflow.task.anomaly.filter": "仅看异常 ({count})",
+    "workflow.task.anomaly.overlong": "过长句",
+    "workflow.task.anomaly.repetitive": "疑似重复",
+    "workflow.task.anomaly.short": "极短句",
+    "workflow.task.split.punctuation": "按标点拆分"
   }
 }

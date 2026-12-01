@@ -768,6 +768,11 @@
     "workflow.task.cover.source.video": "入力が動画のため、比較できる元のサムネイルはありません。翻訳後のサムネイルのみ表示しています。",
     "workflow.task.cover.original": "元のサムネイル",
     "workflow.task.cover.translated": "翻訳後のサムネイル",
-    "workflow.task.cover.prompt": "使用したプロンプト"
+    "workflow.task.cover.prompt": "使用したプロンプト",
+    "workflow.task.anomaly.filter": "異常のみ表示 ({count})",
+    "workflow.task.anomaly.overlong": "長すぎる文",
+    "workflow.task.anomaly.repetitive": "繰り返しの疑い",
+    "workflow.task.anomaly.short": "極端に短い文",
+    "workflow.task.split.punctuation": "句読点で分割"
   }
 }

@@ -767,6 +767,11 @@
     "workflow.task.cover.source.video": "The source is a video, so there is no original cover to compare. Showing the translated cover only.",
     "workflow.task.cover.original": "Original cover",
     "workflow.task.cover.translated": "Translated cover",
-    "workflow.task.cover.prompt": "Prompt used"
+    "workflow.task.cover.prompt": "Prompt used",
+    "workflow.task.anomaly.filter": "Anomalies only ({count})",
+    "workflow.task.anomaly.overlong": "Too long",
+    "workflow.task.anomaly.repetitive": "Repeated text",
+    "workflow.task.anomaly.short": "Very short",
+    "workflow.task.split.punctuation": "Split by punctuation"
   }
 }

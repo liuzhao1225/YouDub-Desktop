@@ -27,6 +27,12 @@ import { TaskState, taskProgressMessage } from './task-status'
 import { NodePluginBoundary } from './workflow-settings'
 import { nodeDefinition, copyWorkflowLabels } from './workflow-utils'
 import { useUnsavedChanges } from './workflow-guard'
+import {
+  canSplitSegment,
+  detectSegmentAnomalies,
+  splitTranscriptSegment,
+  type SegmentAnomaly,
+} from './transcript-utils'
 
 type Transcript = { detected_language: string; segments: { id: string | number; start_ms: number; end_ms: number; text: string; words?: unknown; speaker_id?: string }[] }
 type Translation = { source_language: string; target_language: string; segments: { segment_id: string | number; text: string }[] }
@@ -287,20 +293,43 @@ function ConfigurationValues({ value, schema, nested = false }: { value: JsonObj
   })}</dl>
   return nested ? content : <Surface as="div" className="px-4">{content}</Surface>
 }
+const ANOMALY_LABEL_KEYS: Record<SegmentAnomaly, string> = {
+  overlong: 'workflow.task.anomaly.overlong',
+  repetitive: 'workflow.task.anomaly.repetitive',
+  short: 'workflow.task.anomaly.short',
+}
+
 function TranscriptEditor({ value, readOnly, activeTimeMs = null, onChange, onSeek }: { value: Transcript; readOnly: boolean; activeTimeMs?: number | null; onChange(value: Transcript): void; onSeek?(seconds: number, endSeconds?: number): void }) {
-  const tx = useText(), [search, setSearch] = useState('')
-  const visible = value.segments.map((segment, index) => ({ segment, index })).filter(({ segment }) => !search || segment.text.toLowerCase().includes(search.toLowerCase()))
+  const tx = useText(), [search, setSearch] = useState(''), [onlyAnomalies, setOnlyAnomalies] = useState(false)
+  const annotated = value.segments.map((segment, index) => ({
+    segment,
+    index,
+    anomalies: detectSegmentAnomalies(segment),
+  }))
+  const anomalyCount = annotated.filter((item) => item.anomalies.length > 0).length
+  const showOnlyAnomalies = onlyAnomalies && anomalyCount > 0
+  const visible = annotated.filter(({ segment, anomalies }) => {
+    if (showOnlyAnomalies && anomalies.length === 0) return false
+    return !search || segment.text.toLowerCase().includes(search.toLowerCase())
+  })
   function update(index: number, patch: Partial<Transcript['segments'][number]>) {
     onChange({ ...value, segments: value.segments.map((segment, i) => i === index ? { ...segment, ...patch, words: null } : segment) })
   }
-  return <section className="space-y-2"><div className="relative max-w-sm"><Input icon={<Search className="size-4" />} aria-label={tx("workflow.task.search.transcript")} placeholder={tx("workflow.task.search.transcript")} value={search} onChange={(event) => setSearch(event.target.value)} /></div>
+  function splitAt(index: number) {
+    const nextSegments = splitTranscriptSegment(value.segments, index)
+    if (nextSegments) onChange({ ...value, segments: nextSegments })
+  }
+  return <section className="space-y-2"><div className="flex flex-wrap items-center gap-2"><div className="relative max-w-sm flex-1 min-w-48"><Input icon={<Search className="size-4" />} aria-label={tx("workflow.task.search.transcript")} placeholder={tx("workflow.task.search.transcript")} value={search} onChange={(event) => setSearch(event.target.value)} /></div>
+    {anomalyCount > 0 && <Button type="button" size="sm" variant={showOnlyAnomalies ? 'secondary' : 'outline'} aria-pressed={showOnlyAnomalies} onClick={() => setOnlyAnomalies((current) => !current)}>{tx("workflow.task.anomaly.filter", { count: anomalyCount })}</Button>}
+    </div>
     {!visible.length && <p className="py-4 text-sm text-muted-foreground" role="status">{tx("workflow.task.no.matching.text")}</p>}
     {visible.length > 0 && <Surface as="div" className="divide-y divide-border overflow-hidden">
-    {visible.map(({ segment, index }) => {
+    {visible.map(({ segment, index, anomalies }) => {
       const playingHere = activeTimeMs !== null && activeTimeMs >= segment.start_ms && activeTimeMs <= segment.end_ms
+      const splittable = !readOnly && canSplitSegment(segment)
       return <div key={segment.id} className={cn('grid grid-cols-[auto_minmax(0,1fr)] items-start gap-x-3 gap-y-2 p-3 transition-colors @min-[720px]/page:grid-cols-[auto_auto_minmax(0,1fr)]', playingHere && 'bg-accent/35')}>
         <span className="flex h-9 min-w-[2ch] items-center justify-end text-xs tabular-nums text-muted-foreground" title={String(segment.id)}>{index + 1}</span>
-        <div className="flex min-w-0 items-center gap-2">
+        <div className="flex min-w-0 flex-wrap items-center gap-2">
           <div className="flex h-9 items-center gap-1">
             <Input className="w-20 tabular-nums" aria-label={`${tx("workflow.task.start")} ${index + 1}`} title={tx("workflow.task.start.s")} type="number" step="0.001" min="0" readOnly={readOnly} value={segment.start_ms / 1000} onChange={(event) => update(index, { start_ms: Math.round(Number(event.target.value) * 1000) })} />
             <span aria-hidden="true" className="text-xs text-subtle-foreground">—</span>
@@ -309,7 +338,13 @@ function TranscriptEditor({ value, readOnly, activeTimeMs = null, onChange, onSe
           </div>
           {onSeek && <Button size="sm" variant={playingHere ? 'secondary' : 'ghost'} aria-label={`${tx("workflow.task.locate")} ${index + 1}`} onClick={() => onSeek(segment.start_ms / 1000, segment.end_ms / 1000)}>{tx("workflow.task.locate")}</Button>}
         </div>
-        <div className="col-start-2 min-w-0 @min-[720px]/page:col-start-auto"><SegmentTextArea aria-label={`${tx("workflow.task.transcript")} ${index + 1}`} readOnly={readOnly} value={segment.text} onChange={(event) => update(index, { text: event.target.value })} /></div>
+        <div className="col-start-2 min-w-0 space-y-1.5 @min-[720px]/page:col-start-auto">
+          <SegmentTextArea aria-label={`${tx("workflow.task.transcript")} ${index + 1}`} readOnly={readOnly} value={segment.text} onChange={(event) => update(index, { text: event.target.value })} />
+          {(anomalies.length > 0 || splittable) && <div className="flex flex-wrap items-center gap-1.5">
+            {anomalies.map((kind) => <Tag key={kind} tone="warning">{tx(ANOMALY_LABEL_KEYS[kind])}</Tag>)}
+            {splittable && <Button type="button" size="sm" variant="ghost" className="h-6 px-2 text-xs text-muted-foreground hover:text-foreground" aria-label={`${tx("workflow.task.split.punctuation")} ${index + 1}`} onClick={() => splitAt(index)}>{tx("workflow.task.split.punctuation")}</Button>}
+          </div>}
+        </div>
       </div>
     })}</Surface>}
   </section>
