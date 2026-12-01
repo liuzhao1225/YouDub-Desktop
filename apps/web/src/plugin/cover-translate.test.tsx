@@ -355,7 +355,66 @@ it('opens Volcengine settings from an image authentication error', async () => {
 it.each([
   ['Preparing source cover', '正在准备原封面'],
   ['Translating cover with Volcengine Seedream', '正在用火山方舟 Seedream 翻译封面'],
+  ['Translating cover image', '正在翻译封面图片'],
   ['Finalizing translated cover', '正在整理翻译后的封面'],
 ])('localizes the persisted progress message "%s"', (message, expected) => {
   expect(taskProgressMessage(message, (key, params) => translateMessage('zh', key, params))).toBe(expected)
+})
+
+it('allows adding OpenAI and Gemini image providers, testing, saving, and deleting custom ones', async () => {
+  const user = userEvent.setup()
+  const request = vi.fn(async (path: string, init?: RequestInit) => {
+    if (path === '/api/settings') return { ui_language: 'zh', theme: 'system' }
+    if (path === '/api/llm/providers' || path === '/api/llm/presets') return { items: [] }
+    if (path === '/api/image/providers/openai-image/test' && init?.method === 'POST') {
+      return { ok: true, model: 'gpt-image-1.5', profile: 'openai-images', latencyMs: 120 }
+    }
+    if (path === '/api/image/providers/openai-image' && init?.method === 'PUT') {
+      const body = JSON.parse(String(init.body))
+      return {
+        id: 'openai-image',
+        name: body.name,
+        protocol: body.protocol,
+        preset: body.preset,
+        base_url: body.base_url,
+        default_model: body.default_model,
+        models: body.models,
+        enabled: body.enabled,
+        requiresApiKey: true,
+        hasApiKey: true,
+        apiKeyHint: 'sk-1...demo',
+        available: true,
+      } satisfies ImageProviderView
+    }
+    if (path === '/api/image/providers/openai-image' && init?.method === 'DELETE') {
+      return { deleted: true, id: 'openai-image' }
+    }
+    throw new Error(`Unexpected request: ${init?.method ?? 'GET'} ${path}`)
+  })
+  render(
+    <ThemeProvider>
+      <LanguageProvider>
+        <SettingsModal open initialTab="llm" focusSection="volcengine" onClose={vi.fn()} request={request as Request} />
+      </LanguageProvider>
+    </ThemeProvider>,
+  )
+
+  await screen.findByRole('button', { name: /火山方舟 \(Seedream\)/ })
+  await user.click(screen.getByRole('button', { name: '添加生图服务' }))
+  expect(screen.getByRole('textbox', { name: '默认模型' })).toHaveValue('gpt-image-1.5')
+  expect(screen.getByRole('button', { name: '接口协议' })).toHaveTextContent('OpenAI 兼容')
+
+  await user.type(screen.getByLabelText('API Key'), 'sk-openai-img')
+  await user.click(screen.getByRole('button', { name: '测试连接' }))
+  expect(await screen.findByText('连接成功（gpt-image-1.5 · OpenAI Images 模式，120 ms）')).toBeVisible()
+
+  await user.click(screen.getByRole('button', { name: '保存' }))
+  expect(await screen.findByText('已保存')).toBeVisible()
+  const putCall = request.mock.calls.find(([url, init]) => url === '/api/image/providers/openai-image' && init?.method === 'PUT')
+  expect(JSON.parse(String(putCall![1]!.body))).toMatchObject({ protocol: 'openai', default_model: 'gpt-image-1.5' })
+
+  await user.click(screen.getByRole('button', { name: '删除' }))
+  await waitFor(() => {
+    expect(request).toHaveBeenCalledWith('/api/image/providers/openai-image', { method: 'DELETE' })
+  })
 })

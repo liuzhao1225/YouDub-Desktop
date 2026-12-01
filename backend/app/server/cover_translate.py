@@ -1,4 +1,4 @@
-"""Translate video covers using Volcengine Ark image-editing models."""
+"""Translate video covers using Volcengine Seedream, OpenAI-compatible, or Gemini image models."""
 
 from __future__ import annotations
 
@@ -29,6 +29,41 @@ _RETRYABLE_GEN_ERRORS = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTim
 def normalize_ark_image_endpoint(base_url: str) -> str:
     base = base_url.strip().rstrip("/")
     return base if base.endswith("/images/generations") else base + "/images/generations"
+
+
+def normalize_openai_image_edit_endpoint(base_url: str) -> str:
+    base = base_url.strip().rstrip("/")
+    if base.endswith("/images/edits"):
+        return base
+    if base.endswith("/images/generations"):
+        return base[: -len("/images/generations")] + "/images/edits"
+    return base + "/images/edits"
+
+
+def normalize_gemini_image_endpoint(base_url: str, model: str) -> str:
+    base = base_url.strip().rstrip("/")
+    if not (base.endswith("/v1beta") or base.endswith("/v1")):
+        base = base + "/v1beta"
+    clean_model = model.strip()
+    if clean_model.startswith("models/"):
+        clean_model = clean_model[len("models/") :]
+    return f"{base}/models/{urllib.parse.quote(clean_model, safe='-_.')}:generateContent"
+
+
+def build_gemini_cover_payload(*, prompt: str, image_base64: str) -> dict[str, Any]:
+    return {
+        "contents": [
+            {
+                "parts": [
+                    {"text": prompt},
+                    {"inlineData": {"mimeType": "image/jpeg", "data": image_base64}},
+                ]
+            }
+        ],
+        "generationConfig": {
+            "responseModalities": ["IMAGE"],
+        },
+    }
 
 
 @dataclass(frozen=True)
@@ -170,7 +205,12 @@ def _provider_headers(provider: ImageProviderConfig, model: str, api_key: str) -
         raise AppError(422, "PROVIDER_NOT_CONFIGURED", "Image provider base URL and model must be configured.")
     if provider_requires_api_key(provider) and not api_key.strip():
         raise AppError(422, "PROVIDER_NOT_CONFIGURED", f"API key is missing for provider {provider.name}.")
-    return {"Authorization": f"Bearer {api_key.strip()}"} if api_key.strip() else {}
+    key = api_key.strip()
+    if not key:
+        return {}
+    if provider.protocol == "gemini":
+        return {"x-goog-api-key": key}
+    return {"Authorization": f"Bearer {key}"}
 
 
 def _check_response(response: httpx.Response) -> None:
@@ -195,11 +235,7 @@ def _request_error(exc: httpx.TransportError | httpx.HTTPStatusError) -> AppErro
     return AppError(502, "COVER_TRANSLATE_FAILED", message)
 
 
-async def _generate(
-    client: httpx.AsyncClient, endpoint: str, headers: dict[str, str], payload: dict[str, Any],
-) -> tuple[str, str]:
-    response = await client.post(endpoint, headers=headers, json=payload)
-    _check_response(response)
+def _parse_openai_like_image_response(response: httpx.Response) -> tuple[str, str]:
     try:
         items = response.json()["data"]
         if isinstance(items, list) and items and isinstance(items[0], dict):
@@ -215,6 +251,72 @@ async def _generate(
     except (ValueError, KeyError, TypeError) as exc:
         raise AppError(502, "INVALID_PROVIDER_RESULT", "Invalid image generation response.") from exc
     raise AppError(502, "INVALID_PROVIDER_RESULT", "Image generation response lacked a URL or base64 image.")
+
+
+def _parse_gemini_image_response(response: httpx.Response) -> tuple[str, str]:
+    try:
+        body = response.json()
+        candidates = body.get("candidates")
+        if isinstance(candidates, list):
+            for candidate in candidates:
+                if not isinstance(candidate, dict):
+                    continue
+                content = candidate.get("content")
+                parts = content.get("parts") if isinstance(content, dict) else None
+                if not isinstance(parts, list):
+                    continue
+                for part in parts:
+                    if not isinstance(part, dict):
+                        continue
+                    inline = part.get("inlineData") or part.get("inline_data")
+                    if isinstance(inline, dict):
+                        data = inline.get("data")
+                        if isinstance(data, str) and data.strip():
+                            return "b64_json", data.strip()
+    except AppError:
+        raise
+    except (ValueError, KeyError, TypeError) as exc:
+        raise AppError(502, "INVALID_PROVIDER_RESULT", "Invalid Gemini image generation response.") from exc
+    raise AppError(502, "INVALID_PROVIDER_RESULT", "Gemini response did not include an edited cover image.")
+
+
+async def _generate(
+    client: httpx.AsyncClient, endpoint: str, headers: dict[str, str], payload: dict[str, Any],
+) -> tuple[str, str]:
+    response = await client.post(endpoint, headers=headers, json=payload)
+    _check_response(response)
+    return _parse_openai_like_image_response(response)
+
+
+async def _generate_openai_edit(
+    client: httpx.AsyncClient,
+    endpoint: str,
+    headers: dict[str, str],
+    *,
+    model: str,
+    prompt: str,
+    image_bytes: bytes,
+    aspect_ratio: str,
+) -> tuple[str, str]:
+    form_data: dict[str, str] = {"model": model, "prompt": prompt}
+    if aspect_ratio in {"16:9", "4:3_padded"}:
+        form_data["size"] = "1536x1024"
+    response = await client.post(
+        endpoint,
+        headers=headers,
+        data=form_data,
+        files={"image": ("cover.jpg", image_bytes, "image/jpeg")},
+    )
+    _check_response(response)
+    return _parse_openai_like_image_response(response)
+
+
+async def _generate_gemini(
+    client: httpx.AsyncClient, endpoint: str, headers: dict[str, str], payload: dict[str, Any],
+) -> tuple[str, str]:
+    response = await client.post(endpoint, headers=headers, json=payload)
+    _check_response(response)
+    return _parse_gemini_image_response(response)
 
 
 async def _download_generated_image(
@@ -254,7 +356,7 @@ async def translate_cover(
     _validate_aspect_ratio(aspect_ratio)
     chosen_model = (model or provider.default_model).strip()
     headers = _provider_headers(provider, chosen_model, api_key)
-    endpoint = normalize_ark_image_endpoint(provider.base_url)
+    protocol = provider.protocol
     if on_progress:
         on_progress(0.15, "Preparing source cover")
     original_size, encoded = await asyncio.to_thread(encode_source_cover_jpeg, source_image_path)
@@ -262,11 +364,27 @@ async def translate_cover(
         target_language=target_language, cover_title=cover_title, context_excerpt=context_excerpt,
         custom_prompt=custom_prompt, aspect_ratio=aspect_ratio,
     )
-    payload, profile = build_seedream_payload(
-        model=chosen_model, prompt=prompt, image_base64=encoded, watermark=watermark,
-    )
+    if protocol == "volcengine":
+        endpoint = normalize_ark_image_endpoint(provider.base_url)
+        payload, seedream_profile = build_seedream_payload(
+            model=chosen_model, prompt=prompt, image_base64=encoded, watermark=watermark,
+        )
+        profile_name = seedream_profile.name
+        progress_label = "Translating cover with Volcengine Seedream"
+    elif protocol == "openai":
+        endpoint = normalize_openai_image_edit_endpoint(provider.base_url)
+        source_jpeg_bytes = base64.b64decode(encoded)
+        profile_name = "openai-images"
+        progress_label = "Translating cover image"
+    elif protocol == "gemini":
+        endpoint = normalize_gemini_image_endpoint(provider.base_url, chosen_model)
+        payload = build_gemini_cover_payload(prompt=prompt, image_base64=encoded)
+        profile_name = "gemini-image"
+        progress_label = "Translating cover image"
+    else:
+        raise AppError(422, "INVALID_CONFIG", f"Unsupported image protocol: {protocol}")
     if on_progress:
-        on_progress(0.35, "Translating cover with Volcengine Seedream")
+        on_progress(0.35, progress_label)
 
     image_url = ""
     image_bytes = b""
@@ -275,7 +393,20 @@ async def translate_cover(
             if check_cancel:
                 check_cancel()
             try:
-                field, value = await _generate(client, endpoint, headers, payload)
+                if protocol == "openai":
+                    field, value = await _generate_openai_edit(
+                        client,
+                        endpoint,
+                        headers,
+                        model=chosen_model,
+                        prompt=prompt,
+                        image_bytes=source_jpeg_bytes,
+                        aspect_ratio=aspect_ratio,
+                    )
+                elif protocol == "gemini":
+                    field, value = await _generate_gemini(client, endpoint, headers, payload)
+                else:
+                    field, value = await _generate(client, endpoint, headers, payload)
                 if field == "b64_json":
                     try:
                         image_bytes = base64.b64decode(value, validate=True)
@@ -328,7 +459,7 @@ async def translate_cover(
     if on_progress:
         on_progress(1.0, "Finalizing translated cover")
     return {
-        "model": chosen_model, "profile": profile.name, "targetLanguage": target_language,
+        "model": chosen_model, "profile": profile_name, "targetLanguage": target_language,
         "coverTitle": cover_title.strip(), "aspectRatio": aspect_ratio, "width": width, "height": height,
         "prompt": prompt,
     }
@@ -340,19 +471,44 @@ async def probe_image_provider(
 ) -> dict[str, Any]:
     model = provider.default_model.strip()
     headers = _provider_headers(provider, model, api_key)
-    payload, profile = build_seedream_payload(
-        model=model, prompt="Make the image blue.", image_base64=_jpeg_base64(Image.new("RGB", (256, 256), "white"))
-    )
+    protocol = provider.protocol
+    probe_b64 = _jpeg_base64(Image.new("RGB", (256, 256), "white"))
     started = time.monotonic()
     async with _build_client(provider.base_url, proxy_url=proxy_url, timeout=60.0, transport=transport) as client:
         try:
-            await _generate(client, normalize_ark_image_endpoint(provider.base_url), headers, payload)
+            if protocol == "openai":
+                profile_name = "openai-images"
+                await _generate_openai_edit(
+                    client,
+                    normalize_openai_image_edit_endpoint(provider.base_url),
+                    headers,
+                    model=model,
+                    prompt="Make the image blue.",
+                    image_bytes=base64.b64decode(probe_b64),
+                    aspect_ratio="original",
+                )
+            elif protocol == "gemini":
+                profile_name = "gemini-image"
+                await _generate_gemini(
+                    client,
+                    normalize_gemini_image_endpoint(provider.base_url, model),
+                    headers,
+                    build_gemini_cover_payload(prompt="Make the image blue.", image_base64=probe_b64),
+                )
+            elif protocol == "volcengine":
+                payload, seedream_profile = build_seedream_payload(
+                    model=model, prompt="Make the image blue.", image_base64=probe_b64
+                )
+                profile_name = seedream_profile.name
+                await _generate(client, normalize_ark_image_endpoint(provider.base_url), headers, payload)
+            else:
+                raise AppError(422, "INVALID_CONFIG", f"Unsupported image protocol: {protocol}")
         except (httpx.TransportError, httpx.HTTPStatusError) as exc:
             raise _request_error(exc) from exc
     return {
         "ok": True,
         "latencyMs": round((time.monotonic() - started) * 1000),
         "model": model,
-        "profile": profile.name,
+        "profile": profile_name,
         "message": "OK",
     }

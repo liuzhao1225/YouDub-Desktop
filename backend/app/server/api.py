@@ -26,7 +26,14 @@ from .errors import AppError, install_error_handlers
 from .events import EventHub
 from .llm import PRESETS, discover_models, probe_connection
 from .resources import APP_VERSION, ResourceManager
-from .settings import ImageProviderConfig, LLMProviderConfig, SettingsStore, ThemeMode, UiLanguage
+from .settings import (
+    ImageProtocolKind,
+    ImageProviderConfig,
+    LLMProviderConfig,
+    SettingsStore,
+    ThemeMode,
+    UiLanguage,
+)
 from .workflows import build_node_types, validate_workflow_document
 
 
@@ -62,6 +69,7 @@ class ProviderProbeBody(BaseModel):
 
 class ImageProviderUpsertBody(BaseModel):
     name: str
+    protocol: ImageProtocolKind = "volcengine"
     preset: str = "volcengine"
     base_url: str = ""
     default_model: str = ""
@@ -73,6 +81,7 @@ class ImageProviderUpsertBody(BaseModel):
 
 class ImageProviderProbeBody(BaseModel):
     name: str | None = None
+    protocol: ImageProtocolKind | None = None
     preset: str | None = None
     base_url: str | None = None
     default_model: str | None = None
@@ -343,6 +352,7 @@ def create_app(
         cfg = ImageProviderConfig(
             id=provider_id,
             name=body.name.strip() or provider_id,
+            protocol=body.protocol,
             preset=body.preset,
             base_url=body.base_url.strip(),
             default_model=default_model,
@@ -354,6 +364,13 @@ def create_app(
         events.publish("settings.updated", settings.settings_view())
         return settings.image_provider_view(cfg)
 
+    @app.delete("/api/image/providers/{provider_id}")
+    async def delete_image_provider(provider_id: str) -> dict[str, Any]:
+        settings.delete_image_provider(provider_id)
+        events.publish("providers.updated", {"providerId": provider_id})
+        events.publish("settings.updated", settings.settings_view())
+        return {"deleted": True, "id": provider_id}
+
     @app.post("/api/image/providers/{provider_id}/test")
     async def test_image_provider(provider_id: str, body: ImageProviderProbeBody | None = None) -> dict[str, Any]:
         from .cover_translate import probe_image_provider
@@ -363,6 +380,7 @@ def create_app(
         cfg = ImageProviderConfig(
             id=provider_id,
             name=body.name or (stored.name if stored else provider_id),
+            protocol=body.protocol or (stored.protocol if stored else "volcengine"),
             preset=body.preset or (stored.preset if stored else "volcengine"),
             base_url=body.base_url if body.base_url is not None else (stored.base_url if stored else ""),
             default_model=(

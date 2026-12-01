@@ -640,3 +640,146 @@ def test_connected_translation_supplies_context(dag_server):
     request, = requests
     assert meta["coverTitle"] == ""
     assert "发现古城 穿过城门" in request["prompt"]
+
+
+def test_openai_cover_translate_and_probe_use_multipart_edits(tmp_path):
+    source = tmp_path / "source.jpg"
+    Image.new("RGB", (64, 36), "navy").save(source, format="JPEG")
+    output = tmp_path / "out.jpg"
+    out_bytes = BytesIO()
+    Image.new("RGB", (128, 72), "gold").save(out_bytes, format="PNG")
+    out_b64 = base64.b64encode(out_bytes.getvalue()).decode("ascii")
+
+    seen: list[tuple[str, str, str, bytes]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append((request.method, str(request.url), request.headers.get("authorization", ""), request.content))
+        return httpx.Response(200, json={"data": [{"b64_json": out_b64}]})
+
+    transport = httpx.MockTransport(handler)
+    provider = ImageProviderConfig(
+        id="openai-img",
+        name="OpenAI Images",
+        protocol="openai",
+        preset="openai",
+        base_url="https://api.openai.com/v1",
+        default_model="gpt-image-1.5",
+        models=["gpt-image-1.5"],
+    )
+    meta = asyncio.run(
+        cover.translate_cover(
+            source,
+            output,
+            provider=provider,
+            api_key="sk-test-openai",
+            target_language="zh",
+            cover_title="测试标题",
+            aspect_ratio="16:9",
+            transport=transport,
+        )
+    )
+    assert meta["profile"] == "openai-images"
+    assert meta["width"] == 1280 and meta["height"] == 720
+    assert output.is_file()
+    method, url, auth, body = seen[0]
+    assert method == "POST"
+    assert url == "https://api.openai.com/v1/images/edits"
+    assert auth == "Bearer sk-test-openai"
+    assert b'name="model"' in body and b"gpt-image-1.5" in body
+    assert b'name="size"' in body and b"1536x1024" in body
+    assert b'filename="cover.jpg"' in body
+
+    probe = asyncio.run(cover.probe_image_provider(provider, "sk-test-openai", transport=transport))
+    assert probe["ok"] is True and probe["profile"] == "openai-images"
+
+
+def test_gemini_cover_translate_and_probe_use_generate_content_with_header_key(tmp_path):
+    source = tmp_path / "source.jpg"
+    Image.new("RGB", (64, 36), "teal").save(source, format="JPEG")
+    output = tmp_path / "out.jpg"
+    out_bytes = BytesIO()
+    Image.new("RGB", (128, 72), "coral").save(out_bytes, format="PNG")
+    out_b64 = base64.b64encode(out_bytes.getvalue()).decode("ascii")
+
+    seen: list[tuple[str, dict[str, str], dict]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append((str(request.url), dict(request.headers), json.loads(request.content.decode("utf-8"))))
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [
+                                {"text": "Done"},
+                                {"inlineData": {"mimeType": "image/png", "data": out_b64}},
+                            ]
+                        }
+                    }
+                ]
+            },
+        )
+
+    transport = httpx.MockTransport(handler)
+    provider = ImageProviderConfig(
+        id="gemini-img",
+        name="Google Gemini (Nano Banana)",
+        protocol="gemini",
+        preset="gemini",
+        base_url="https://generativelanguage.googleapis.com",
+        default_model="gemini-2.5-flash-image",
+        models=["gemini-2.5-flash-image"],
+    )
+    meta = asyncio.run(
+        cover.translate_cover(
+            source,
+            output,
+            provider=provider,
+            api_key="AIza-test-key",
+            target_language="zh",
+            aspect_ratio="original",
+            transport=transport,
+        )
+    )
+    assert meta["profile"] == "gemini-image"
+    assert meta["width"] == 64 and meta["height"] == 36
+    url, headers, payload = seen[0]
+    assert url == "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-image:generateContent"
+    assert headers.get("x-goog-api-key") == "AIza-test-key"
+    assert "AIza-test-key" not in url
+    assert payload["generationConfig"]["responseModalities"] == ["IMAGE"]
+    assert payload["contents"][0]["parts"][1]["inlineData"]["mimeType"] == "image/jpeg"
+
+    probe = asyncio.run(cover.probe_image_provider(provider, "AIza-test-key", transport=transport))
+    assert probe["ok"] is True and probe["profile"] == "gemini-image"
+
+
+def test_image_provider_crud_supports_multiple_protocols_and_guards_last_provider(dag_server):
+    client, _ = dag_server
+    put = client.put(
+        "/api/image/providers/openai-cover",
+        json={
+            "name": "OpenAI Cover",
+            "protocol": "openai",
+            "preset": "openai",
+            "base_url": "https://api.openai.com/v1",
+            "default_model": "gpt-image-1.5",
+            "models": ["gpt-image-1.5"],
+            "enabled": True,
+            "api_key": "sk-custom-img",
+        },
+    )
+    assert put.status_code == 200
+    assert put.json()["protocol"] == "openai"
+    assert put.json()["available"] is True
+
+    listing = client.get("/api/image/providers").json()["items"]
+    assert {item["id"] for item in listing} == {"volcengine", "openai-cover"}
+
+    deleted = client.delete("/api/image/providers/openai-cover")
+    assert deleted.status_code == 200 and deleted.json()["deleted"] is True
+
+    cannot_delete_last = client.delete("/api/image/providers/volcengine")
+    assert cannot_delete_last.status_code == 400
+    assert cannot_delete_last.json()["error"]["code"] == "LAST_PROVIDER"

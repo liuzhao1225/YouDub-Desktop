@@ -18,6 +18,7 @@ from pydantic import BaseModel, Field
 from .errors import AppError
 
 ProtocolKind = Literal["openai", "anthropic", "gemini"]
+ImageProtocolKind = Literal["volcengine", "openai", "gemini"]
 ThemeMode = Literal["system", "light", "dark"]
 UiLanguage = Literal["zh", "en", "ja"]
 
@@ -29,6 +30,15 @@ SEEDREAM_MODEL_PRESETS = [
     "doubao-seedream-4-5-251128",
     "doubao-seedream-4-0-250828",
     "doubao-seededit-3-0-i2i-250628",
+]
+OPENAI_IMAGE_MODEL_PRESETS = [
+    "gpt-image-1.5",
+    "gpt-image-1",
+    "gpt-image-1-mini",
+]
+GEMINI_IMAGE_MODEL_PRESETS = [
+    "gemini-2.5-flash-image",
+    "gemini-3-pro-image-preview",
 ]
 IMAGE_SECRET_PREFIX = "image:"
 
@@ -47,6 +57,7 @@ class LLMProviderConfig(BaseModel):
 class ImageProviderConfig(BaseModel):
     id: str = "volcengine"
     name: str = "火山方舟 (Seedream)"
+    protocol: ImageProtocolKind = "volcengine"
     preset: str = "volcengine"
     base_url: str = DEFAULT_VOLCENGINE_BASE_URL
     default_model: str = DEFAULT_SEEDREAM_MODEL
@@ -440,6 +451,16 @@ class SettingsStore:
             self.secrets.set(secret_key, api_key)
         self.save()
         return provider
+
+    def delete_image_provider(self, provider_id: str) -> None:
+        if len(self._config.image_providers) <= 1:
+            raise AppError(400, "LAST_PROVIDER", "At least one image provider must remain configured.")
+        before = len(self._config.image_providers)
+        self._config.image_providers = [p for p in self._config.image_providers if p.id != provider_id]
+        if len(self._config.image_providers) == before:
+            raise AppError(404, "PROVIDER_NOT_FOUND", f"Image provider {provider_id!r} does not exist.")
+        self.secrets.delete(self.image_secret_key(provider_id))
+        self.save()
 
     def image_provider_view(self, provider: ImageProviderConfig) -> dict[str, object]:
         secret = self.get_image_api_key(provider.id)

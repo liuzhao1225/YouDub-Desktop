@@ -47,9 +47,12 @@ export interface LLMProviderView {
   unavailableReason: string | null
 }
 
+export type ImageProtocolKind = 'volcengine' | 'openai' | 'gemini'
+
 export interface ImageProviderView {
   id: string
   name: string
+  protocol?: ImageProtocolKind
   preset: string
   base_url: string
   default_model: string
@@ -101,6 +104,7 @@ interface ProbeResponse {
 interface ImageProviderDraft {
   id: string
   name: string
+  protocol: ImageProtocolKind
   preset: string
   base_url: string
   default_model: string
@@ -113,6 +117,7 @@ interface ImageProviderDraft {
   unavailableReason: string
   apiKey: string
   clearApiKey: boolean
+  isNew: boolean
 }
 
 type SeedreamProfile = 'seededit-3.0' | 'seedream-4.x' | 'seedream-5.5'
@@ -125,9 +130,50 @@ const SEEDREAM_MODELS = [
   'doubao-seededit-3-0-i2i-250628',
 ]
 
+const OPENAI_IMAGE_MODELS = ['gpt-image-1.5', 'gpt-image-1', 'gpt-image-1-mini']
+
+const GEMINI_IMAGE_MODELS = ['gemini-2.5-flash-image', 'gemini-3-pro-image-preview']
+
+interface ImagePreset {
+  id: string
+  name: string
+  protocol: ImageProtocolKind
+  base_url: string
+  default_model: string
+  models: string[]
+}
+
+const IMAGE_PRESETS: ImagePreset[] = [
+  {
+    id: 'volcengine',
+    name: '火山方舟 (Seedream)',
+    protocol: 'volcengine',
+    base_url: 'https://ark.cn-beijing.volces.com/api/v3',
+    default_model: SEEDREAM_MODELS[0],
+    models: [...SEEDREAM_MODELS],
+  },
+  {
+    id: 'openai-image',
+    name: 'OpenAI 兼容 (gpt-image)',
+    protocol: 'openai',
+    base_url: 'https://api.openai.com/v1',
+    default_model: OPENAI_IMAGE_MODELS[0],
+    models: [...OPENAI_IMAGE_MODELS],
+  },
+  {
+    id: 'gemini-image',
+    name: 'Google Gemini (Nano Banana)',
+    protocol: 'gemini',
+    base_url: 'https://generativelanguage.googleapis.com',
+    default_model: GEMINI_IMAGE_MODELS[0],
+    models: [...GEMINI_IMAGE_MODELS],
+  },
+]
+
 const DEFAULT_IMAGE_PROVIDER: ImageProviderView = {
   id: 'volcengine',
   name: '火山方舟 (Seedream)',
+  protocol: 'volcengine',
   preset: 'volcengine',
   base_url: 'https://ark.cn-beijing.volces.com/api/v3',
   default_model: SEEDREAM_MODELS[0],
@@ -146,6 +192,10 @@ const SEEDREAM_PROFILE_KEYS = {
   'seedream-5.5': 'settings.image.profile.seedream55',
 } as const
 
+function imagePresetForProtocol(protocol: ImageProtocolKind): ImagePreset {
+  return IMAGE_PRESETS.find((item) => item.protocol === protocol) ?? IMAGE_PRESETS[0]
+}
+
 // Mirrors backend/app/server/cover_translate.py resolve_seedream_profile.
 function detectSeedreamProfile(model: string): SeedreamProfile {
   const value = model.trim().toLowerCase()
@@ -161,9 +211,20 @@ function detectSeedreamProfile(model: string): SeedreamProfile {
   return 'seedream-5.5'
 }
 
-function seedreamProfileLabel(tx: ReturnType<typeof useText>, rawProfile?: string, model = ''): string {
+function imageProfileLabel(
+  tx: ReturnType<typeof useText>,
+  rawProfile?: string,
+  model = '',
+  protocol: ImageProtocolKind = 'volcengine',
+): string {
   if (rawProfile === 'seededit-3.0' || rawProfile === 'seedream-4.x' || rawProfile === 'seedream-5.5') {
     return tx(SEEDREAM_PROFILE_KEYS[rawProfile])
+  }
+  if (rawProfile === 'openai-images' || (!rawProfile && protocol === 'openai')) {
+    return tx('settings.image.profile.openai')
+  }
+  if (rawProfile === 'gemini-image' || (!rawProfile && protocol === 'gemini')) {
+    return tx('settings.image.profile.gemini')
   }
   if (rawProfile) return rawProfile
   return tx(SEEDREAM_PROFILE_KEYS[detectSeedreamProfile(model)])
@@ -175,17 +236,25 @@ const SEEDREAM_PROFILE_PARAMS: Record<SeedreamProfile, string> = {
   'seedream-5.5': 'image: [...] · size: 2K',
 }
 
-function mergeImageModels(models: string[], current = '', putCurrentFirst = false): string[] {
+function mergeImageModels(
+  models: string[],
+  current = '',
+  putCurrentFirst = false,
+  protocol: ImageProtocolKind = 'volcengine',
+): string[] {
+  const presetModels = imagePresetForProtocol(protocol).models
   const trimmed = current.trim()
-  const extras = [...models, trimmed].filter((item) => item && !SEEDREAM_MODELS.includes(item))
-  const ordered = putCurrentFirst && trimmed ? [trimmed, ...SEEDREAM_MODELS, ...extras] : [...SEEDREAM_MODELS, ...extras]
+  const extras = [...models, trimmed].filter((item) => item && !presetModels.includes(item))
+  const ordered = putCurrentFirst && trimmed ? [trimmed, ...presetModels, ...extras] : [...presetModels, ...extras]
   return Array.from(new Set(ordered))
 }
 
 function toImageDraft(provider: ImageProviderView): ImageProviderDraft {
+  const protocol: ImageProtocolKind = provider.protocol ?? 'volcengine'
   return {
     id: provider.id,
     name: provider.name,
+    protocol,
     preset: provider.preset,
     base_url: provider.base_url,
     default_model: provider.default_model,
@@ -198,15 +267,46 @@ function toImageDraft(provider: ImageProviderView): ImageProviderDraft {
     unavailableReason: provider.unavailableReason ?? '',
     apiKey: '',
     clearApiKey: false,
+    isNew: false,
+  }
+}
+
+function imageDraftFromPreset(preset: ImagePreset, existing: ImageProviderView[]): ImageProviderDraft {
+  const taken = new Set(existing.map((item) => item.id))
+  let id = preset.id
+  if (taken.has(id)) {
+    let idx = 2
+    while (taken.has(`${id}-${idx}`)) idx += 1
+    id = `${id}-${idx}`
+  }
+  return {
+    id,
+    name: preset.name,
+    protocol: preset.protocol,
+    preset: preset.id,
+    base_url: preset.base_url,
+    default_model: preset.default_model,
+    models: [...preset.models],
+    enabled: true,
+    requiresApiKey: true,
+    hasApiKey: false,
+    apiKeyHint: '',
+    available: false,
+    unavailableReason: '',
+    apiKey: '',
+    clearApiKey: false,
+    isNew: true,
   }
 }
 
 function isImageDraftDirty(draft: ImageProviderDraft | null, providers: ImageProviderView[]): boolean {
   if (!draft) return false
+  if (draft.isNew) return true
   const base = providers.find((item) => item.id === draft.id)
   if (!base) return true
   return (
     draft.name !== base.name ||
+    draft.protocol !== (base.protocol ?? 'volcengine') ||
     draft.base_url !== base.base_url ||
     draft.default_model !== base.default_model ||
     draft.enabled !== base.enabled ||
@@ -411,6 +511,8 @@ interface ImageProviderEditorProps {
   busy: boolean
   testing: boolean
   saving: boolean
+  deleting: boolean
+  canDelete: boolean
   showApiKey: boolean
   testNote: string
   savedNote: string
@@ -418,6 +520,7 @@ interface ImageProviderEditorProps {
   onPatch: (patch: Partial<ImageProviderDraft>) => void
   onToggleKey: () => void
   onTest: () => void
+  onDelete: () => void
   onSave: () => void
 }
 
@@ -427,6 +530,8 @@ function ImageProviderEditor({
   busy,
   testing,
   saving,
+  deleting,
+  canDelete,
   showApiKey,
   testNote,
   savedNote,
@@ -434,12 +539,16 @@ function ImageProviderEditor({
   onPatch,
   onToggleKey,
   onTest,
+  onDelete,
   onSave,
 }: ImageProviderEditorProps) {
   const tx = useText()
+  const protocol = draft.protocol
   const model = draft.default_model.trim()
+  const isVolcengine = protocol === 'volcengine'
   const profile = detectSeedreamProfile(model)
-  const modelOptions = mergeImageModels(draft.models)
+  const modelOptions = mergeImageModels(draft.models, '', false, protocol)
+  const preset = imagePresetForProtocol(protocol)
   const statusTag = !draft.enabled ? (
     <Tag tone="neutral">{tx('settings.llm.disabled')}</Tag>
   ) : draft.available && !dirty ? (
@@ -448,6 +557,30 @@ function ImageProviderEditor({
     <Tag tone="warning">{tx('settings.llm.unconfigured')}</Tag>
   )
   const keyKept = draft.hasApiKey && !draft.clearApiKey
+  const profileTagText = isVolcengine
+    ? tx(SEEDREAM_PROFILE_KEYS[profile])
+    : protocol === 'openai'
+      ? tx('settings.image.profile.openai')
+      : tx('settings.image.profile.gemini')
+  const compatParams = isVolcengine
+    ? SEEDREAM_PROFILE_PARAMS[profile]
+    : protocol === 'openai'
+      ? 'POST /images/edits · multipart image + prompt'
+      : 'POST /v1beta/models/{model}:generateContent · x-goog-api-key'
+
+  function handleProtocolChange(nextProtocol: ImageProtocolKind) {
+    const prevPreset = imagePresetForProtocol(protocol)
+    const nextPreset = imagePresetForProtocol(nextProtocol)
+    const patch: Partial<ImageProviderDraft> = { protocol: nextProtocol }
+    if (!draft.base_url.trim() || draft.base_url.trim() === prevPreset.base_url) {
+      patch.base_url = nextPreset.base_url
+    }
+    if (!draft.default_model.trim() || prevPreset.models.includes(draft.default_model.trim())) {
+      patch.default_model = nextPreset.default_model
+      patch.models = [...nextPreset.models]
+    }
+    onPatch(patch)
+  }
 
   return (
     <Surface
@@ -463,7 +596,7 @@ function ImageProviderEditor({
           <div className="flex min-w-0 flex-wrap items-center gap-2">
             <span className="truncate text-sm font-semibold">{draft.name || draft.id}</span>
             {statusTag}
-            {model && <Tag tone="neutral">{tx(SEEDREAM_PROFILE_KEYS[profile])}</Tag>}
+            {model && <Tag tone="neutral">{profileTagText}</Tag>}
             {dirty && <Tag tone="warning">{tx('workflows.unsaved')}</Tag>}
           </div>
           <label className="flex items-center gap-2 text-xs text-muted-foreground">
@@ -493,18 +626,36 @@ function ImageProviderEditor({
           />
         </div>
         <div className="space-y-1.5">
-          <Label htmlFor={`${idPrefix}-image-baseurl`} className="text-xs font-medium text-muted-foreground">
-            {tx('settings.llm.baseUrl')}
+          <Label htmlFor={`${idPrefix}-image-protocol`} className="text-xs font-medium text-muted-foreground">
+            {tx('settings.llm.protocol')}
           </Label>
-          <Input
-            id={`${idPrefix}-image-baseurl`}
-            aria-label={tx('settings.llm.baseUrl')}
-            value={draft.base_url}
+          <NativeSelect
+            id={`${idPrefix}-image-protocol`}
+            aria-label={tx('settings.llm.protocol')}
+            className="w-full"
+            value={protocol}
             disabled={busy}
-            placeholder={DEFAULT_IMAGE_PROVIDER.base_url}
-            onChange={(event) => onPatch({ base_url: event.target.value })}
-          />
+            onChange={(event) => handleProtocolChange(event.target.value as ImageProtocolKind)}
+          >
+            <option value="volcengine">{tx('settings.image.protocol.volcengine')}</option>
+            <option value="openai">{tx('settings.image.protocol.openai')}</option>
+            <option value="gemini">{tx('settings.image.protocol.gemini')}</option>
+          </NativeSelect>
         </div>
+      </div>
+
+      <div className="space-y-1.5">
+        <Label htmlFor={`${idPrefix}-image-baseurl`} className="text-xs font-medium text-muted-foreground">
+          {tx('settings.llm.baseUrl')}
+        </Label>
+        <Input
+          id={`${idPrefix}-image-baseurl`}
+          aria-label={tx('settings.llm.baseUrl')}
+          value={draft.base_url}
+          disabled={busy}
+          placeholder={preset.base_url}
+          onChange={(event) => onPatch({ base_url: event.target.value })}
+        />
       </div>
 
       <div className="space-y-1.5">
@@ -569,7 +720,7 @@ function ImageProviderEditor({
           className="font-mono text-xs"
           value={draft.default_model}
           disabled={busy}
-          placeholder="doubao-seedream-5-5-261028 / ep-…"
+          placeholder={isVolcengine ? 'doubao-seedream-5-5-261028 / ep-…' : preset.default_model}
           onChange={(event) => onPatch({ default_model: event.target.value })}
         />
         <p className="text-xs text-muted-foreground">{tx('settings.image.modelHint')}</p>
@@ -580,7 +731,9 @@ function ImageProviderEditor({
         <ul role="list" className="divide-y divide-border overflow-hidden rounded-lg border border-border">
           {modelOptions.map((option) => {
             const active = model === option
-            const optionProfile = detectSeedreamProfile(option)
+            const optionProfile = isVolcengine
+              ? tx(SEEDREAM_PROFILE_KEYS[detectSeedreamProfile(option)])
+              : profileTagText
             return (
               <li key={option}>
                 <button
@@ -605,10 +758,10 @@ function ImageProviderEditor({
                   <span className="min-w-0 flex-1">
                     <span className="block truncate font-mono text-xs text-foreground">{option}</span>
                     <span className="mt-0.5 block truncate text-[11px] text-muted-foreground">
-                      {tx(SEEDREAM_PROFILE_KEYS[optionProfile])}
+                      {optionProfile}
                     </span>
                   </span>
-                  {option === SEEDREAM_MODELS[0] && <Tag tone="success">{tx('settings.image.latest')}</Tag>}
+                  {option === preset.models[0] && <Tag tone="success">{tx('settings.image.latest')}</Tag>}
                 </button>
               </li>
             )
@@ -620,13 +773,13 @@ function ImageProviderEditor({
         <div className="flex flex-wrap items-center gap-2">
           <span className="text-xs font-medium text-muted-foreground">{tx('settings.image.compat')}</span>
           {model ? (
-            <Tag tone="neutral">{tx(SEEDREAM_PROFILE_KEYS[profile])}</Tag>
+            <Tag tone="neutral">{profileTagText}</Tag>
           ) : (
             <span className="text-xs text-muted-foreground">{tx('settings.image.compatEmpty')}</span>
           )}
         </div>
-        {model && <p className="break-words font-mono text-[11px] leading-relaxed text-muted-foreground">{SEEDREAM_PROFILE_PARAMS[profile]}</p>}
-        {model.toLowerCase().startsWith('ep-') && (
+        {model && <p className="break-words font-mono text-[11px] leading-relaxed text-muted-foreground">{compatParams}</p>}
+        {isVolcengine && model.toLowerCase().startsWith('ep-') && (
           <p className="text-xs leading-relaxed text-muted-foreground">{tx('settings.image.endpointNote')}</p>
         )}
       </div>
@@ -654,6 +807,18 @@ function ImageProviderEditor({
           {tx('settings.llm.testConnection')}
         </Button>
         <div className="ml-auto flex flex-wrap items-center gap-2">
+          {canDelete && (
+            <Button
+              type="button"
+              size="sm"
+              variant="ghost"
+              disabled={busy}
+              onClick={onDelete}
+            >
+              {deleting ? <Loader2 className="animate-spin" /> : <Trash2 />}
+              {tx('settings.llm.deleteProvider')}
+            </Button>
+          )}
           <Button type="submit" size="sm" disabled={busy || !draft.name.trim()}>
             {saving && <Loader2 className="animate-spin" />}
             {tx('settings.save')}
@@ -739,13 +904,15 @@ function SettingsModalContent({
   const [deletingProvider, setDeletingProvider] = useState(false)
   const [providerSavedNote, setProviderSavedNote] = useState('')
 
-  // Image provider (Volcengine Ark / Seedream) state. `image_providers` arrives with GET /api/settings.
+  // Image provider state. `image_providers` arrives with GET /api/settings.
   const [activeKind, setActiveKind] = useState<'llm' | 'image'>(focusSection === 'volcengine' ? 'image' : 'llm')
   const [imageProviders, setImageProviders] = useState<ImageProviderView[]>([DEFAULT_IMAGE_PROVIDER])
+  const [selectedImagePreset, setSelectedImagePreset] = useState('openai-image')
   const [imageDraft, setImageDraft] = useState<ImageProviderDraft | null>(() => toImageDraft(DEFAULT_IMAGE_PROVIDER))
   const [showImageKey, setShowImageKey] = useState(false)
   const [testingImage, setTestingImage] = useState(false)
   const [savingImage, setSavingImage] = useState(false)
+  const [deletingImage, setDeletingImage] = useState(false)
   const [imageTestNote, setImageTestNote] = useState('')
   const [imageSavedNote, setImageSavedNote] = useState('')
   const imageTouched = useRef(false)
@@ -776,7 +943,7 @@ function SettingsModalContent({
             if (!server) return current
             return {
               ...current,
-              models: mergeImageModels(server.models),
+              models: mergeImageModels(server.models, '', false, current.protocol),
               hasApiKey: server.hasApiKey,
               apiKeyHint: server.apiKeyHint ?? '',
               available: server.available,
@@ -922,6 +1089,18 @@ function SettingsModalContent({
     setImageDraft((current) => (current ? { ...current, ...patch } : current))
   }
 
+  function handleAddImagePreset(presetId = selectedImagePreset) {
+    const preset = IMAGE_PRESETS.find((item) => item.id === presetId) ?? IMAGE_PRESETS[0]
+    setLlmError('')
+    setImageTestNote('')
+    setImageSavedNote('')
+    setShowImageKey(false)
+    imageTouched.current = true
+    if (draft?.isNew) setDraft(providers[0] ? toDraft(providers[0]) : null)
+    setActiveKind('image')
+    setImageDraft(imageDraftFromPreset(preset, imageProviders))
+  }
+
   async function handleTestImage() {
     if (!imageDraft) return
     setTestingImage(true)
@@ -934,6 +1113,7 @@ function SettingsModalContent({
           method: 'POST',
           body: JSON.stringify({
             name: imageDraft.name.trim() || imageDraft.id,
+            protocol: imageDraft.protocol,
             preset: imageDraft.preset,
             base_url: imageDraft.base_url.trim(),
             default_model: imageDraft.default_model.trim(),
@@ -946,7 +1126,7 @@ function SettingsModalContent({
         setImageTestNote(
           tx('settings.image.testOk', {
             model: result.model || imageDraft.default_model || '—',
-            profile: seedreamProfileLabel(tx, result.profile, result.model || imageDraft.default_model),
+            profile: imageProfileLabel(tx, result.profile, result.model || imageDraft.default_model, imageDraft.protocol),
             latencyMs: result.latencyMs ?? 0,
           }),
         )
@@ -972,10 +1152,11 @@ function SettingsModalContent({
           method: 'PUT',
           body: JSON.stringify({
             name: imageDraft.name.trim() || imageDraft.id,
+            protocol: imageDraft.protocol,
             preset: imageDraft.preset,
             base_url: imageDraft.base_url.trim(),
             default_model: imageDraft.default_model.trim(),
-            models: mergeImageModels(imageDraft.models, imageDraft.default_model, true),
+            models: mergeImageModels(imageDraft.models, imageDraft.default_model, true, imageDraft.protocol),
             enabled: imageDraft.enabled,
             ...(imageDraft.apiKey.trim() ? { api_key: imageDraft.apiKey.trim() } : {}),
             ...(imageDraft.clearApiKey ? { clear_api_key: true } : {}),
@@ -994,6 +1175,28 @@ function SettingsModalContent({
       setLlmError(failure instanceof Error ? failure.message : String(failure))
     } finally {
       setSavingImage(false)
+    }
+  }
+
+  async function handleDeleteImage() {
+    if (!imageDraft) return
+    if (imageDraft.isNew) {
+      imageTouched.current = false
+      setImageDraft(imageProviders[0] ? toImageDraft(imageProviders[0]) : null)
+      return
+    }
+    setDeletingImage(true)
+    setLlmError('')
+    try {
+      await request(`/api/image/providers/${encodeURIComponent(imageDraft.id)}`, { method: 'DELETE' })
+      const remaining = imageProviders.filter((item) => item.id !== imageDraft.id)
+      imageTouched.current = false
+      setImageProviders(remaining)
+      setImageDraft(remaining[0] ? toImageDraft(remaining[0]) : null)
+    } catch (failure) {
+      setLlmError(failure instanceof Error ? failure.message : String(failure))
+    } finally {
+      setDeletingImage(false)
     }
   }
 
@@ -1140,7 +1343,7 @@ function SettingsModalContent({
   const hasPickDirectory = typeof window !== 'undefined' && typeof window.youdubDesktop?.pickDirectory === 'function'
   const providerBusy = discovering || testing || savingProvider || deletingProvider
   const dirty = isDraftDirty(draft, providers)
-  const imageBusy = testingImage || savingImage
+  const imageBusy = testingImage || savingImage || deletingImage
   const imageDirty = isImageDraftDirty(imageDraft, imageProviders)
   const savableDraft = activeKind === 'image'
     ? Boolean(imageDraft && !imageBusy && imageDraft.name.trim())
@@ -1603,6 +1806,36 @@ function SettingsModalContent({
                       )
                     })}
                   </Surface>
+                  <Surface className="space-y-2 p-2.5">
+                    <NativeSelect
+                      aria-label={tx('settings.image.group')}
+                      className="w-full"
+                      value={selectedImagePreset}
+                      disabled={imageBusy}
+                      onChange={(event) => {
+                        const nextPreset = event.target.value
+                        setSelectedImagePreset(nextPreset)
+                        if (activeKind === 'image' && imageDraft?.isNew) handleAddImagePreset(nextPreset)
+                      }}
+                    >
+                      {IMAGE_PRESETS.map((preset) => (
+                        <option key={preset.id} value={preset.id}>
+                          {preset.name}
+                        </option>
+                      ))}
+                    </NativeSelect>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      className="w-full"
+                      disabled={imageBusy}
+                      onClick={() => handleAddImagePreset()}
+                    >
+                      <Plus />
+                      {tx('settings.image.addProvider')}
+                    </Button>
+                  </Surface>
                 </div>
 
                 {activeKind === 'image' && imageDraft && (
@@ -1612,6 +1845,8 @@ function SettingsModalContent({
                     busy={imageBusy}
                     testing={testingImage}
                     saving={savingImage}
+                    deleting={deletingImage}
+                    canDelete={imageDraft.isNew || imageProviders.length > 1}
                     showApiKey={showImageKey}
                     testNote={imageTestNote}
                     savedNote={imageSavedNote}
@@ -1619,6 +1854,7 @@ function SettingsModalContent({
                     onPatch={patchImageDraft}
                     onToggleKey={() => setShowImageKey((current) => !current)}
                     onTest={() => void handleTestImage()}
+                    onDelete={() => void handleDeleteImage()}
                     onSave={() => void handleSaveImage()}
                   />
                 )}

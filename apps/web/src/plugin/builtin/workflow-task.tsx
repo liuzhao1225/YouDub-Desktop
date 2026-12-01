@@ -429,7 +429,13 @@ function CoverResult({ taskId, source, cover, meta, raw }: { taskId: string; sou
   const sourceImage = artifactRef(info.sourceCover) ?? (input?.schemaId.startsWith('image/') ? input : undefined)
   const languages: Record<string, string> = { en: tx("workflow.task.english"), zh: tx("workflow.task.chinese"), ja: tx("workflow.task.japanese") }
   const ratios: Record<string, string> = { '16:9': tx("workflow.task.cover.ratio.wide"), '4:3_padded': tx("workflow.task.cover.ratio.padded"), original: tx("workflow.task.cover.ratio.original") }
-  const profiles: Record<string, string> = { 'seededit-3.0': tx('settings.image.profile.seededit3'), 'seedream-4.x': tx('settings.image.profile.seedream4'), 'seedream-5.5': tx('settings.image.profile.seedream55') }
+  const profiles: Record<string, string> = {
+    'seededit-3.0': tx('settings.image.profile.seededit3'),
+    'seedream-4.x': tx('settings.image.profile.seedream4'),
+    'seedream-5.5': tx('settings.image.profile.seedream55'),
+    'openai-images': tx('settings.image.profile.openai'),
+    'gemini-image': tx('settings.image.profile.gemini'),
+  }
   const facts = [
     [tx("workflow.task.model"), info.model],
     [tx("workflow.task.cover.profile"), info.profile ? profiles[info.profile] || info.profile : undefined],
