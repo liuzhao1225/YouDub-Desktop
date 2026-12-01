@@ -81,6 +81,7 @@ jobs:
           npm --prefix apps/desktop run typecheck
           npm --prefix apps/desktop run test
           npm --prefix apps/desktop run build
+          node --test scripts/release-version.test.mjs
           node --test scripts/download-releases.test.mjs
           node --test .github/scripts/issue-triage.test.mjs
 

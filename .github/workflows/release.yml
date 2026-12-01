@@ -6,8 +6,21 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 已合入 main 且通过候选包验收的版本 tag
+        description: 版本 tag（稳定版 vX.Y.Z；先行测试版 vX.Y.Z-rc.N / vX.Y.Z-beta.N）
         required: true
+        type: string
+      channel:
+        description: 发布通道（prerelease 不覆盖正式版自动更新；stable 晋升为正式版）
+        required: true
+        default: prerelease
+        type: choice
+        options:
+          - prerelease
+          - stable
+      commit:
+        description: 可选：指定已合入 main 且已构建候选包的提交 SHA（留空则使用 tag 指向提交或 main 最新提交）
+        required: false
+        default: ''
         type: string
 
 permissions:
@@ -24,28 +37,66 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       tag: ${{ steps.release.outputs.tag }}
+      version: ${{ steps.release.outputs.version }}
+      channel: ${{ steps.release.outputs.channel }}
       sha: ${{ steps.release.outputs.sha }}
+      tag-exists: ${{ steps.release.outputs.tag-exists }}
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
           fetch-depth: 0
           persist-credentials: false
-          ref: refs/tags/${{ inputs.tag || github.ref_name }}
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
           node-version: 24
-      - name: 校验 tag、版本和 main 来源
+      - name: 校验 tag、发布通道、版本和 main 来源
         id: release
         env:
           RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+          INPUT_CHANNEL: ${{ inputs.channel || '' }}
+          INPUT_COMMIT: ${{ inputs.commit || '' }}
         run: |
-          node --input-type=module -e 'import { appVersion, validateReleaseVersion } from "./scripts/release-version.mjs"; validateReleaseVersion(appVersion, process.env.RELEASE_TAG)'
-          release_sha="$(git rev-parse HEAD)"
-          test "$release_sha" = "$(git rev-parse "refs/tags/$RELEASE_TAG^{commit}")"
-          if [ "$GITHUB_EVENT_NAME" = push ]; then test "$release_sha" = "$GITHUB_SHA"; fi
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            release_sha="$(git rev-parse "refs/tags/$RELEASE_TAG^{commit}")"
+            test "$release_sha" = "$GITHUB_SHA"
+            tag_exists=true
+          else
+            if existing_sha="$(git rev-parse --verify --quiet "refs/tags/$RELEASE_TAG^{commit}")"; then
+              if [ -n "$INPUT_COMMIT" ]; then
+                requested_sha="$(git rev-parse --verify "$INPUT_COMMIT^{commit}")"
+                if [ "$existing_sha" != "$requested_sha" ]; then
+                  echo "::error::Tag $RELEASE_TAG 已指向 $existing_sha，与指定 commit $requested_sha 不一致。"
+                  exit 1
+                fi
+              fi
+              release_sha="$existing_sha"
+              tag_exists=true
+            else
+              target_ref="${INPUT_COMMIT:-origin/main}"
+              release_sha="$(git rev-parse --verify "$target_ref^{commit}")"
+              tag_exists=false
+            fi
+          fi
+          git checkout --detach "$release_sha"
           git merge-base --is-ancestor "$release_sha" origin/main
+          parsed="$(node --input-type=module -e '
+            import { appVersion, parseReleaseTag, validateReleaseVersion } from "./scripts/release-version.mjs"
+            const tag = process.env.RELEASE_TAG
+            const channel = process.env.INPUT_CHANNEL || undefined
+            validateReleaseVersion(appVersion, tag, channel ? { channel } : {})
+            const info = parseReleaseTag(tag)
+            console.log(`${info.version} ${info.channel}`)
+          ')"
+          read -r version channel <<< "$parsed"
+          if [ "$channel" = "stable" ] && [ ! -f "docs/releases/v$version.md" ]; then
+            echo "::error::正式版发布缺少发行说明 docs/releases/v$version.md。"
+            exit 1
+          fi
           echo "tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
           echo "sha=$release_sha" >> "$GITHUB_OUTPUT"
+          echo "tag-exists=$tag_exists" >> "$GITHUB_OUTPUT"
 
   quality:
     needs: validate
@@ -64,7 +115,7 @@ jobs:
           # Candidates are built manually on the exact main commit being released.
           run_id="$(gh api "repos/$GH_REPO/actions/workflows/ci.yml/runs?head_sha=$RELEASE_SHA&event=workflow_dispatch&branch=main" --jq '.workflow_runs[0].id // empty')"
           if [ -z "$run_id" ]; then
-            echo "::error::此 tag 提交没有 main 候选包验收运行；请在 main 手动运行 CI 并启用 package_desktop。"
+            echo "::error::此提交 ($RELEASE_SHA) 没有 main 候选包验收运行；请在 main 手动运行 CI 并启用 package_desktop。"
             exit 1
           fi
           gh run watch "$run_id" --exit-status --interval 15
@@ -186,11 +237,48 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ needs.validate.outputs.tag }}
+          RELEASE_VERSION: ${{ needs.validate.outputs.version }}
+          RELEASE_CHANNEL: ${{ needs.validate.outputs.channel }}
+          RELEASE_SHA: ${{ needs.validate.outputs.sha }}
+          TAG_EXISTS: ${{ needs.validate.outputs.tag-exists }}
         working-directory: release
         run: |
-          version="${RELEASE_TAG#v}"
+          version="$RELEASE_VERSION"
           for suffix in macOS-arm64.dmg macOS-arm64.zip windows-x64.zip windows-x64-Setup.exe; do
             sha256sum --check "YouDub-$version-$suffix.sha256"
+          done
+
+          tag_args=(--verify-tag)
+          if [ "$TAG_EXISTS" != "true" ]; then
+            tag_args=(--target "$RELEASE_SHA")
+          fi
+
+          if [ "$RELEASE_CHANNEL" = "prerelease" ]; then
+            {
+              echo "> 先行测试版（Pre-release），构建自 \`main\` 提交 \`${RELEASE_SHA:0:12}\`。本版本仅供社区实机验证，不会触发正式版自动更新。"
+              echo ""
+              if [ -f "../docs/releases/v$version.md" ]; then
+                grep -v "/releases/download/v$version/" "../docs/releases/v$version.md" || true
+                echo ""
+              fi
+              echo "[Windows x64 安装程序](https://github.com/$GH_REPO/releases/download/$RELEASE_TAG/YouDub-$version-windows-x64-Setup.exe) · [Windows x64 ZIP](https://github.com/$GH_REPO/releases/download/$RELEASE_TAG/YouDub-$version-windows-x64.zip) · [macOS Apple Silicon DMG](https://github.com/$GH_REPO/releases/download/$RELEASE_TAG/YouDub-$version-macOS-arm64.dmg)"
+            } > notes.md
+            gh release create "$RELEASE_TAG" "${tag_args[@]}" --draft --prerelease --latest=false \
+              --title "YouDub $RELEASE_TAG (Pre-release)" --notes-file notes.md \
+              "./YouDub-$version-macOS-arm64.dmg" "./YouDub-$version-macOS-arm64.dmg.sha256" \
+              "./YouDub-$version-macOS-arm64.zip" "./YouDub-$version-macOS-arm64.zip.sha256" \
+              "./YouDub-$version-windows-x64.zip" "./YouDub-$version-windows-x64.zip.sha256" \
+              "./YouDub-$version-windows-x64-Setup.exe" "./YouDub-$version-windows-x64-Setup.exe.sha256"
+            mkdir downloaded
+            gh release download "$RELEASE_TAG" --dir downloaded --pattern 'YouDub-*'
+            (cd downloaded && sha256sum --check ./*.sha256)
+            gh release edit "$RELEASE_TAG" --draft=false --prerelease --latest=false
+            latest_tag="$(gh api "repos/$GH_REPO/releases/latest" --jq .tag_name 2>/dev/null || true)"
+            test "$latest_tag" != "$RELEASE_TAG"
+            exit 0
+          fi
+
+          for suffix in macOS-arm64.dmg macOS-arm64.zip windows-x64.zip windows-x64-Setup.exe; do
             cp "YouDub-$version-$suffix" "YouDub-$suffix"
             sha256sum "YouDub-$suffix" > "YouDub-$suffix.sha256"
           done
@@ -199,15 +287,18 @@ jobs:
           node ../scripts/desktop-update-feed.mjs verify . "$version" darwin
           node ../scripts/desktop-update-feed.mjs verify . "$version" win32
           cp "../docs/releases/$RELEASE_TAG.md" notes.md
-          gh release create "$RELEASE_TAG" --verify-tag --draft --title "YouDub $RELEASE_TAG" --notes-file notes.md ./YouDub-*.dmg ./YouDub-*.dmg.sha256 ./YouDub-*.zip ./YouDub-*.zip.sha256 ./YouDub-*.exe ./YouDub-*.exe.sha256 ./latest*.yml ./latest*.yml.sha256
+          gh release create "$RELEASE_TAG" "${tag_args[@]}" --draft --latest=false \
+            --title "YouDub $RELEASE_TAG" --notes-file notes.md \
+            ./YouDub-*.dmg ./YouDub-*.dmg.sha256 ./YouDub-*.zip ./YouDub-*.zip.sha256 \
+            ./YouDub-*.exe ./YouDub-*.exe.sha256 ./latest*.yml ./latest*.yml.sha256
           mkdir downloaded
           gh release download "$RELEASE_TAG" --dir downloaded --pattern 'YouDub-*'
           gh release download "$RELEASE_TAG" --dir downloaded --pattern 'latest*.yml*'
           (cd downloaded && sha256sum --check ./*.sha256)
           node ../scripts/desktop-update-feed.mjs verify downloaded "$version" darwin
           node ../scripts/desktop-update-feed.mjs verify downloaded "$version" win32
-          gh release edit "$RELEASE_TAG" --draft=false --latest
-          test "$(gh api repos/$GH_REPO/releases/latest --jq .tag_name)" = "$RELEASE_TAG"
+          gh release edit "$RELEASE_TAG" --draft=false --prerelease=false --latest
+          test "$(gh api "repos/$GH_REPO/releases/latest" --jq .tag_name)" = "$RELEASE_TAG"
           for feed in latest.yml latest-mac.yml; do
             curl --fail --location --proto '=https' --proto-redir '=https' "https://github.com/$GH_REPO/releases/latest/download/$feed" --output "downloaded/online-$feed"
             cmp "$feed" "downloaded/online-$feed"
