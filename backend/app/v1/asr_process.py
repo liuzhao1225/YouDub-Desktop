@@ -57,7 +57,8 @@ def main(argv: list[str] | None = None) -> int:
             condition_on_previous_text=False,
             hallucination_silence_threshold=2.0,
             verbose=False,
-            **({"initial_prompt": options.initial_prompt} if options.initial_prompt else {}),
+            **({"initial_prompt": options.initial_prompt, "carry_initial_prompt": True}
+               if options.initial_prompt else {}),
         )
         options.output_path.write_text(
             json.dumps(result, ensure_ascii=False, allow_nan=False, indent=2), encoding="utf-8",

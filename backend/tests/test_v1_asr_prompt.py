@@ -51,3 +51,4 @@ def test_child_passes_hint_to_whisper_inference(context, raw_result, monkeypatch
     monkeypatch.setitem(sys.modules, "whisper", SimpleNamespace(load_model=lambda *a, **kw: SimpleNamespace(transcribe=transcribe)))
     assert asr_process.main(child_arguments(context) + ["--initial-prompt", "YouDub."]) == 0
     assert options["initial_prompt"] == "YouDub."
+    assert options["carry_initial_prompt"] is True

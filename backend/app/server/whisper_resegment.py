@@ -73,23 +73,29 @@ def _split_long_bucket(words: list[dict[str, Any]], max_chars: int) -> list[list
 
 def _merge_zero_duration(buckets: list[list[dict[str, Any]]], max_chars: int) -> None:
     i = 0
-    while i < len(buckets):
+    while i < len(buckets) and len(buckets) > 1:
         start, end = _bounds(buckets[i])
         if start == end:
-            neighbors = []
+            within_cap = []
+            fallback = []
             for j in (i - 1, i + 1):
                 if 0 <= j < len(buckets):
                     low, high = _bounds(buckets[j])
+                    gap = abs(start - high) if j < i else abs(low - end)
                     chars = sum(w["size"] for w in buckets[i]) + sum(w["size"] for w in buckets[j])
                     if max(end, high) - min(start, low) <= _MAX_DURATION_MS and chars <= max_chars:
-                        gap = abs(start - high) if j < i else abs(low - end)
-                        neighbors.append((gap, j))
-            if neighbors:
-                _, nearest = min(neighbors)
+                        within_cap.append((gap, j))
+                    else:
+                        fallback.append((gap, j))
+            # Prefer a neighbor within the soft size cap, but never leave an
+            # unmerged zero-duration cue that would force fabricating +1 ms past
+            # the source audio end.
+            candidates = within_cap or fallback
+            if candidates:
+                _, nearest = min(candidates)
                 i = min(i, nearest)
                 buckets[i].extend(buckets.pop(i + 1))
                 continue
-            # Neither neighbor fits. Materialization gives this cue one millisecond.
         i += 1
 
 
@@ -180,26 +186,31 @@ def resegment_whisper(raw_text: str, transcript: dict[str, Any]) -> dict[str, An
 
     rebuilt: list[dict[str, Any]] = []
     prev_end = 0
-    for index, bucket in enumerate(buckets, start=1):
-        start_ms, end_ms = _bounds(bucket)
-        start_ms = max(prev_end, start_ms)
-        end_ms = max(start_ms + 1, end_ms)
+    for bucket in buckets:
+        raw_start, raw_end = _bounds(bucket)
+        start_ms = max(prev_end, raw_start)
+        bucket_words = [
+            {"text": w["text"], "start_ms": w["start_ms"], "end_ms": w["end_ms"]}
+            for w in bucket
+        ]
+        if raw_end <= start_ms and rebuilt:
+            # Overlapping or clamped Whisper timestamps collapsed this bucket
+            # against the preceding cue; attach it rather than overshooting audio end.
+            rebuilt[-1]["text"] += "".join(w["text"] for w in bucket)
+            rebuilt[-1]["words"].extend(bucket_words)
+            rebuilt[-1]["end_ms"] = max(rebuilt[-1]["end_ms"], raw_end)
+            prev_end = rebuilt[-1]["end_ms"]
+            continue
+        end_ms = max(start_ms + 1, raw_end)
         prev_end = end_ms
 
         speakers = [w["speaker_id"] for w in bucket if w.get("speaker_id")]
         seg_out: dict[str, Any] = {
-            "id": f"segment-{index:06d}",
+            "id": f"segment-{len(rebuilt) + 1:06d}",
             "start_ms": start_ms,
             "end_ms": end_ms,
             "text": "".join(w["text"] for w in bucket),
-            "words": [
-                {
-                    "text": w["text"],
-                    "start_ms": w["start_ms"],
-                    "end_ms": max(w["start_ms"], w["end_ms"]),
-                }
-                for w in bucket
-            ],
+            "words": bucket_words,
         }
         if speakers:
             seg_out["speaker_id"] = speakers[0]

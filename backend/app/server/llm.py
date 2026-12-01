@@ -536,10 +536,15 @@ async def translate_transcript(
                     if attempt < 3:
                         await asyncio.sleep(0.25 * attempt)
             if translated_text is None:
+                detail = (
+                    f"{type(last_error).__name__}: {last_error}"
+                    if str(last_error)
+                    else type(last_error).__name__
+                )
                 raise AppError(
                     502,
                     "TRANSLATION_FAILED",
-                    f"Failed translating segment {seg_id} after 3 attempts: {last_error}",
+                    f"Failed translating segment {seg_id} after 3 attempts: {detail}",
                 ) from last_error
 
             cp_tmp = checkpoint_dir / f".{index:06d}.tmp"

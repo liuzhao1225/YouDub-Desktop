@@ -154,7 +154,7 @@ def test_resegment_fast_speech_at_character_limit(lang, token, limit):
     assert lengths[0] == limit and max(lengths) == limit
 
 
-def test_resegment_keeps_single_overlong_word_and_bounds_zero_duration_tail():
+def test_resegment_merges_zero_duration_tail_without_overshooting_audio_end():
     words = [
         {"text": "unalterable", "start_ms": 0, "end_ms": 30_000},
         {"text": " end", "start_ms": 30_000, "end_ms": 30_000},
@@ -163,7 +163,37 @@ def test_resegment_keeps_single_overlong_word_and_bounds_zero_duration_tail():
     cues = Transcript.model_validate(resegment_whisper(
         segment["text"], {"detected_language": "en", "segments": [segment]},
     )).segments
-    assert [(cue.start_ms, cue.end_ms) for cue in cues] == [(0, 30_000), (30_000, 30_001)]
+    assert [(cue.start_ms, cue.end_ms) for cue in cues] == [(0, 30_000)]
+    assert cues[0].text == "unalterable end"
+    assert [w.model_dump() for cue in cues for w in cue.words] == words
+
+
+def test_resegment_merges_trailing_zero_duration_sentence_past_soft_cap():
+    words = [
+        {"text": " Long", "start_ms": 0, "end_ms": 12_000},
+        {"text": " sentence.", "start_ms": 12_000, "end_ms": 24_000},
+        {"text": " Yeah.", "start_ms": 26_000, "end_ms": 26_000},
+    ]
+    segment = _segment(words)
+    cues = Transcript.model_validate(resegment_whisper(
+        segment["text"], {"detected_language": "en", "segments": [segment]},
+    )).segments
+    assert max(cue.end_ms for cue in cues) == 26_000
+    assert [(cue.start_ms, cue.end_ms) for cue in cues] == [(0, 26_000)]
+    assert [w.model_dump() for cue in cues for w in cue.words] == words
+
+
+def test_resegment_merges_overlapping_tail_bucket_without_overshoot():
+    words = [
+        {"text": " First.", "start_ms": 0, "end_ms": 10_000},
+        {"text": " Overlap.", "start_ms": 9_900, "end_ms": 10_000},
+    ]
+    segment = _segment(words)
+    cues = Transcript.model_validate(resegment_whisper(
+        segment["text"], {"detected_language": "en", "segments": [segment]},
+    )).segments
+    assert [(cue.start_ms, cue.end_ms) for cue in cues] == [(0, 10_000)]
+    assert cues[0].text == " First. Overlap."
     assert [w.model_dump() for cue in cues for w in cue.words] == words
 
 
