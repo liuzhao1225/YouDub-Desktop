@@ -293,11 +293,11 @@ function ConfigurationValues({ value, schema, nested = false }: { value: JsonObj
   })}</dl>
   return nested ? content : <Surface as="div" className="px-4">{content}</Surface>
 }
-const ANOMALY_LABEL_KEYS: Record<SegmentAnomaly, string> = {
+const ANOMALY_LABEL_KEYS = {
   overlong: 'workflow.task.anomaly.overlong',
   repetitive: 'workflow.task.anomaly.repetitive',
   short: 'workflow.task.anomaly.short',
-}
+} as const satisfies Record<SegmentAnomaly, string>
 
 function TranscriptEditor({ value, readOnly, activeTimeMs = null, onChange, onSeek }: { value: Transcript; readOnly: boolean; activeTimeMs?: number | null; onChange(value: Transcript): void; onSeek?(seconds: number, endSeconds?: number): void }) {
   const tx = useText(), [search, setSearch] = useState(''), [onlyAnomalies, setOnlyAnomalies] = useState(false)
