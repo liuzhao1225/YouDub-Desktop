@@ -508,3 +508,88 @@ def test_supplied_missing_video_is_rejected(audio_only_context):
     with pytest.raises(ApiError) as error:
         export.run(context, lambda *_: None, output_dir=context.work_dir / "output")
     assert error.value.content["error"]["code"] == "INPUT_MISSING"
+
+
+def test_available_video_encoders_parses_ffmpeg_table(monkeypatch):
+    export._available_video_encoders.cache_clear()
+    sample = (
+        "Encoders:\n"
+        " V..... = Video\n"
+        " ------\n"
+        " V..... libx264              libx264 H.264\n"
+        " V....D h264_nvenc           NVIDIA NVENC H.264 encoder\n"
+        " V..... h264_videotoolbox    VideoToolbox H.264 Encoder\n"
+        " A..... aac                  AAC\n"
+    )
+    monkeypatch.setattr(
+        export.subprocess,
+        "run",
+        lambda *args, **kwargs: subprocess.CompletedProcess(args[0], 0, sample, ""),
+    )
+    found = export._available_video_encoders("/fake/ffmpeg")
+    assert {"libx264", "h264_nvenc", "h264_videotoolbox"} == found
+    export._available_video_encoders.cache_clear()
+
+
+@pytest.mark.parametrize(
+    "system,available,expected",
+    [
+        ("Darwin", frozenset({"h264_videotoolbox", "libx264"}), ["h264_videotoolbox", "libx264"]),
+        ("Windows", frozenset({"h264_nvenc", "h264_qsv", "libx264"}), ["h264_nvenc", "h264_qsv", "libx264"]),
+        ("Linux", frozenset({"h264_qsv", "libx264"}), ["h264_qsv", "libx264"]),
+        ("Windows", frozenset({"libx264"}), ["libx264"]),
+    ],
+)
+def test_select_video_encoders_prefers_platform_hardware_then_libx264(monkeypatch, system, available, expected):
+    monkeypatch.delenv("YOUDUB_VIDEO_ENCODER", raising=False)
+    monkeypatch.setattr(export.platform, "system", lambda: system)
+    monkeypatch.setattr(export, "_available_video_encoders", lambda _exec: available)
+    assert export._select_video_encoders("ffmpeg") == expected
+
+
+def test_select_video_encoders_honors_env_override_and_rejects_unknown(monkeypatch):
+    monkeypatch.setenv("YOUDUB_VIDEO_ENCODER", "cpu")
+    assert export._select_video_encoders("ffmpeg") == ["libx264"]
+
+    monkeypatch.setenv("YOUDUB_VIDEO_ENCODER", "h264_nvenc")
+    assert export._select_video_encoders("ffmpeg") == ["h264_nvenc", "libx264"]
+
+    monkeypatch.setenv("YOUDUB_VIDEO_ENCODER", "bogus_codec")
+    with pytest.raises(ApiError) as error:
+        export._select_video_encoders("ffmpeg")
+    assert error.value.content["error"]["code"] == "INVALID_CONFIG"
+
+
+def test_hardware_encoder_failure_cleans_partial_file_and_falls_back_to_libx264(monkeypatch, context):
+    monkeypatch.setenv("YOUDUB_VIDEO_ENCODER", "h264_nvenc")
+    attempts: list[list[str]] = []
+
+    def fake_run_media(command, **kwargs):
+        attempts.append(command)
+        out = Path(command[-1])
+        codec = command[command.index("-c:v") + 1]
+        if codec == "h264_nvenc":
+            out.write_bytes(b"corrupt-partial")
+            return subprocess.CompletedProcess(command, 1, "", "Cannot load nvcuda.dll")
+        assert not out.exists(), "partial file from failed hardware attempt must be removed before fallback"
+        out.write_bytes(b"clean-cpu-video")
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr(media, "_run_media", fake_run_media)
+    result = export.run(context, lambda *_: None, output_dir=context.work_dir / "output")
+    assert [cmd[cmd.index("-c:v") + 1] for cmd in attempts] == ["h264_nvenc", "libx264"]
+    assert result.output_files["video"].read_bytes() == b"clean-cpu-video"
+
+
+def test_hardware_encoder_cancellation_does_not_fall_back_to_cpu(monkeypatch, context):
+    monkeypatch.setenv("YOUDUB_VIDEO_ENCODER", "h264_nvenc")
+    attempts: list[str] = []
+
+    def fake_run_media(command, **kwargs):
+        attempts.append(command[command.index("-c:v") + 1])
+        raise OperationCancelledError("export cancelled")
+
+    monkeypatch.setattr(media, "_run_media", fake_run_media)
+    with pytest.raises(OperationCancelledError):
+        export.run(context, lambda *_: None, output_dir=context.work_dir / "output")
+    assert attempts == ["h264_nvenc"]

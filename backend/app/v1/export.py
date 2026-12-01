@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import functools
 import json
+import logging
 import os
 import platform
 import shutil
+import subprocess
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -19,6 +22,22 @@ from .errors import ApiError
 from .segments import Segment, Transcript, Translation, read_transcript, read_translation
 from .sentence_split import split_sentence_by_punctuation
 from .steps import Completed, StageContext
+
+_LOGGER = logging.getLogger(__name__)
+
+_VIDEO_ENCODER_CANDIDATES: dict[str, tuple[str, ...]] = {
+    "Darwin": ("h264_videotoolbox",),
+    "Windows": ("h264_nvenc", "h264_qsv", "h264_amf"),
+    "Linux": ("h264_nvenc", "h264_qsv"),
+}
+
+_VIDEO_ENCODER_ARGS: dict[str, tuple[str, ...]] = {
+    "h264_videotoolbox": ("-c:v", "h264_videotoolbox", "-q:v", "65"),
+    "h264_nvenc": ("-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", "23", "-b:v", "0"),
+    "h264_qsv": ("-c:v", "h264_qsv", "-preset", "fast", "-global_quality", "23"),
+    "h264_amf": ("-c:v", "h264_amf", "-quality", "balanced", "-rc", "cqp", "-qp_i", "23", "-qp_p", "23"),
+    "libx264": ("-c:v", "libx264", "-preset", "fast", "-crf", "23"),
+}
 
 
 SUBTITLE_FONT_SIZES = {
@@ -216,6 +235,86 @@ def _font(language: str) -> str:
     return font
 
 
+@functools.lru_cache(maxsize=8)
+def _available_video_encoders(ffmpeg_exec: str) -> frozenset[str]:
+    """Query FFmpeg's compiled-in H.264 video encoders once per binary path."""
+    try:
+        proc = subprocess.run(
+            [ffmpeg_exec, "-hide_banner", "-encoders"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return frozenset()
+    if proc.returncode != 0:
+        return frozenset()
+    encoders: set[str] = set()
+    in_table = False
+    for line in proc.stdout.splitlines():
+        stripped = line.strip()
+        if not in_table:
+            if stripped.startswith("------"):
+                in_table = True
+            continue
+        parts = stripped.split()
+        if len(parts) >= 2 and parts[0].startswith("V"):
+            encoders.add(parts[1])
+    return frozenset(encoders)
+
+
+def _select_video_encoders(ffmpeg_exec: str) -> list[str]:
+    """Return an ordered list of H.264 encoders to attempt, ending with libx264."""
+    override = os.getenv("YOUDUB_VIDEO_ENCODER", "").strip().lower()
+    if override in {"cpu", "libx264"}:
+        return ["libx264"]
+    if override and override != "auto":
+        if override not in _VIDEO_ENCODER_ARGS:
+            raise ApiError(
+                422,
+                "INVALID_CONFIG",
+                f"Unsupported YOUDUB_VIDEO_ENCODER value: {override}.",
+                field="YOUDUB_VIDEO_ENCODER",
+                stage="export",
+            )
+        return [override, "libx264"]
+    available = _available_video_encoders(ffmpeg_exec)
+    candidates = [
+        name for name in _VIDEO_ENCODER_CANDIDATES.get(platform.system(), ())
+        if name in available
+    ]
+    return [*candidates, "libx264"]
+
+
+def _build_export_command(
+    ffmpeg_exec: str,
+    *,
+    video: Path,
+    audio: Path | None,
+    subtitle_style: str | None,
+    encoder: str,
+    final_video: Path,
+) -> list[str]:
+    command = [
+        ffmpeg_exec, "-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-xerror",
+        "-i", str(video.resolve()),
+    ]
+    if audio is not None:
+        command.extend(["-i", str(audio.resolve())])
+    if subtitle_style is not None:
+        command.extend(["-vf", f"subtitles=filename=translated.srt:force_style='{subtitle_style}'"])
+    command.extend([
+        "-map", "0:v:0", "-map", "1:a:0" if audio is not None else "0:a:0",
+        *_VIDEO_ENCODER_ARGS[encoder],
+        "-pix_fmt", "yuv420p", "-c:a", "aac", "-movflags", "+faststart",
+        str(final_video.resolve()),
+    ])
+    return command
+
+
 def run(context: StageContext, progress: Callable[[float | None, str], None], *,
         output_dir: Path, prepared_cues: list[tuple[int, int, str]] | None = None) -> Completed:
     include_subtitles = context.config.output_mode in {"subtitles", "both"}
@@ -268,29 +367,48 @@ def run(context: StageContext, progress: Callable[[float | None, str], None], *,
         return Completed(output_files=outputs)
 
     final_video = output / "video.mp4"
-    progress(None, "Rendering output video")
-    command = [
-        ffmpeg_binary(), "-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-xerror",
-        "-i", str(video.resolve()),
-    ]
-    if include_dubbing:
-        command.extend(["-i", str(outputs["audio"].resolve())])
+    ffmpeg_exec = ffmpeg_binary()
+    subtitle_style: str | None = None
     if include_subtitles:
         orientation = "portrait" if info["height"] > info["width"] else "landscape"
-        style = subtitle_style_for_orientation(orientation, _font(context.config.target_language),
-                                              context.config.target_language)
-        command.extend(["-vf", f"subtitles=filename=translated.srt:force_style='{style}'"])
-    command.extend([
-        "-map", "0:v:0", "-map", "1:a:0" if include_dubbing else "0:a:0", "-c:v", "libx264",
-        "-preset", "fast", "-crf", "23", "-pix_fmt", "yuv420p", "-c:a", "aac", "-movflags", "+faststart",
-        str(final_video.resolve()),
-    ])
-    try:
-        result = media._run_media(command, check_cancel=context.check_cancel, cwd=output.resolve())
-    except FileNotFoundError as exc:
-        raise ApiError(503, "RUNTIME_UNAVAILABLE", "ffmpeg is unavailable.", stage="export") from exc
-    if result.returncode != 0:
-        raise ApiError(500, "INTERNAL_ERROR", f"FFmpeg video export failed (exit {result.returncode}).",
+        subtitle_style = subtitle_style_for_orientation(
+            orientation,
+            _font(context.config.target_language),
+            context.config.target_language,
+        )
+    encoders = _select_video_encoders(ffmpeg_exec)
+    progress(None, "Rendering output video")
+    last_result: subprocess.CompletedProcess[str] | None = None
+    for index, encoder in enumerate(encoders):
+        context.check_cancel()
+        command = _build_export_command(
+            ffmpeg_exec,
+            video=video,
+            audio=outputs["audio"] if include_dubbing else None,
+            subtitle_style=subtitle_style,
+            encoder=encoder,
+            final_video=final_video,
+        )
+        try:
+            result = media._run_media(command, check_cancel=context.check_cancel, cwd=output.resolve())
+        except FileNotFoundError as exc:
+            raise ApiError(503, "RUNTIME_UNAVAILABLE", "ffmpeg is unavailable.", stage="export") from exc
+        last_result = result
+        if result.returncode == 0 and final_video.is_file() and final_video.stat().st_size > 0:
+            if index > 0:
+                _LOGGER.info("Video export succeeded with fallback encoder %s", encoder)
+            break
+        final_video.unlink(missing_ok=True)
+        if index + 1 < len(encoders):
+            _LOGGER.warning(
+                "Hardware video encoder %s failed (exit %s); falling back to %s",
+                encoder,
+                result.returncode,
+                encoders[index + 1],
+            )
+    if last_result is None or last_result.returncode != 0:
+        code = last_result.returncode if last_result is not None else -1
+        raise ApiError(500, "INTERNAL_ERROR", f"FFmpeg video export failed (exit {code}).",
                        stage="export", action="retry")
     if not final_video.is_file() or final_video.stat().st_size == 0:
         raise ApiError(500, "STAGE_OUTPUT_MISSING", "The output video was not produced.",
