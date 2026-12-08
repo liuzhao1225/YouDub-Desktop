@@ -347,33 +347,61 @@ export function GraphStudio({ draftStore, additionalWorkflows = [], renderWorkfl
     }))
   }
 
-  // Quick Whisper variant selector
+  // Quick ASR provider/model selector (Whisper + Qwen3-ASR)
   const recognizeNode = document.nodes.find((node) => node.type === 'youdub.transcribe' || node.type === 'youdub.recognize')
-  const recognizeDef = recognizeNode ? nodeDefinition(recognizeNode, allTypes) : undefined
-  const whisperModels = recognizeDef?.provider.models ?? []
-  const whisperPill = recognizeNode && whisperModels.length > 1 ? (
+  const asrDefs = recognizeNode
+    ? allTypes.filter((def) => def.type === recognizeNode.type && def.version === recognizeNode.typeVersion && (!def.provider.legacy || def.providerId === recognizeNode.provider.id))
+    : []
+  const asrModelChoices = asrDefs.flatMap((def) => {
+    const models = def.provider.models ?? []
+    return models.map((item) => {
+      const modelId = typeof item === 'string' ? item : item.id
+      const name = typeof item === 'string' ? item : (item.name || item.id)
+      const ready = typeof item === 'string' ? true : item.available !== false
+      const prefix = asrDefs.length > 1 && def.providerId === 'whisper' ? 'Whisper · ' : ''
+      return {
+        key: `${def.providerId}::${modelId}`,
+        providerId: def.providerId,
+        modelId,
+        label: `${prefix}${name}`,
+        shortLabel: def.providerId === 'qwen_asr' ? modelId.replace(/-hf$/, '') : modelId,
+        ready,
+      }
+    })
+  })
+  const selectedAsrChoice = recognizeNode
+    ? asrModelChoices.find((c) => c.providerId === recognizeNode.provider.id && c.modelId === (recognizeNode.provider.model || c.modelId))
+      ?? asrModelChoices.find((c) => c.providerId === recognizeNode.provider.id)
+    : undefined
+  const whisperPill = recognizeNode && asrModelChoices.length > 1 ? (
     <Select
-      value={recognizeNode.provider.model ?? ''}
+      value={selectedAsrChoice?.key ?? ''}
       onValueChange={(value) => {
         if (typeof value !== 'string' || locked) return
-        patchNodeOverride(recognizeNode.id, { provider: { ...recognizeNode.provider, model: value } })
+        const chosen = asrModelChoices.find((item) => item.key === value)
+        if (!chosen) return
+        patchNodeOverride(recognizeNode.id, {
+          provider: {
+            ...recognizeNode.provider,
+            id: chosen.providerId,
+            model: chosen.modelId,
+            device: recognizeNode.provider.id === chosen.providerId ? (recognizeNode.provider.device ?? 'auto') : 'auto',
+          },
+        })
       }}
     >
       <SelectTrigger aria-label={tx('studio.quick.asrModel')} disabled={locked} className={optionPillClassName}>
         <span className="text-subtle-foreground">{tx('studio.quick.asrModel')}</span>
-        <span className="min-w-0 truncate font-medium">{recognizeNode.provider.model || 'large-v3-turbo'}</span>
+        <span className="min-w-0 truncate font-medium">
+          {selectedAsrChoice?.shortLabel || recognizeNode.provider.model || 'large-v3-turbo'}
+        </span>
       </SelectTrigger>
       <SelectContent>
-        {whisperModels.map((item) => {
-          const id = typeof item === 'string' ? item : item.id
-          const name = typeof item === 'string' ? item : (item.name || item.id)
-          const ready = typeof item === 'string' ? true : item.available !== false
-          return (
-            <SelectItem key={id} value={id}>
-              {name}{ready ? ` · ${tx('resource.status.ready')}` : ''}
-            </SelectItem>
-          )
-        })}
+        {asrModelChoices.map((choice) => (
+          <SelectItem key={choice.key} value={choice.key}>
+            {choice.label}{choice.ready ? ` · ${tx('resource.status.ready')}` : ''}
+          </SelectItem>
+        ))}
       </SelectContent>
     </Select>
   ) : null

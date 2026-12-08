@@ -56,7 +56,13 @@ export function NodeSettings({ document, node, types, onChange, onClose, onOpen,
     <div className="flex items-center gap-2"><h2 className="min-w-0 flex-1 truncate font-semibold">{node.label || text(definition?.label, language) || node.type}</h2>{onClose && <Button disabled={readOnly} variant="ghost" size="icon-sm" aria-label={tx("workflow.settings.close.settings")} onClick={onClose}><X /></Button>}</div>
     {!definition && <InlineAlert>{tx("workflow.settings.the.required.node.plugin.or.version.is.unavailable")}</InlineAlert>}
     <label className="grid gap-2 text-sm">{tx("workflow.settings.name")}<Input disabled={readOnly} value={node.label ?? ''} placeholder={text(definition?.label, language) || node.type} onChange={(event) => replace({ ...node, label: event.target.value })} /></label>
-    <label className="grid gap-2 text-sm">{tx("workflow.settings.provider")}<NativeSelect className="min-w-0" disabled={readOnly} value={node.provider.id} onChange={(event) => replace({ ...node, provider: { id: event.target.value } })}>{!compatibleProviders.length && <option>{node.provider.id}</option>}{compatibleProviders.map((type) => <option key={type.providerId} value={type.providerId}>{text(type.provider.label, language) || type.providerId}</option>)}</NativeSelect></label>
+    <label className="grid gap-2 text-sm">{tx("workflow.settings.provider")}<NativeSelect className="min-w-0" disabled={readOnly} value={node.provider.id} onChange={(event) => {
+      const nextDef = compatibleProviders.find((type) => type.providerId === event.target.value)
+      const firstModel = nextDef?.provider.models?.find((item) => typeof item === 'string' || item.available !== false) ?? nextDef?.provider.models?.[0]
+      const modelId = firstModel ? (typeof firstModel === 'string' ? firstModel : firstModel.id) : undefined
+      const device = modelId ? (nextDef?.provider.execution === 'remote' ? 'remote' : 'auto') : undefined
+      replace({ ...node, provider: { id: event.target.value, ...(modelId ? { model: modelId, device } : {}) } })
+    }}>{!compatibleProviders.length && <option>{node.provider.id}</option>}{compatibleProviders.map((type) => <option key={type.providerId} value={type.providerId}>{text(type.provider.label, language) || type.providerId}</option>)}</NativeSelect></label>
     {models.length > 0 && <label className="grid gap-2 text-sm">{tx("workflow.settings.model")}<NativeSelect className="min-w-0" disabled={readOnly} value={node.provider.model ?? ''} onChange={(event) => {
       const selected = models.find(item => typeof item !== 'string' && item.id === event.target.value)
       const device = node.provider.device === 'auto' || selected && typeof selected !== 'string' && selected.devices?.includes(node.provider.device ?? '')

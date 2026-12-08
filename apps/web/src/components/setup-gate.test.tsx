@@ -20,9 +20,10 @@ const state: SetupState = { phase: 'models', version: '0.0.6', platform: 'darwin
 }
 const modelItems = Object.entries(requirements.providers).flatMap(([providerId, value]) => 'model' in value
   ? [{ providerId, model: value.model.id, downloadId: value.model.downloadId, label: providerId, automatic: true }] : [])
+const requiredModelManifest = modelManifest.filter(model => !('optional' in model && model.optional))
 const modelChoices: SetupState = {
   ...state,
-  models: modelManifest.map(model => ({ id: model.id, name: model.name, variant: model.variant, purpose: model.purpose, status: 'pending', received: 0, total: model.files.reduce((sum, file) => sum + file.size, 0), speed: 0 })),
+  models: requiredModelManifest.map(model => ({ id: model.id, name: model.name, variant: model.variant, purpose: model.purpose, status: 'pending', received: 0, total: model.files.reduce((sum, file) => sum + file.size, 0), speed: 0 })),
   resourceSelection: { required: true, prepared: false, items: modelItems, selections: modelItems.map(({ providerId, model }) => ({ providerId, model })) },
 }
 describe('first-run setup', () => {

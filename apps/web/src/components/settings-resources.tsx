@@ -31,13 +31,14 @@ import type { SettingsTab } from '@/components/settings/SettingsModal'
 import {
   mergeResourceEntries,
   resourceSetupState,
+  type HardwareGuidance,
   type ResourceAction,
   type ResourceEntry,
   type WhisperVariant,
   type YtDlpInfo,
 } from '@/runtime/setup-contracts'
 
-function toResourceEntryFromWhisper(entry: ResourceEntry, variant: WhisperVariant): ResourceEntry {
+function toResourceEntryFromVariant(entry: ResourceEntry, variant: WhisperVariant): ResourceEntry {
   const status =
     variant.status === 'downloading'
       ? 'preparing'
@@ -83,6 +84,43 @@ const WHISPER_DESC_KEYS: Record<string, MessageKey> = {
   tiny: 'settings.resources.whisper.desc.tiny',
 }
 
+const QWEN_ASR_DESC_KEYS: Record<string, MessageKey> = {
+  'Qwen3-ASR-0.6B-hf': 'settings.resources.qwenAsr.desc.Qwen3-ASR-0.6B-hf',
+  'Qwen3-ASR-1.7B-hf': 'settings.resources.qwenAsr.desc.Qwen3-ASR-1.7B-hf',
+}
+
+function formatMemoryGb(value: number): string {
+  return Math.abs(value - Math.round(value)) < 0.05 ? String(Math.round(value)) : value.toFixed(1)
+}
+
+function formatHardwareGuidance(guidance: HardwareGuidance | null | undefined, tx: TranslateFn): string | undefined {
+  if (!guidance) return undefined
+  if (guidance.tier === 'cpu') return tx('settings.resources.hardware.cpu')
+  if (typeof guidance.memoryGb !== 'number' || guidance.memoryGb <= 0) return undefined
+  const memory = formatMemoryGb(guidance.memoryGb)
+  const device = guidance.deviceName
+  if (guidance.backend === 'mps') {
+    if (guidance.tier === 'recommended') return tx('settings.resources.hardware.mpsRecommended', { device, memory })
+    if (guidance.tier === 'tight') return tx('settings.resources.hardware.mpsTight', { device, memory })
+    if (guidance.tier === 'low') return tx('settings.resources.hardware.mpsLow', { device, memory })
+    return undefined
+  }
+  if (guidance.tier === 'recommended') return tx('settings.resources.hardware.cudaRecommended', { device, memory })
+  if (guidance.tier === 'tight') return tx('settings.resources.hardware.cudaTight', { device, memory })
+  if (guidance.tier === 'low') return tx('settings.resources.hardware.cudaLow', { device, memory })
+  return undefined
+}
+
+function formatDubbingHardwareHint(guidance: HardwareGuidance | null | undefined, tx: TranslateFn): string | undefined {
+  if (!guidance) return undefined
+  if (guidance.tier === 'cpu') return tx('settings.resources.hardware.dubbingCpuHint')
+  if (guidance.backend === 'mps' || typeof guidance.memoryGb !== 'number' || guidance.memoryGb <= 0) return undefined
+  const memory = formatMemoryGb(guidance.memoryGb)
+  if (guidance.tier === 'tight') return tx('settings.resources.hardware.dubbingTightHint', { memory })
+  if (guidance.tier === 'low') return tx('settings.resources.hardware.dubbingLowHint', { memory })
+  return undefined
+}
+
 type TranslateFn = ReturnType<typeof useText>
 
 const ENV_DISPLAY_NAMES: Record<string, MessageKey> = {
@@ -94,6 +132,7 @@ const ENV_DISPLAY_NAMES: Record<string, MessageKey> = {
 function formatEnvironmentSubtitle(
   entry: ResourceEntry,
   ytDlp: YtDlpInfo | undefined,
+  hardwareGuidance: HardwareGuidance | null | undefined,
   tx: TranslateFn,
 ): string | undefined {
   if (entry.id === 'youdub.download') {
@@ -110,6 +149,10 @@ function formatEnvironmentSubtitle(
     return `yt-dlp ${version}`
   }
   const raw = entry.detail
+  if (entry.id === 'acceleration' && entry.status === 'ready') {
+    const guided = formatHardwareGuidance(hardwareGuidance, tx)
+    if (guided) return guided
+  }
   if (!raw) return undefined
   if (raw === 'Compute venv has not been created yet.') return tx('settings.resources.detail.venvMissing')
   if (raw === 'FFmpeg binary not found.') return tx('settings.resources.detail.ffmpegMissing')
@@ -140,16 +183,26 @@ interface ActiveTransfer {
   speed: number
 }
 
-function findActiveTransfer(modelEntries: ResourceEntry[], variants: WhisperVariant[]): ActiveTransfer | null {
-  const activeVariant = variants.find((v) => v.status === 'downloading') ?? variants.find((v) => v.status === 'paused')
-  if (activeVariant) {
-    return {
-      downloadId: activeVariant.downloadId,
-      label: `Whisper · ${activeVariant.id}`,
-      status: activeVariant.status === 'downloading' ? 'downloading' : 'paused',
-      received: activeVariant.received,
-      total: activeVariant.total,
-      speed: activeVariant.speed ?? 0,
+function findActiveTransfer(
+  modelEntries: ResourceEntry[],
+  whisperVariants: WhisperVariant[],
+  qwenAsrVariants: WhisperVariant[],
+): ActiveTransfer | null {
+  for (const [prefix, variants] of [
+    ['Whisper', whisperVariants],
+    ['Qwen3-ASR', qwenAsrVariants],
+  ] as const) {
+    const activeVariant =
+      variants.find((v) => v.status === 'downloading') ?? variants.find((v) => v.status === 'paused')
+    if (activeVariant) {
+      return {
+        downloadId: activeVariant.downloadId,
+        label: `${prefix} · ${activeVariant.id}`,
+        status: activeVariant.status === 'downloading' ? 'downloading' : 'paused',
+        received: activeVariant.received,
+        total: activeVariant.total,
+        speed: activeVariant.speed ?? 0,
+      }
     }
   }
   const activeEntry = modelEntries.find((e) => e.status === 'preparing') ?? modelEntries.find((e) => e.status === 'paused')
@@ -278,6 +331,7 @@ export function SettingsResources({ request, controller: sharedController, title
   const [ytDlpCheck, setYtDlpCheck] = useState<YtDlpInfo | null>(null)
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null)
   const [selectedWhisperId, setSelectedWhisperId] = useState<string | null>(null)
+  const [selectedQwenAsrId, setSelectedQwenAsrId] = useState<string | null>(null)
 
   const triggerYtDlpCheck = async (force: boolean) => {
     try {
@@ -390,8 +444,12 @@ export function SettingsResources({ request, controller: sharedController, title
 
   const environmentEntries = entries.filter((entry) => entry.group === 'environment')
   const modelEntries = entries.filter((entry) => entry.group === 'model')
-  const whisperVariants = inventory?.whisperVariants ?? []
+  const whisperVariants = inventory?.whisperVariants ?? inspection?.whisperVariants ?? []
   const installedWhisperVariants = whisperVariants.filter((variant) => variant.installed || variant.status === 'ready')
+  const qwenAsrVariants = inventory?.qwenAsrVariants ?? inspection?.qwenAsrVariants ?? []
+  const installedQwenAsrVariants = qwenAsrVariants.filter((variant) => variant.installed || variant.status === 'ready')
+  const hardwareGuidance = inspection?.hardwareGuidance ?? inventory?.hardwareGuidance
+  const dubbingHardwareHint = formatDubbingHardwareHint(hardwareGuidance, tx)
   const hasDownloadEntry = environmentEntries.some((entry) => entry.id === 'youdub.download')
   const showEnvironment = Boolean(inspection) && (environmentEntries.length > 0 || Boolean(inventory?.ytDlp))
 
@@ -409,9 +467,25 @@ export function SettingsResources({ request, controller: sharedController, title
     activeDownloadingVariant ??
     whisperVariants.find((variant) => variant.recommended) ??
     whisperVariants[0]
-  const effectiveModelEntries = modelEntries.map((entry) =>
-    entry.id === 'whisper' && currentWhisperVariant ? toResourceEntryFromWhisper(entry, currentWhisperVariant) : entry,
+
+  const activeDownloadingQwenAsr = qwenAsrVariants.find(
+    (variant) => variant.status === 'downloading' || variant.status === 'paused',
   )
+  const currentQwenAsrVariant =
+    (selectedQwenAsrId ? qwenAsrVariants.find((variant) => variant.id === selectedQwenAsrId) : undefined) ??
+    activeDownloadingQwenAsr ??
+    qwenAsrVariants.find((variant) => variant.recommended) ??
+    qwenAsrVariants[0]
+
+  const effectiveModelEntries = modelEntries.map((entry) => {
+    if (entry.id === 'whisper' && currentWhisperVariant) {
+      return toResourceEntryFromVariant(entry, currentWhisperVariant)
+    }
+    if (entry.id === 'qwen_asr' && currentQwenAsrVariant) {
+      return toResourceEntryFromVariant(entry, currentQwenAsrVariant)
+    }
+    return entry
+  })
 
   const anyWhisperReady = whisperEntry?.status === 'ready' || installedWhisperVariants.length > 0
   const subtitleReady = coreEnvReady && anyWhisperReady
@@ -430,7 +504,8 @@ export function SettingsResources({ request, controller: sharedController, title
         : 0
   const subtitleMissingBytes = targetWhisperMissingBytes
 
-  const otherModelEntries = effectiveModelEntries.filter((entry) => entry.id !== 'whisper')
+  const requiredModelEntries = effectiveModelEntries.filter((entry) => !entry.optional)
+  const otherModelEntries = requiredModelEntries.filter((entry) => entry.id !== 'whisper')
   const missingOtherModels = otherModelEntries.filter((entry) => entry.status !== 'ready')
   const dubbingReady = subtitleReady && missingOtherModels.length === 0
   const allMissingTargets = [
@@ -441,7 +516,7 @@ export function SettingsResources({ request, controller: sharedController, title
   ]
   const dubbingMissingBytes = targetWhisperMissingBytes + sumMissingBytes(missingOtherModels)
 
-  const activeTransfer = findActiveTransfer(effectiveModelEntries, whisperVariants)
+  const activeTransfer = findActiveTransfer(effectiveModelEntries, whisperVariants, qwenAsrVariants)
   const activeEnvEntry = !activeTransfer && preparing ? environmentEntries.find((e) => e.status === 'preparing') : undefined
   const activeEnvName = activeEnvEntry
     ? (ENV_DISPLAY_NAMES[activeEnvEntry.id] ? tx(ENV_DISPLAY_NAMES[activeEnvEntry.id]) : activeEnvEntry.name)
@@ -449,7 +524,7 @@ export function SettingsResources({ request, controller: sharedController, title
   const storage = inspection?.storage ?? inventory?.storage
   const llmReady = inspection?.llmReady ?? inventory?.llmReady
   const envReadyCount = environmentEntries.filter((entry) => entry.status === 'ready').length
-  const modelReadyCount = effectiveModelEntries.filter((entry) =>
+  const modelReadyCount = requiredModelEntries.filter((entry) =>
     entry.id === 'whisper' ? anyWhisperReady : entry.status === 'ready',
   ).length
 
@@ -632,6 +707,11 @@ export function SettingsResources({ request, controller: sharedController, title
               ready={dubbingReady}
               missingBytes={dubbingMissingBytes}
               tx={tx}
+              extra={
+                dubbingHardwareHint ? (
+                  <span className="text-xs text-muted-foreground">{dubbingHardwareHint}</span>
+                ) : null
+              }
               action={
                 allMissingTargets.length > 0 ? (
                   <Button
@@ -713,7 +793,7 @@ export function SettingsResources({ request, controller: sharedController, title
                   compact
                   hideVariant={isDownloadTool}
                   entry={entry}
-                  subtitle={formatEnvironmentSubtitle(entry, ytDlpInfo, tx)}
+                  subtitle={formatEnvironmentSubtitle(entry, ytDlpInfo, hardwareGuidance, tx)}
                   busy={isPauseOrResume ? false : (checking && !inspection) || preparing}
                   extraAction={isDownloadTool ? ytDlpUpdateButton : undefined}
                   statusSlot={isDownloadTool ? ytDlpStatusSlot : undefined}
@@ -756,28 +836,35 @@ export function SettingsResources({ request, controller: sharedController, title
         <SectionCard
           title={tx('settings.resources.local.models')}
           action={
-            <Tag tone={modelReadyCount === effectiveModelEntries.length ? 'success' : 'neutral'}>
-              {modelReadyCount} / {effectiveModelEntries.length}
+            <Tag tone={modelReadyCount === requiredModelEntries.length && requiredModelEntries.length > 0 ? 'success' : 'neutral'}>
+              {modelReadyCount} / {requiredModelEntries.length}
             </Tag>
           }
         >
           <div className="divide-y divide-border px-4">
             {effectiveModelEntries.map((entry) => {
               const isWhisper = entry.id === 'whisper' && Boolean(currentWhisperVariant)
+              const isQwenAsr = entry.id === 'qwen_asr' && Boolean(currentQwenAsrVariant)
               const targetId = entry.downloadId ?? entry.id
               const altVariant =
                 isWhisper && entry.status !== 'ready'
                   ? installedWhisperVariants.find((variant) => variant.id !== currentWhisperVariant?.id)
-                  : undefined
-              const whisperDescKey =
-                isWhisper && currentWhisperVariant ? WHISPER_DESC_KEYS[currentWhisperVariant.id] : undefined
+                  : isQwenAsr && entry.status !== 'ready'
+                    ? installedQwenAsrVariants.find((variant) => variant.id !== currentQwenAsrVariant?.id)
+                    : undefined
+              const descKey =
+                isWhisper && currentWhisperVariant
+                  ? WHISPER_DESC_KEYS[currentWhisperVariant.id]
+                  : isQwenAsr && currentQwenAsrVariant
+                    ? QWEN_ASR_DESC_KEYS[currentQwenAsrVariant.id]
+                    : undefined
               const isPauseOrResume = ['pause', 'resume'].some((action) => entry.actions.includes(action as ResourceAction))
               return (
                 <ResourceRow
                   key={entry.id}
                   compact
                   entry={entry}
-                  subtitle={whisperDescKey ? tx(whisperDescKey) : undefined}
+                  subtitle={descKey ? tx(descKey) : undefined}
                   busy={isPauseOrResume ? false : (checking && !inspection) || preparing}
                   variantControl={
                     isWhisper && currentWhisperVariant && whisperVariants.length > 0 ? (
@@ -800,22 +887,48 @@ export function SettingsResources({ request, controller: sharedController, title
                           </option>
                         ))}
                       </NativeSelect>
+                    ) : isQwenAsr && currentQwenAsrVariant && qwenAsrVariants.length > 0 ? (
+                      <NativeSelect
+                        size="sm"
+                        aria-label={tx('settings.resources.qwenAsr.selectVariant')}
+                        className="w-60 shrink-0"
+                        disabled={checking && !inspection}
+                        value={currentQwenAsrVariant.id}
+                        onChange={(event) => {
+                          setConfirmDeleteId(null)
+                          setSelectedQwenAsrId(event.target.value)
+                        }}
+                      >
+                        {qwenAsrVariants.map((variant) => (
+                          <option key={variant.id} value={variant.id}>
+                            {variant.id}
+                            {variant.recommended ? ` (${tx('settings.resources.recommended')})` : ''}
+                            {variant.installed || variant.status === 'ready' ? ` · ${tx('resource.status.ready')}` : ''}
+                          </option>
+                        ))}
+                      </NativeSelect>
                     ) : undefined
                   }
                   badge={
-                    altVariant ? (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setConfirmDeleteId(null)
-                          setSelectedWhisperId(altVariant.id)
-                        }}
-                        className="inline-flex cursor-pointer border-0 bg-transparent p-0"
-                      >
-                        <Tag tone="info">
-                          {tx('settings.resources.whisper.installedVariant', { variant: altVariant.id })}
-                        </Tag>
-                      </button>
+                    entry.optional || altVariant ? (
+                      <span className="inline-flex items-center gap-1.5">
+                        {entry.optional && <Tag tone="neutral">{tx('settings.resources.optional')}</Tag>}
+                        {altVariant && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setConfirmDeleteId(null)
+                              if (isWhisper) setSelectedWhisperId(altVariant.id)
+                              else if (isQwenAsr) setSelectedQwenAsrId(altVariant.id)
+                            }}
+                            className="inline-flex cursor-pointer border-0 bg-transparent p-0"
+                          >
+                            <Tag tone="info">
+                              {tx('settings.resources.whisper.installedVariant', { variant: altVariant.id })}
+                            </Tag>
+                          </button>
+                        )}
+                      </span>
                     ) : undefined
                   }
                   extraAction={

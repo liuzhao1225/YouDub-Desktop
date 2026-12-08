@@ -456,9 +456,12 @@ def create_app(
     @app.get("/api/runtime")
     async def get_runtime() -> dict[str, Any]:
         def _snapshot() -> dict[str, Any]:
+            accel = resources.compute_accelerator_status()
             return {
-                "devices": resources.detect_compute_devices(),
+                "devices": accel["devices"],
+                "hardwareGuidance": accel.get("guidance"),
                 "whisperVariants": resources._whisper_variants_payload(),
+                "qwenAsrVariants": resources._qwen_asr_variants_payload(),
                 "ytDlp": {"version": resources.yt_dlp_version()},
             }
 

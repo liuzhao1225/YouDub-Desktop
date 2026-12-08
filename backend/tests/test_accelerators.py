@@ -56,3 +56,30 @@ def test_mps_executes_work_before_becoming_selectable(monkeypatch, failed):
     devices = a.torch_devices(fake_torch(mps=True))
     assert devices[0]['id'] == 'mps' and devices[0]['available'] is not failed
     assert devices[-1]['id'] == 'cpu'
+
+
+def test_cuda_reports_memory_gb_and_voxcpm_hardware_guidance(monkeypatch):
+    monkeypatch.setattr(a, '_exercise', lambda torch, device: None)
+    torch_with_mem = NS(
+        version=NS(hip=None),
+        cuda=NS(
+            is_available=lambda: True,
+            device_count=lambda: 1,
+            get_device_name=lambda _idx: 'NVIDIA GeForce RTX 4070 Laptop GPU',
+            get_device_properties=lambda _idx: NS(total_memory=8 * 1024 ** 3),
+        ),
+        backends=NS(mps=None),
+    )
+    devices = a.torch_devices(torch_with_mem)
+    assert devices[0]['memory_gb'] == 8.0
+    assert a.voxcpm_hardware_guidance(devices[0]) == {
+        'backend': 'cuda',
+        'deviceName': 'NVIDIA GeForce RTX 4070 Laptop GPU',
+        'memoryGb': 8.0,
+        'tier': 'tight',
+    }
+    assert a.voxcpm_hardware_guidance({'backend': 'cuda', 'name': 'RTX 4090', 'memory_gb': 24.0})['tier'] == 'recommended'
+    assert a.voxcpm_hardware_guidance({'backend': 'cuda', 'name': 'RTX 3050', 'memory_gb': 6.0})['tier'] == 'low'
+    assert a.voxcpm_hardware_guidance({'backend': 'mps', 'name': 'Apple MPS', 'memory_gb': 32.0})['tier'] == 'recommended'
+    assert a.voxcpm_hardware_guidance({'backend': 'mps', 'name': 'Apple MPS', 'memory_gb': 16.0})['tier'] == 'tight'
+    assert a.voxcpm_hardware_guidance({'backend': 'cpu', 'name': 'CPU'})['tier'] == 'cpu'

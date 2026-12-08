@@ -97,8 +97,12 @@ def run(context: StageContext, progress: Callable[[float | None, str], None]) ->
 
     context.check_cancel()
     selected = context.config.asr
+    if selected.adapter == "qwen_asr":
+        from . import qwen_asr
+
+        return qwen_asr.run(context, progress)
     if selected.adapter != "whisper" or selected.device == "remote":
-        raise ApiError(422, "INVALID_CONFIG", "ASR requires a local Whisper model and device.",
+        raise ApiError(422, "INVALID_CONFIG", "ASR requires a local Whisper or Qwen3-ASR model and device.",
                        field="asr", stage="asr")
     if selected.model not in MODEL_NAMES:
         raise ApiError(503, "MODEL_NOT_READY", "The selected Whisper model is not supported.",

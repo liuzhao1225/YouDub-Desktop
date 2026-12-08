@@ -25,6 +25,54 @@ def _command(args: list[str]) -> str:
         return ""
 
 
+def _apple_unified_memory_gb() -> float | None:
+    if platform.system() != "Darwin":
+        return None
+    try:
+        total_bytes = int(os.sysconf("SC_PHYS_PAGES")) * int(os.sysconf("SC_PAGE_SIZE"))
+    except (AttributeError, OSError, ValueError):
+        return None
+    if total_bytes <= 0:
+        return None
+    return round(total_bytes / (1024 ** 3), 1)
+
+
+def _format_gb(value: float) -> str:
+    return f"{int(value)}" if abs(value - round(value)) < 0.05 else f"{value:.1f}"
+
+
+def voxcpm_hardware_guidance(device: dict) -> dict:
+    """Classify local accelerator capacity for VoxCPM2 voice-cloning guidance."""
+    backend = str(device.get("backend") or "cpu")
+    name = str(device.get("name") or backend.upper())
+    mem = device.get("memory_gb")
+    memory_gb = float(mem) if isinstance(mem, (int, float)) and mem > 0 else None
+
+    if backend in {"cuda", "rocm"}:
+        if memory_gb is None:
+            tier = "unknown"
+        elif memory_gb >= 11.5:
+            tier = "recommended"
+        elif memory_gb >= 7.5:
+            tier = "tight"
+        else:
+            tier = "low"
+        return {"backend": backend, "deviceName": name, "memoryGb": memory_gb, "tier": tier}
+
+    if backend == "mps":
+        if memory_gb is None:
+            tier = "unknown"
+        elif memory_gb >= 24.0:
+            tier = "recommended"
+        elif memory_gb >= 15.5:
+            tier = "tight"
+        else:
+            tier = "low"
+        return {"backend": backend, "deviceName": name, "memoryGb": memory_gb, "tier": tier}
+
+    return {"backend": "cpu", "deviceName": name, "memoryGb": memory_gb, "tier": "cpu"}
+
+
 def hardware() -> dict:
     system = platform.system()
     result = {"system": system, "arch": platform.machine().lower(), "gpus": []}
@@ -34,10 +82,20 @@ def hardware() -> dict:
         if candidate.is_file():
             smi = str(candidate)
     if smi:
-        output = _command([smi, "--query-gpu=name,driver_version,compute_cap", "--format=csv,noheader,nounits"])
+        output = _command([smi, "--query-gpu=name,driver_version,compute_cap,memory.total", "--format=csv,noheader,nounits"])
+        if not output:
+            output = _command([smi, "--query-gpu=name,driver_version,compute_cap", "--format=csv,noheader,nounits"])
         for row in csv.reader(output.splitlines()):
-            if len(row) == 3:
-                result["gpus"].append({"vendor": "nvidia", "name": row[0].strip(), "driver": row[1].strip(), "capability": row[2].strip()})
+            if len(row) >= 3:
+                gpu: dict = {"vendor": "nvidia", "name": row[0].strip(), "driver": row[1].strip(), "capability": row[2].strip()}
+                if len(row) >= 4:
+                    try:
+                        mem_mib = float(row[3].strip())
+                        if mem_mib > 0:
+                            gpu["memory_gb"] = round(mem_mib / 1024.0, 1)
+                    except ValueError:
+                        pass
+                result["gpus"].append(gpu)
     if system == "Windows":
         result["build"] = int(platform.version().split(".")[-1])
         shell = str(Path(os.environ.get("SystemRoot", "C:/Windows")) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe")
@@ -56,7 +114,11 @@ def hardware() -> dict:
         version = Path("/opt/rocm/.info/version")
         result["rocm"] = version.read_text().strip() if version.is_file() else ""
     elif system == "Darwin" and result["arch"] in {"arm64", "aarch64"}:
-        result["gpus"].append({"vendor": "apple", "name": "Apple Silicon"})
+        apple_gpu: dict = {"vendor": "apple", "name": "Apple Silicon"}
+        unified_gb = _apple_unified_memory_gb()
+        if unified_gb is not None:
+            apple_gpu["memory_gb"] = unified_gb
+        result["gpus"].append(apple_gpu)
     return result
 
 
@@ -82,8 +144,9 @@ def installation_plan(host: dict) -> dict:
         minimum = (570, 65) if system == "Windows" and modern else (570, 26) if modern else (527, 41) if system == "Windows" else (525, 60)
         if capability >= 5 and driver >= minimum:
             variant = "cu128" if modern else "cu126"
+            vram_label = f" · {_format_gb(gpu['memory_gb'])} GB" if gpu.get("memory_gb") else ""
             plan.update(backend="cuda", variant=variant, findLinks=f"https://download.pytorch.org/whl/{variant}/",
-                        detail=f"{gpu['name']} · CUDA {variant[2:4]}.{variant[4:]} · 驱动 {gpu['driver']}；安装后验证运算")
+                        detail=f"{gpu['name']}{vram_label} · CUDA {variant[2:4]}.{variant[4:]} · 驱动 {gpu['driver']}；安装后验证运算")
             return plan
     if nvidia:
         plan["detail"] = "已发现 NVIDIA GPU，但架构或驱动不满足兼容 CUDA 包要求；使用 CPU"
@@ -116,6 +179,7 @@ def torch_devices(torch) -> list[dict]:
     devices = []
     hip = getattr(getattr(torch, "version", None), "hip", None)
     if torch.cuda.is_available():
+        get_props = getattr(torch.cuda, "get_device_properties", None)
         for index in range(torch.cuda.device_count()):
             device = f"cuda:{index}"
             reason = None
@@ -123,8 +187,19 @@ def torch_devices(torch) -> list[dict]:
                 _exercise(torch, device)
             except Exception as exc:
                 reason = f"GPU 运算检查失败：{type(exc).__name__}: {exc}"
-            devices.append({"id": device, "name": torch.cuda.get_device_name(index), "backend": "rocm" if hip else "cuda",
-                            "available": reason is None, "unavailable_reason": reason})
+            memory_gb = None
+            if callable(get_props):
+                try:
+                    total_mem = getattr(get_props(index), "total_memory", 0)
+                    if isinstance(total_mem, (int, float)) and total_mem > 0:
+                        memory_gb = round(total_mem / (1024 ** 3), 1)
+                except Exception:
+                    memory_gb = None
+            entry = {"id": device, "name": torch.cuda.get_device_name(index), "backend": "rocm" if hip else "cuda",
+                     "available": reason is None, "unavailable_reason": reason}
+            if memory_gb is not None:
+                entry["memory_gb"] = memory_gb
+            devices.append(entry)
     mps = getattr(getattr(torch, "backends", None), "mps", None)
     if mps is not None and mps.is_built():
         reason = "Apple MPS 在此系统不可用"
@@ -134,7 +209,11 @@ def torch_devices(torch) -> list[dict]:
                 reason = None
             except Exception as exc:
                 reason = f"MPS 运算检查失败：{type(exc).__name__}: {exc}"
-        devices.append({"id": "mps", "name": "Apple MPS", "backend": "mps", "available": reason is None, "unavailable_reason": reason})
+        mps_entry = {"id": "mps", "name": "Apple MPS", "backend": "mps", "available": reason is None, "unavailable_reason": reason}
+        unified_gb = _apple_unified_memory_gb()
+        if unified_gb is not None:
+            mps_entry["memory_gb"] = unified_gb
+        devices.append(mps_entry)
     devices.append({"id": "cpu", "name": "CPU", "backend": "cpu", "available": True, "unavailable_reason": None})
     return devices
 
@@ -150,8 +229,10 @@ def detect_devices() -> list[dict]:
 def accelerator_status() -> dict:
     devices = detect_devices()
     selected = next(device for device in devices if device["available"])
-    detail = f"{selected['name']} · {selected['backend'].upper()}（运算检查通过）" if selected['backend'] != 'cpu' else "CPU：未启用 GPU 加速"
+    mem = selected.get("memory_gb")
+    mem_label = f" · {_format_gb(mem)} GB" if isinstance(mem, (int, float)) and mem > 0 else ""
+    detail = f"{selected['name']}{mem_label} · {selected['backend'].upper()}（运算检查通过）" if selected['backend'] != 'cpu' else "CPU：未启用 GPU 加速"
     failures = [device["unavailable_reason"] for device in devices if not device["available"]]
     if failures:
         detail += "；" + "；".join(failures)
-    return {"devices": devices, "backend": selected["backend"], "detail": detail}
+    return {"devices": devices, "backend": selected["backend"], "detail": detail, "guidance": voxcpm_hardware_guidance(selected)}

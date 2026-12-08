@@ -8,6 +8,7 @@ export interface ResourceEntry {
   name: string
   variant?: string
   group: 'environment' | 'model'
+  optional?: boolean
   status: ResourceStatus
   phase?: ResourcePhase
   actions: ResourceAction[]
@@ -27,7 +28,7 @@ type ResourceEntriesInput = {
     phase?: ResourcePhase; progress?: { received: number; total: number; speed?: number }
   }>
   models?: Array<{
-    id: string; name: string; variant?: string; status: string; received?: number; total?: number; speed?: number
+    id: string; name: string; variant?: string; optional?: boolean; status: string; received?: number; total?: number; speed?: number
     source?: string; error?: string
   }>
   requirements?: Array<{
@@ -101,6 +102,7 @@ export function resourceEntries(input: ResourceEntriesInput): ResourceEntry[] {
       name: model.name,
       variant: model.variant,
       group: 'model',
+      ...(model.optional ? { optional: true } : {}),
       status,
       phase,
       actions,

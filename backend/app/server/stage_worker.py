@@ -71,14 +71,22 @@ def _base_task_config(spec: dict[str, Any]) -> TaskConfig:
     has_subtitles = bool(spec.get("hasSubtitles", True))
     output_mode = "both" if (has_dubbing and has_subtitles) else "dubbing" if has_dubbing else "subtitles"
 
-    asr_model = str(provider.get("model") if operation == "speech.transcribe/v1" else "tiny")
+    asr_adapter = str(provider.get("id") or "whisper") if operation == "speech.transcribe/v1" else "whisper"
+    if asr_adapter not in {"whisper", "qwen_asr"}:
+        asr_adapter = "whisper"
+    default_asr_model = "Qwen3-ASR-0.6B-hf" if asr_adapter == "qwen_asr" else "tiny"
+    asr_model = str(provider.get("model") or default_asr_model) if operation == "speech.transcribe/v1" else "tiny"
     keep_bg = bool(cfg.get("keepBackground", True)) if has_dubbing else False
     voice_cfg = cfg.get("voice") if isinstance(cfg.get("voice"), dict) else {"mode": "source_clone"}
     need_sep = has_dubbing and (keep_bg or voice_cfg.get("mode") == "source_clone")
 
     use_aligner = output_mode == "both" and operation == "subtitles.align/v1" and tgt_lang in {"zh", "en"}
     requested = provider.get("device")
-    asr_device = _resolve_device(requested, allow_mps=False) if operation == "speech.transcribe/v1" else "cpu"
+    asr_device = (
+        _resolve_device(requested, allow_mps=(asr_adapter == "qwen_asr"))
+        if operation == "speech.transcribe/v1"
+        else "cpu"
+    )
     tts_device = "cpu"
     if has_dubbing and operation == "speech.synthesize/v1":
         tts_device = _resolve_device(requested, allow_mps=True)
@@ -93,7 +101,7 @@ def _base_task_config(spec: dict[str, Any]) -> TaskConfig:
         "output_mode": output_mode,
         "keep_background": keep_bg,
         "asr": {
-            "adapter": "whisper",
+            "adapter": asr_adapter,
             "model": asr_model,
             "device": asr_device,
             **({"initial_prompt": cfg["initialPrompt"]} if cfg.get("initialPrompt") else {}),

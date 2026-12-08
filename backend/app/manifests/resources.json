@@ -17,6 +17,7 @@
     "whisper": { "dependencyGroups": ["media", "whisper"], "model": { "id": "tiny", "downloadId": "whisper" } },
     "voxcpm": { "dependencyGroups": ["media", "voxcpm"], "model": { "id": "VoxCPM2", "downloadId": "voxcpm" } },
     "demucs": { "dependencyGroups": ["media", "demucs"], "model": { "id": "htdemucs", "downloadId": "demucs" } },
-    "qwen_forced_aligner": { "dependencyGroups": ["media", "qwen_forced_aligner"], "model": { "id": "Qwen3-ForcedAligner-0.6B-hf", "downloadId": "qwen" } }
+    "qwen_forced_aligner": { "dependencyGroups": ["media", "qwen_forced_aligner"], "model": { "id": "Qwen3-ForcedAligner-0.6B-hf", "downloadId": "qwen" } },
+    "qwen_asr": { "dependencyGroups": ["media", "qwen_forced_aligner"], "optional": true, "model": { "id": "Qwen3-ASR-0.6B-hf", "downloadId": "qwen_asr:Qwen3-ASR-0.6B-hf" } }
   }
 }

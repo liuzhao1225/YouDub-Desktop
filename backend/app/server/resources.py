@@ -24,7 +24,7 @@ from typing import Any
 
 import httpx
 
-from ..accelerators import detect_devices, hardware, installation_plan
+from ..accelerators import detect_devices, hardware, installation_plan, voxcpm_hardware_guidance
 from ..config import ffmpeg_binary, ffprobe_binary
 from .errors import AppError
 from .events import EventHub
@@ -430,6 +430,7 @@ class ResourceManager:
                 "detail": detail,
                 "plan": plan,
                 "installed": ready,
+                "guidance": voxcpm_hardware_guidance(selected),
             }
             # Only cache when underlying probes succeeded (never pin transient probe timeouts/errors).
             probe_failed = any(d.get("id") == "accelerator" and d.get("unavailable_reason") for d in devices)
@@ -750,15 +751,23 @@ class ResourceManager:
     def _model_entry(self, base_id: str) -> dict[str, Any] | None:
         return next((m for m in self._models_manifest if m["id"] == base_id), None)
 
+    def _has_variants(self, base_id: str) -> bool:
+        spec = self._model_entry(base_id)
+        return bool(spec and isinstance(spec.get("variants"), dict))
+
+    def _is_model_target(self, target: str) -> bool:
+        base_id = target.partition(":")[0]
+        return self._model_entry(base_id) is not None
+
     def _model_spec(self, download_id: str) -> tuple[dict[str, Any], str, list[dict[str, Any]]]:
-        """Resolve a model id ('whisper', 'whisper:small', 'voxcpm', 'demucs', 'qwen')."""
+        """Resolve a model id ('whisper', 'whisper:small', 'voxcpm', 'demucs', 'qwen', 'qwen_asr:Qwen3-ASR-0.6B-hf')."""
         base_id, _, variant = download_id.partition(":")
         spec = self._model_entry(base_id)
         if spec is None:
             raise AppError(404, "RESOURCE_NOT_FOUND", f"Unknown model resource: {download_id}")
         variants = spec.get("variants")
         if isinstance(variants, dict):
-            chosen_variant = variant or spec.get("variant") or "large-v3-turbo"
+            chosen_variant = variant or str(spec.get("variant") or next(iter(variants)))
             files = variants.get(chosen_variant)
             if not files:
                 raise AppError(404, "RESOURCE_NOT_FOUND", f"Unknown variant {chosen_variant!r} for {base_id}")
@@ -798,24 +807,30 @@ class ResourceManager:
             return False
         if base_id == "voxcpm":
             return self._voxcpm_files_present(root)
-        download_id = f"{base_id}:{variant}" if variant and base_id == "whisper" else base_id
+        download_id = f"{base_id}:{variant}" if variant and self._has_variants(base_id) else base_id
         try:
             _, _, files = self._model_spec(download_id)
         except AppError:
             return False
         return all((root / f["path"]).is_file() and (root / f["path"]).stat().st_size > 0 for f in files)
 
-    def installed_whisper_variants(self) -> list[str]:
-        spec = self._model_entry("whisper")
+    def installed_model_variants(self, base_id: str) -> list[str]:
+        spec = self._model_entry(base_id)
         if not spec or not isinstance(spec.get("variants"), dict):
             return []
-        return [v for v in spec["variants"] if self.is_model_ready("whisper", v)]
+        return [v for v in spec["variants"] if self.is_model_ready(base_id, v)]
+
+    def installed_whisper_variants(self) -> list[str]:
+        return self.installed_model_variants("whisper")
+
+    def installed_qwen_asr_variants(self) -> list[str]:
+        return self.installed_model_variants("qwen_asr")
 
     def model_disk_bytes(self, base_id: str, variant: str | None = None) -> int:
         root = self.model_dir(base_id)
         if root is None or not root.is_dir():
             return 0
-        download_id = f"{base_id}:{variant}" if variant and base_id == "whisper" else base_id
+        download_id = f"{base_id}:{variant}" if variant and self._has_variants(base_id) else base_id
         try:
             _, _, files = self._model_spec(download_id)
         except AppError:
@@ -964,13 +979,14 @@ class ResourceManager:
         spec = self._model_entry(base_id)
         if spec is None:
             raise KeyError(base_id)
+        has_variants = self._has_variants(base_id)
         chosen_variant = variant or str(spec.get("variant") or "")
-        download_key = f"{base_id}:{chosen_variant}" if base_id == "whisper" else base_id
+        download_key = f"{base_id}:{chosen_variant}" if has_variants else base_id
         _, _, files = self._model_spec(download_key)
         expected_total = sum(int(f.get("size") or 0) for f in files)
-        ready = self.is_model_ready(base_id, chosen_variant if base_id == "whisper" else None)
+        ready = self.is_model_ready(base_id, chosen_variant if has_variants else None)
 
-        live = self._state.models.get(download_key) or (self._state.models.get("whisper") if base_id == "whisper" else None)
+        live = self._state.models.get(download_key) or (self._state.models.get(base_id) if has_variants else None)
         if live and live.status in {"downloading", "paused", "failed"}:
             status = live.status
             received = live.received
@@ -987,43 +1003,47 @@ class ResourceManager:
             source = None
 
         return {
-            "id": download_key if (base_id == "whisper" and chosen_variant and chosen_variant != spec.get("variant")) else base_id,
+            "id": download_key if (has_variants and chosen_variant and chosen_variant != spec.get("variant")) else base_id,
             "downloadId": download_key,
             "name": spec["name"],
             "variant": chosen_variant,
             "purpose": spec["purpose"],
+            **({"optional": True} if spec.get("optional") else {}),
             "status": status,
             "received": received,
             "total": total,
             "speed": speed,
-            "diskBytes": self.model_disk_bytes(base_id, chosen_variant if base_id == "whisper" else None),
+            "diskBytes": self.model_disk_bytes(base_id, chosen_variant if has_variants else None),
             "source": source,
             "error": error,
             **({"log": live.log} if live and live.log else {}),
         }
 
-    def _all_model_dicts(self) -> list[dict[str, Any]]:
+    def _all_model_dicts(self, *, include_optional: bool = True) -> list[dict[str, Any]]:
         result: list[dict[str, Any]] = []
         for spec in self._models_manifest:
+            if not include_optional and spec.get("optional"):
+                continue
             result.append(self._model_status_dict(spec["id"], spec.get("variant")))
         return result
 
-    def _whisper_variants_payload(self) -> list[dict[str, Any]]:
-        spec = self._model_entry("whisper") or {}
+    def _model_variants_payload(self, base_id: str) -> list[dict[str, Any]]:
+        spec = self._model_entry(base_id) or {}
         variants = spec.get("variants") or {}
-        installed = set(self.installed_whisper_variants())
+        recommended_id = str(spec.get("variant") or "")
+        installed = set(self.installed_model_variants(base_id))
         out: list[dict[str, Any]] = []
         for vid, files in variants.items():
-            key = f"whisper:{vid}"
+            key = f"{base_id}:{vid}"
             live = self._state.models.get(key)
             status = live.status if live and live.status in {"downloading", "paused", "failed"} else ("ready" if vid in installed else "pending")
             expected_total = sum(int(f.get("size") or 0) for f in files)
-            disk_bytes = self.model_disk_bytes("whisper", vid)
+            disk_bytes = self.model_disk_bytes(base_id, vid)
             out.append(
                 {
                     "id": vid,
                     "downloadId": key,
-                    "recommended": vid == "large-v3-turbo",
+                    "recommended": vid == recommended_id,
                     "status": status,
                     "installed": vid in installed,
                     "received": live.received if live else (disk_bytes or expected_total if vid in installed else 0),
@@ -1037,9 +1057,15 @@ class ResourceManager:
             )
         return out
 
+    def _whisper_variants_payload(self) -> list[dict[str, Any]]:
+        return self._model_variants_payload("whisper")
+
+    def _qwen_asr_variants_payload(self) -> list[dict[str, Any]]:
+        return self._model_variants_payload("qwen_asr")
+
     def setup_state(self) -> dict[str, Any]:
         env_steps = self._environment_steps()
-        models = self._all_model_dicts()
+        models = self._all_model_dicts(include_optional=False)
         data = self._data_root()
         if data is None:
             return {
@@ -1165,13 +1191,15 @@ class ResourceManager:
                 **({"reason": " ".join(reasons)} if reasons else {}),
             }
 
-        if provider_id in {"whisper", "voxcpm", "demucs", "qwen", "qwen_forced_aligner"}:
+        if provider_id in {"whisper", "voxcpm", "demucs", "qwen", "qwen_forced_aligner", "qwen_asr"}:
             base_id = "qwen" if provider_id in {"qwen", "qwen_forced_aligner"} else provider_id
             ff, fp = self.resolve_ffmpeg()
             req_key = "qwen_forced_aligner" if base_id == "qwen" else base_id
             missing_pkgs = self._missing_groups_for_provider(req_key)
-            chosen_model = str(model or ("large-v3-turbo" if base_id == "whisper" else ""))
-            weights_ready = self.is_model_ready(base_id, chosen_model if base_id == "whisper" else None)
+            has_variants = self._has_variants(base_id)
+            spec = self._model_entry(base_id) or {}
+            chosen_model = str(model or (spec.get("variant") if has_variants else ""))
+            weights_ready = self.is_model_ready(base_id, chosen_model if has_variants else None)
             ready = bool(ff and fp) and not missing_pkgs and weights_ready
             reasons = []
             if not (ff and fp):
@@ -1180,12 +1208,12 @@ class ResourceManager:
                 reasons.append(f"Missing packages: {', '.join(missing_pkgs)}")
             if not weights_ready:
                 reasons.append(f"Model {chosen_model or base_id} weights not downloaded.")
-            download_id = f"whisper:{chosen_model}" if base_id == "whisper" else base_id
+            download_id = f"{base_id}:{chosen_model}" if has_variants else base_id
             return {
                 "providerId": provider_id,
                 **({"model": chosen_model} if chosen_model else {}),
                 "resourceId": download_id if not weights_ready else base_id,
-                "name": (self._model_entry(base_id) or {})["name"],
+                "name": spec["name"],
                 "downloadId": download_id,
                 "ready": ready,
                 "automatic": True,
@@ -1329,6 +1357,7 @@ class ResourceManager:
                 "name": model["name"],
                 "variant": model.get("variant", ""),
                 "group": "model",
+                **({"optional": True} if model.get("optional") else {}),
                 "status": entry_status,
                 "phase": phase,
                 "actions": actions,
@@ -1361,6 +1390,7 @@ class ResourceManager:
             if self._state.status in {"preparing", "failed"}
             else None
         )
+        accel = self.compute_accelerator_status()
         return {
             "version": APP_VERSION,
             "platform": sys.platform,
@@ -1371,6 +1401,8 @@ class ResourceManager:
             "items": items,
             "models": models,
             "whisperVariants": self._whisper_variants_payload(),
+            "qwenAsrVariants": self._qwen_asr_variants_payload(),
+            "hardwareGuidance": accel.get("guidance"),
             "ytDlp": self.yt_dlp_info(),
             "storage": self._storage_summary(),
             "llmReady": self._llm_ready(),
@@ -1398,7 +1430,7 @@ class ResourceManager:
             pid = str(sel.get("providerId") or "")
             base_id = "qwen" if pid in {"qwen", "qwen_forced_aligner"} else pid
             if any(m["id"] == base_id for m in self._models_manifest):
-                variant = str(sel.get("model") or "") if base_id == "whisper" else None
+                variant = str(sel.get("model") or "") if self._has_variants(base_id) else None
                 key = f"{base_id}:{variant}" if variant else base_id
                 if key not in seen_ids:
                     seen_ids.add(key)
@@ -1416,6 +1448,7 @@ class ResourceManager:
             if all_ready
             else "missing"
         )
+        accel = self.compute_accelerator_status()
         return {
             "status": status,
             "selections": selections,
@@ -1424,6 +1457,8 @@ class ResourceManager:
             "models": selected_models,
             "entries": entries,
             "whisperVariants": self._whisper_variants_payload(),
+            "qwenAsrVariants": self._qwen_asr_variants_payload(),
+            "hardwareGuidance": accel.get("guidance"),
             "ytDlp": self.yt_dlp_info(),
             "storage": self._storage_summary(),
             "llmReady": self._llm_ready(),
@@ -1588,10 +1623,11 @@ class ResourceManager:
                     file_path = target_dir / file_spec["path"]
                     file_path.unlink(missing_ok=True)
                     file_path.with_name(file_path.name + ".part").unlink(missing_ok=True)
-            download_key = f"{spec['id']}:{chosen_variant}" if spec["id"] == "whisper" else spec["id"]
+            has_variants = self._has_variants(spec["id"])
+            download_key = f"{spec['id']}:{chosen_variant}" if has_variants else spec["id"]
             self._state.models.pop(download_key, None)
-            if spec["id"] == "whisper" and chosen_variant == spec.get("variant"):
-                self._state.models.pop("whisper", None)
+            if has_variants and chosen_variant == spec.get("variant"):
+                self._state.models.pop(spec["id"], None)
             self.invalidate_probe_cache()
             self._emit_updated(force=True)
             return self.inventory()
@@ -1607,14 +1643,12 @@ class ResourceManager:
                 need_env = any(
                     t in {"python", "ffmpeg", "dependencies", "acceleration", "youdub.download", "youdub.media"}
                     for t in targets
-                ) or any(not t.startswith("whisper") and t not in {"voxcpm", "demucs", "qwen"} for t in targets)
+                ) or any(not self._is_model_target(t) for t in targets)
                 if need_env or self.resolve_ffmpeg() == (None, None) or self.compute_python() is None:
                     await self._prepare_environment(targets)
 
                 # 2. Download requested model weights
-                model_targets = [
-                    t for t in targets if t.startswith("whisper") or t in {"voxcpm", "demucs", "qwen"}
-                ]
+                model_targets = [t for t in targets if self._is_model_target(t)]
                 for download_id in model_targets:
                     if self._state.models.get(download_id) and self._state.models[download_id].pause_requested:
                         continue

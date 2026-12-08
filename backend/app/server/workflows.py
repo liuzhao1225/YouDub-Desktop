@@ -90,6 +90,7 @@ def build_node_types(settings: SettingsStore, resources: ResourceManager) -> lis
     local_devices = _resolve_model_devices(resources, allow_mps=True)
     whisper_devices = _resolve_model_devices(resources, allow_mps=False)
     installed_whisper = set(resources.installed_whisper_variants())
+    installed_qwen_asr = set(resources.installed_qwen_asr_variants())
     voxcpm_ready = resources.is_model_ready("voxcpm")
     demucs_ready = resources.is_model_ready("demucs")
     qwen_ready = resources.is_model_ready("qwen")
@@ -111,6 +112,22 @@ def build_node_types(settings: SettingsStore, resources: ResourceManager) -> lis
             "source_languages": ["auto", "en", "zh", "ja"],
         }
         for model_id, label in whisper_variants
+    ]
+
+    qwen_asr_variants = [
+        ("Qwen3-ASR-0.6B-hf", "Qwen3-ASR 0.6B (Recommended)"),
+        ("Qwen3-ASR-1.7B-hf", "Qwen3-ASR 1.7B"),
+    ]
+    qwen_asr_models = [
+        {
+            "id": model_id,
+            "name": label,
+            "available": model_id in installed_qwen_asr,
+            **({} if model_id in installed_qwen_asr else {"unavailableReason": f"{model_id} model is not downloaded."}),
+            "devices": local_devices,
+            "source_languages": ["auto", "zh", "en", "ja"],
+        }
+        for model_id, label in qwen_asr_variants
     ]
 
     llm_providers = settings.config.llm_providers or []
@@ -371,6 +388,74 @@ def build_node_types(settings: SettingsStore, resources: ResourceManager) -> lis
                             {"value": "auto", "label": _LANG_AUTO},
                             {"value": "en", "label": _LANG_EN},
                             {"value": "zh", "label": _LANG_ZH},
+                            {"value": "ja", "label": _LANG_JA},
+                        ],
+                    },
+                    "initialPrompt": {
+                        "type": "string",
+                        "default": "",
+                        "x-title": _lt("Recognition prompt", zh="识别提示词", ja="認識プロンプト"),
+                    },
+                },
+            },
+            "defaults": {"sourceLanguage": "auto"},
+            "ui": {"quickFields": ["sourceLanguage"]},
+            "corrections": {"outputPorts": ["transcript"], "schemaIds": ["youdub.transcript/v1"]},
+        },
+        {
+            "type": "youdub.transcribe",
+            "version": "1.0.0",
+            "label": _lt("Transcribe Speech", zh="语音识别", ja="音声認識"),
+            "category": "speech",
+            "providerId": "qwen_asr",
+            "operation": "speech.transcribe/v1",
+            "provider": {
+                "id": "qwen_asr",
+                "label": _lt("Qwen3-ASR", zh="Qwen3-ASR 本地识别", ja="Qwen3-ASR"),
+                "operations": [{"id": "speech.transcribe/v1"}],
+                "execution": "local",
+                "ready": bool(installed_qwen_asr),
+                "available": bool(installed_qwen_asr),
+                "models": qwen_asr_models,
+            },
+            "inputs": [
+                {
+                    "id": "audio",
+                    "label": _lt("Audio", zh="音频", ja="音声"),
+                    "kind": "artifact",
+                    "acceptedSchemaIds": ["audio/wav/v1"],
+                    "required": True,
+                },
+                {
+                    "id": "mediaInfo",
+                    "label": _lt("Media info", zh="媒体信息", ja="メディア情報"),
+                    "kind": "json",
+                    "acceptedSchemaIds": ["youdub.mediaInfo/v1"],
+                    "required": False,
+                },
+            ],
+            "outputs": [
+                {
+                    "name": "transcript",
+                    "label": _lt("Transcript", zh="识别文稿", ja="文字起こし"),
+                    "kind": "json",
+                    "schemaId": "youdub.transcript/v1",
+                    "required": True,
+                }
+            ],
+            "configSchema": {
+                "type": "object",
+                "properties": {
+                    "sourceLanguage": {
+                        "type": "string",
+                        "default": "auto",
+                        "x-title": _lt("Source language", zh="原文语言", ja="元の言語"),
+                        "x-short-title": _lt("Source", zh="原文语言", ja="元の言語"),
+                        "x-optionsFrom": "source_languages",
+                        "x-options": [
+                            {"value": "auto", "label": _LANG_AUTO},
+                            {"value": "zh", "label": _LANG_ZH},
+                            {"value": "en", "label": _LANG_EN},
                             {"value": "ja", "label": _LANG_JA},
                         ],
                     },

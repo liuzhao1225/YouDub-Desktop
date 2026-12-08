@@ -1290,7 +1290,7 @@ class TaskRunner:
         artifact_index = self._load_artifact_index(task_id)
         resolved_provider = dict(provider)
         if operation in _GPU_OPERATIONS and resolved_provider.get("device") in (None, "", "auto"):
-            allow_mps = operation != "speech.transcribe/v1"
+            allow_mps = operation != "speech.transcribe/v1" or resolved_provider.get("id") == "qwen_asr"
             avail = [d["id"] for d in self.resources.detect_compute_devices() if d.get("available")]
             chosen = next((d for d in avail if d.startswith("cuda:")), None)
             if chosen is None and allow_mps and "mps" in avail:

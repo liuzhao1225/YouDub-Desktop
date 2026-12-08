@@ -10,7 +10,7 @@ import { Progress } from './ui/progress'
 import { sizeLabel } from '@/lib/format'
 
 const names: Record<string, MessageKey> = { acceleration: 'resource.inference', dependencies: 'resource.pythonDeps', resources: 'setup.resources', 'youdub.download': 'resource.videoDownload' }
-const purposes: Record<string, MessageKey> = { whisper: 'setup.whisper', voxcpm: 'setup.voxcpm', demucs: 'setup.demucs', qwen: 'setup.qwen' }
+const purposes: Record<string, MessageKey> = { whisper: 'setup.whisper', qwen_asr: 'setup.qwen_asr', voxcpm: 'setup.voxcpm', demucs: 'setup.demucs', qwen: 'setup.qwen' }
 const icons = { prepare: Download, retry: RotateCcw, pause: Pause, resume: Play }
 export function ResourceRow({
   entry,

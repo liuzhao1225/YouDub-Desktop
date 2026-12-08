@@ -384,3 +384,95 @@ it('renders MPS backend, live environment preparing banner/activity without paus
   await waitFor(() => expect(within(dlRow).getByRole('button', { name: '重试 视频下载工具' })).toBeEnabled())
   expect(within(dlRow).getByText('pypi unreachable')).toBeInTheDocument()
 })
+
+it('renders optional Qwen3-ASR variants without blocking dubbing readiness and shows VRAM hardware guidance', async () => {
+  const readyInventory: ResourceInventory = {
+    ...inventory,
+    environment: [
+      { id: 'python', name: 'Python 3.12', status: 'ready' },
+      { id: 'ffmpeg', name: 'FFmpeg', status: 'ready' },
+      { id: 'dependencies', name: 'Python 依赖', status: 'ready' },
+      { id: 'acceleration', name: '计算加速', status: 'ready', detail: 'Backend: cuda' },
+    ],
+    models: [
+      { id: 'whisper', name: 'Whisper', variant: 'large-v3-turbo', purpose: '语音识别', received: 100, total: 100, speed: 0, status: 'ready' },
+      { id: 'voxcpm', name: 'VoxCPM2', variant: '', purpose: '声音克隆', received: 100, total: 100, speed: 0, status: 'ready' },
+      { id: 'qwen_asr', name: 'Qwen3-ASR', variant: 'Qwen3-ASR-0.6B-hf', purpose: '中文与多语种识别', optional: true, received: 0, total: 1580, speed: 0, status: 'pending' },
+    ],
+    whisperVariants: [
+      { id: 'large-v3-turbo', downloadId: 'whisper:large-v3-turbo', recommended: true, status: 'ready', installed: true, received: 100, total: 100 },
+    ],
+    qwenAsrVariants: [
+      { id: 'Qwen3-ASR-0.6B-hf', downloadId: 'qwen_asr:Qwen3-ASR-0.6B-hf', recommended: true, status: 'pending', installed: false, received: 0, total: 1580 },
+      { id: 'Qwen3-ASR-1.7B-hf', downloadId: 'qwen_asr:Qwen3-ASR-1.7B-hf', recommended: false, status: 'pending', installed: false, received: 0, total: 4090 },
+    ],
+    hardwareGuidance: {
+      backend: 'cuda',
+      deviceName: 'NVIDIA GeForce RTX 4070 Laptop GPU',
+      memoryGb: 8,
+      tier: 'tight',
+    },
+    resources: {
+      status: 'ready',
+      selections: [],
+      requirements: [],
+      environment: [
+        { id: 'python', name: 'Python 3.12', status: 'ready' },
+        { id: 'ffmpeg', name: 'FFmpeg', status: 'ready' },
+        { id: 'dependencies', name: 'Python 依赖', status: 'ready' },
+        { id: 'acceleration', name: '计算加速', status: 'ready', detail: 'Backend: cuda' },
+      ],
+      models: [
+        { id: 'whisper', name: 'Whisper', variant: 'large-v3-turbo', purpose: '语音识别', received: 100, total: 100, speed: 0, status: 'ready' },
+        { id: 'voxcpm', name: 'VoxCPM2', variant: '', purpose: '声音克隆', received: 100, total: 100, speed: 0, status: 'ready' },
+        { id: 'qwen_asr', name: 'Qwen3-ASR', variant: 'Qwen3-ASR-0.6B-hf', purpose: '中文与多语种识别', optional: true, received: 0, total: 1580, speed: 0, status: 'pending' },
+      ],
+      entries: [
+        { id: 'python', name: 'Python 3.12', group: 'environment', status: 'ready', actions: [], dependencies: [] },
+        { id: 'ffmpeg', name: 'FFmpeg', group: 'environment', status: 'ready', actions: [], dependencies: [] },
+        { id: 'dependencies', name: 'Python 依赖', group: 'environment', status: 'ready', actions: [], dependencies: [] },
+        { id: 'acceleration', name: '计算加速', group: 'environment', status: 'ready', actions: [], dependencies: [], detail: 'Backend: cuda' },
+        { id: 'whisper', downloadId: 'whisper:large-v3-turbo', name: 'Whisper', variant: 'large-v3-turbo', group: 'model', status: 'ready', actions: [], dependencies: [], progress: { received: 100, total: 100, speed: 0 } },
+        { id: 'voxcpm', downloadId: 'voxcpm', name: 'VoxCPM2', variant: '', group: 'model', status: 'ready', actions: [], dependencies: [], progress: { received: 100, total: 100, speed: 0 } },
+        { id: 'qwen_asr', downloadId: 'qwen_asr:Qwen3-ASR-0.6B-hf', name: 'Qwen3-ASR', variant: 'Qwen3-ASR-0.6B-hf', group: 'model', optional: true, status: 'pending', actions: ['prepare'], dependencies: [], progress: { received: 0, total: 1580, speed: 0 } },
+      ],
+    },
+  }
+  const readyInspection: ResourcePreparation = {
+    status: 'ready',
+    selections: [],
+    requirements: [],
+    environment: readyInventory.environment,
+    models: readyInventory.models.slice(0, 2),
+    entries: readyInventory.resources!.entries!.slice(0, 6),
+    hardwareGuidance: readyInventory.hardwareGuidance,
+  }
+  const request = vi.fn(async (path: string) => (path === '/api/resources' ? readyInventory : readyInspection))
+  render(<LanguageProvider><SettingsResources title="资源" request={request as never} /></LanguageProvider>)
+
+  // Tight 8 GB VRAM guidance appears on both the acceleration row and dubbing preset card.
+  expect(await screen.findByText('NVIDIA GeForce RTX 4070 Laptop GPU · 8 GB 显存（显存较紧凑，长视频配音耗时较长）')).toBeInTheDocument()
+  expect(screen.getByText('当前 8 GB 显存处理长视频配音耗时较长，建议关闭其他占显存程序。')).toBeInTheDocument()
+
+  // Optional Qwen3-ASR does not trigger "准备全套" when required models are ready.
+  expect(screen.queryByRole('button', { name: '准备全套' })).not.toBeInTheDocument()
+
+  const qwenRow = screen.getByRole('group', { name: 'Qwen3-ASR' })
+  expect(within(qwenRow).getByText('可选')).toBeInTheDocument()
+  const qwenSelect = within(qwenRow).getByLabelText('Qwen3-ASR 模型')
+  expect(qwenSelect).toHaveTextContent('Qwen3-ASR-0.6B-hf (推荐)')
+
+  const user = userEvent.setup()
+  await user.click(qwenSelect)
+  await user.click(await screen.findByRole('menuitem', { name: 'Qwen3-ASR-1.7B-hf' }))
+  await user.click(within(qwenRow).getByRole('button', { name: '下载 Qwen3-ASR' }))
+  await waitFor(() =>
+    expect(request).toHaveBeenCalledWith(
+      '/api/resources/prepare',
+      expect.objectContaining({
+        method: 'POST',
+        body: JSON.stringify({ resourceIds: ['qwen_asr:Qwen3-ASR-1.7B-hf'] }),
+      }),
+    ),
+  )
+})

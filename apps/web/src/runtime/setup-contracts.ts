@@ -9,9 +9,15 @@ export interface EnvironmentStep {
   activity?: string; log?: string; startedAt?: number; updatedAt?: number
 }
 export interface SetupModel {
-  id: string; name: string; variant: string; purpose: string
+  id: string; name: string; variant: string; purpose: string; optional?: boolean
   status: 'pending' | 'downloading' | 'paused' | 'ready' | 'failed'
   received: number; total: number; speed: number; diskBytes?: number; source?: string; error?: string; log?: string
+}
+export interface HardwareGuidance {
+  backend: 'cuda' | 'rocm' | 'mps' | 'cpu' | string
+  deviceName: string
+  memoryGb?: number | null
+  tier: 'recommended' | 'tight' | 'low' | 'cpu' | 'unknown'
 }
 export type SetupAction = 'pause' | 'resume' | 'retry' | 'delete'
 export interface ResourceSelection { providerId: string; model?: string }
@@ -29,6 +35,9 @@ export interface ResourcePreparation {
   status: 'missing' | 'preparing' | 'ready' | 'failed'
   selections: ResourceSelection[]; requirements: ResourceRequirement[]
   environment: EnvironmentStep[]; models: SetupModel[]; error?: string
+  whisperVariants?: WhisperVariant[]
+  qwenAsrVariants?: WhisperVariant[]
+  hardwareGuidance?: HardwareGuidance | null
   storage?: ResourceStorageInfo
   llmReady?: boolean
   ytDlp?: YtDlpInfo
@@ -72,6 +81,8 @@ export interface ResourceInventory {
   version: string; platform: string; arch: string; osVersion: string; homeDir: string
   environment: EnvironmentStep[]; items: ResourceItem[]; models: SetupModel[]; resources?: ResourcePreparation
   whisperVariants?: WhisperVariant[]
+  qwenAsrVariants?: WhisperVariant[]
+  hardwareGuidance?: HardwareGuidance | null
   ytDlp?: YtDlpInfo
   storage?: ResourceStorageInfo
   llmReady?: boolean

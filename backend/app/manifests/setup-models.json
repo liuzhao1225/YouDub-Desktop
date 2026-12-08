@@ -230,5 +230,211 @@
         ]
       }
     ]
+  },
+  {
+    "id": "qwen_asr",
+    "name": "Qwen3-ASR",
+    "variant": "Qwen3-ASR-0.6B-hf",
+    "purpose": "中文与多语种识别",
+    "optional": true,
+    "env": "YOUDUB_QWEN_ASR_MODELS_DIR",
+    "directory": "qwen3-asr",
+    "variants": {
+      "Qwen3-ASR-0.6B-hf": [
+        {
+          "path": "Qwen3-ASR-0.6B-hf/chat_template.jinja",
+          "size": 1434,
+          "sha256": "f50e6b694fbf4a683206e37869990d68333fe95d285730f084c838a34b0d98c2",
+          "url": "https://huggingface.co/Qwen/Qwen3-ASR-0.6B-hf/resolve/main/chat_template.jinja",
+          "mirrors": [
+            "https://modelscope.cn/api/v1/models/Qwen/Qwen3-ASR-0.6B-hf/repo?Revision=005b749cd1566dc579fe0238316087e2fc1945c0&FilePath=chat_template.jinja"
+          ]
+        },
+        {
+          "path": "Qwen3-ASR-0.6B-hf/config.json",
+          "size": 2398,
+          "sha256": "9eecf6f1b383e343889c2e6010e632590fa57d4bc678e151c7d6a160a0dfb04a",
+          "url": "https://huggingface.co/Qwen/Qwen3-ASR-0.6B-hf/resolve/main/config.json",
+          "mirrors": [
+            "https://modelscope.cn/api/v1/models/Qwen/Qwen3-ASR-0.6B-hf/repo?Revision=005b749cd1566dc579fe0238316087e2fc1945c0&FilePath=config.json"
+          ]
+        },
+        {
+          "path": "Qwen3-ASR-0.6B-hf/generation_config.json",
+          "size": 165,
+          "sha256": "9939fc9388b79bd70757f938b87381e817173d6a6158f5af6506c0b73e775c3c",
+          "url": "https://huggingface.co/Qwen/Qwen3-ASR-0.6B-hf/resolve/main/generation_config.json",
+          "mirrors": [
+            "https://modelscope.cn/api/v1/models/Qwen/Qwen3-ASR-0.6B-hf/repo?Revision=005b749cd1566dc579fe0238316087e2fc1945c0&FilePath=generation_config.json"
+          ]
+        },
+        {
+          "path": "Qwen3-ASR-0.6B-hf/model.safetensors",
+          "size": 1564928088,
+          "sha256": "d3f212dd20abecd315d830bc54ae3865e56ebfc3276484e57b771288ba27fd35",
+          "url": "https://huggingface.co/Qwen/Qwen3-ASR-0.6B-hf/resolve/main/model.safetensors",
+          "mirrors": [
+            "https://modelscope.cn/api/v1/models/Qwen/Qwen3-ASR-0.6B-hf/repo?Revision=005b749cd1566dc579fe0238316087e2fc1945c0&FilePath=model.safetensors"
+          ]
+        },
+        {
+          "path": "Qwen3-ASR-0.6B-hf/processor_config.json",
+          "size": 487,
+          "sha256": "bc0b230081b44e629dd5b9045b78495615c1831b4b9f4cffe97bd37e82a6156a",
+          "url": "https://huggingface.co/Qwen/Qwen3-ASR-0.6B-hf/resolve/main/processor_config.json",
+          "mirrors": [
+            "https://modelscope.cn/api/v1/models/Qwen/Qwen3-ASR-0.6B-hf/repo?Revision=005b749cd1566dc579fe0238316087e2fc1945c0&FilePath=processor_config.json"
+          ]
+        },
+        {
+          "path": "Qwen3-ASR-0.6B-hf/tokenizer.json",
+          "size": 11429653,
+          "sha256": "fe1fad59be22a41ee293363fcf95fdedbc7c93f3b49270b1d2e18bd1399a7a05",
+          "url": "https://huggingface.co/Qwen/Qwen3-ASR-0.6B-hf/resolve/main/tokenizer.json",
+          "mirrors": [
+            "https://modelscope.cn/api/v1/models/Qwen/Qwen3-ASR-0.6B-hf/repo?Revision=005b749cd1566dc579fe0238316087e2fc1945c0&FilePath=tokenizer.json"
+          ]
+        },
+        {
+          "path": "Qwen3-ASR-0.6B-hf/tokenizer_config.json",
+          "size": 998,
+          "sha256": "945e980986de2ca7768f3326bfdbb4fbea3406f972b8ae0be233089f2b253c11",
+          "url": "https://huggingface.co/Qwen/Qwen3-ASR-0.6B-hf/resolve/main/tokenizer_config.json",
+          "mirrors": [
+            "https://modelscope.cn/api/v1/models/Qwen/Qwen3-ASR-0.6B-hf/repo?Revision=005b749cd1566dc579fe0238316087e2fc1945c0&FilePath=tokenizer_config.json"
+          ]
+        }
+      ],
+      "Qwen3-ASR-1.7B-hf": [
+        {
+          "path": "Qwen3-ASR-1.7B-hf/chat_template.jinja",
+          "size": 1434,
+          "sha256": "f50e6b694fbf4a683206e37869990d68333fe95d285730f084c838a34b0d98c2",
+          "url": "https://huggingface.co/Qwen/Qwen3-ASR-1.7B-hf/resolve/main/chat_template.jinja",
+          "mirrors": [
+            "https://modelscope.cn/api/v1/models/Qwen/Qwen3-ASR-1.7B-hf/repo?Revision=fbdf079ca130130ace97d61dde535b3bebada633&FilePath=chat_template.jinja"
+          ]
+        },
+        {
+          "path": "Qwen3-ASR-1.7B-hf/config.json",
+          "size": 2399,
+          "sha256": "117ac8e63e2af7cae3665e5a632d6eb03f5f384915519ceb6403c15ec6533f63",
+          "url": "https://huggingface.co/Qwen/Qwen3-ASR-1.7B-hf/resolve/main/config.json",
+          "mirrors": [
+            "https://modelscope.cn/api/v1/models/Qwen/Qwen3-ASR-1.7B-hf/repo?Revision=fbdf079ca130130ace97d61dde535b3bebada633&FilePath=config.json"
+          ]
+        },
+        {
+          "path": "Qwen3-ASR-1.7B-hf/generation_config.json",
+          "size": 165,
+          "sha256": "9939fc9388b79bd70757f938b87381e817173d6a6158f5af6506c0b73e775c3c",
+          "url": "https://huggingface.co/Qwen/Qwen3-ASR-1.7B-hf/resolve/main/generation_config.json",
+          "mirrors": [
+            "https://modelscope.cn/api/v1/models/Qwen/Qwen3-ASR-1.7B-hf/repo?Revision=fbdf079ca130130ace97d61dde535b3bebada633&FilePath=generation_config.json"
+          ]
+        },
+        {
+          "path": "Qwen3-ASR-1.7B-hf/model.safetensors",
+          "size": 4076193080,
+          "sha256": "2db53c7d81bd9b8cbc6a074e89be2c968a0d373fb4ee68bb1b1e14f7042dfee1",
+          "url": "https://huggingface.co/Qwen/Qwen3-ASR-1.7B-hf/resolve/main/model.safetensors",
+          "mirrors": [
+            "https://modelscope.cn/api/v1/models/Qwen/Qwen3-ASR-1.7B-hf/repo?Revision=fbdf079ca130130ace97d61dde535b3bebada633&FilePath=model.safetensors"
+          ]
+        },
+        {
+          "path": "Qwen3-ASR-1.7B-hf/processor_config.json",
+          "size": 487,
+          "sha256": "bc0b230081b44e629dd5b9045b78495615c1831b4b9f4cffe97bd37e82a6156a",
+          "url": "https://huggingface.co/Qwen/Qwen3-ASR-1.7B-hf/resolve/main/processor_config.json",
+          "mirrors": [
+            "https://modelscope.cn/api/v1/models/Qwen/Qwen3-ASR-1.7B-hf/repo?Revision=fbdf079ca130130ace97d61dde535b3bebada633&FilePath=processor_config.json"
+          ]
+        },
+        {
+          "path": "Qwen3-ASR-1.7B-hf/tokenizer.json",
+          "size": 11429653,
+          "sha256": "fe1fad59be22a41ee293363fcf95fdedbc7c93f3b49270b1d2e18bd1399a7a05",
+          "url": "https://huggingface.co/Qwen/Qwen3-ASR-1.7B-hf/resolve/main/tokenizer.json",
+          "mirrors": [
+            "https://modelscope.cn/api/v1/models/Qwen/Qwen3-ASR-1.7B-hf/repo?Revision=fbdf079ca130130ace97d61dde535b3bebada633&FilePath=tokenizer.json"
+          ]
+        },
+        {
+          "path": "Qwen3-ASR-1.7B-hf/tokenizer_config.json",
+          "size": 998,
+          "sha256": "945e980986de2ca7768f3326bfdbb4fbea3406f972b8ae0be233089f2b253c11",
+          "url": "https://huggingface.co/Qwen/Qwen3-ASR-1.7B-hf/resolve/main/tokenizer_config.json",
+          "mirrors": [
+            "https://modelscope.cn/api/v1/models/Qwen/Qwen3-ASR-1.7B-hf/repo?Revision=fbdf079ca130130ace97d61dde535b3bebada633&FilePath=tokenizer_config.json"
+          ]
+        }
+      ]
+    },
+    "files": [
+      {
+        "path": "Qwen3-ASR-0.6B-hf/chat_template.jinja",
+        "size": 1434,
+        "sha256": "f50e6b694fbf4a683206e37869990d68333fe95d285730f084c838a34b0d98c2",
+        "url": "https://huggingface.co/Qwen/Qwen3-ASR-0.6B-hf/resolve/main/chat_template.jinja",
+        "mirrors": [
+          "https://modelscope.cn/api/v1/models/Qwen/Qwen3-ASR-0.6B-hf/repo?Revision=005b749cd1566dc579fe0238316087e2fc1945c0&FilePath=chat_template.jinja"
+        ]
+      },
+      {
+        "path": "Qwen3-ASR-0.6B-hf/config.json",
+        "size": 2398,
+        "sha256": "9eecf6f1b383e343889c2e6010e632590fa57d4bc678e151c7d6a160a0dfb04a",
+        "url": "https://huggingface.co/Qwen/Qwen3-ASR-0.6B-hf/resolve/main/config.json",
+        "mirrors": [
+          "https://modelscope.cn/api/v1/models/Qwen/Qwen3-ASR-0.6B-hf/repo?Revision=005b749cd1566dc579fe0238316087e2fc1945c0&FilePath=config.json"
+        ]
+      },
+      {
+        "path": "Qwen3-ASR-0.6B-hf/generation_config.json",
+        "size": 165,
+        "sha256": "9939fc9388b79bd70757f938b87381e817173d6a6158f5af6506c0b73e775c3c",
+        "url": "https://huggingface.co/Qwen/Qwen3-ASR-0.6B-hf/resolve/main/generation_config.json",
+        "mirrors": [
+          "https://modelscope.cn/api/v1/models/Qwen/Qwen3-ASR-0.6B-hf/repo?Revision=005b749cd1566dc579fe0238316087e2fc1945c0&FilePath=generation_config.json"
+        ]
+      },
+      {
+        "path": "Qwen3-ASR-0.6B-hf/model.safetensors",
+        "size": 1564928088,
+        "sha256": "d3f212dd20abecd315d830bc54ae3865e56ebfc3276484e57b771288ba27fd35",
+        "url": "https://huggingface.co/Qwen/Qwen3-ASR-0.6B-hf/resolve/main/model.safetensors",
+        "mirrors": [
+          "https://modelscope.cn/api/v1/models/Qwen/Qwen3-ASR-0.6B-hf/repo?Revision=005b749cd1566dc579fe0238316087e2fc1945c0&FilePath=model.safetensors"
+        ]
+      },
+      {
+        "path": "Qwen3-ASR-0.6B-hf/processor_config.json",
+        "size": 487,
+        "sha256": "bc0b230081b44e629dd5b9045b78495615c1831b4b9f4cffe97bd37e82a6156a",
+        "url": "https://huggingface.co/Qwen/Qwen3-ASR-0.6B-hf/resolve/main/processor_config.json",
+        "mirrors": [
+          "https://modelscope.cn/api/v1/models/Qwen/Qwen3-ASR-0.6B-hf/repo?Revision=005b749cd1566dc579fe0238316087e2fc1945c0&FilePath=processor_config.json"
+        ]
+      },
+      {
+        "path": "Qwen3-ASR-0.6B-hf/tokenizer.json",
+        "size": 11429653,
+        "sha256": "fe1fad59be22a41ee293363fcf95fdedbc7c93f3b49270b1d2e18bd1399a7a05",
+        "url": "https://huggingface.co/Qwen/Qwen3-ASR-0.6B-hf/resolve/main/tokenizer.json",
+        "mirrors": [
+          "https://modelscope.cn/api/v1/models/Qwen/Qwen3-ASR-0.6B-hf/repo?Revision=005b749cd1566dc579fe0238316087e2fc1945c0&FilePath=tokenizer.json"
+        ]
+      },
+      {
+        "path": "Qwen3-ASR-0.6B-hf/tokenizer_config.json",
+        "size": 998,
+        "sha256": "945e980986de2ca7768f3326bfdbb4fbea3406f972b8ae0be233089f2b253c11",
+        "url": "https://huggingface.co/Qwen/Qwen3-ASR-0.6B-hf/resolve/main/tokenizer_config.json",
+        "mirrors": [
+          "https://modelscope.cn/api/v1/models/Qwen/Qwen3-ASR-0.6B-hf/repo?Revision=005b749cd1566dc579fe0238316087e2fc1945c0&FilePath=tokenizer_config.json"
+        ]
+      }
+    ]
   }
 ]
