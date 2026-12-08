@@ -61,7 +61,7 @@ it('downloads the recommended Whisper variant by default', async () => {
   })
 
   render(<LanguageProvider><SettingsResources title="资源" request={request as never} /></LanguageProvider>)
-  const variantSelect = await screen.findByLabelText('Whisper 模型变体')
+  const variantSelect = await screen.findByLabelText('Whisper 模型')
   expect(variantSelect).toHaveTextContent('large-v3-turbo (推荐)')
 
   const user = userEvent.setup()
@@ -215,7 +215,7 @@ it('supports preset batch prepare, active variant pause, and 2-step delete, and 
     </LanguageProvider>,
   )
 
-  expect(await screen.findByRole('heading', { name: '工作流就绪概览' })).toBeInTheDocument()
+  expect(await screen.findByRole('heading', { name: '资源准备' })).toBeInTheDocument()
   expect(screen.queryByRole('button', { name: '诊断详情' })).not.toBeInTheDocument()
   expect(screen.getByText('未检测到可执行文件')).toBeInTheDocument()
   expect(screen.getByText('/Users/test/YouDub/models')).toBeInTheDocument()
@@ -227,7 +227,7 @@ it('supports preset batch prepare, active variant pause, and 2-step delete, and 
 
 
   // Note: tiny Whisper variant is already ready, so subtitle workflow only needs ffmpeg!
-  await user.click(screen.getByRole('button', { name: '一键准备字幕资源' }))
+  await user.click(screen.getByRole('button', { name: '准备字幕资源' }))
   await waitFor(() =>
     expect(request).toHaveBeenCalledWith(
       '/api/resources/prepare',
@@ -252,7 +252,7 @@ it('supports preset batch prepare, active variant pause, and 2-step delete, and 
   )
 
   // Switch inline Whisper variant selector to installed tiny and perform 2-step delete
-  await user.click(screen.getByLabelText('Whisper 模型变体'))
+  await user.click(screen.getByLabelText('Whisper 模型'))
   await user.click(await screen.findByRole('menuitem', { name: 'tiny · 可用' }))
   await user.click(screen.getByRole('button', { name: '移除模型权重 Whisper tiny' }))
   await user.click(screen.getByRole('button', { name: '确认移除 Whisper tiny' }))

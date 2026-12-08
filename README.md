@@ -128,7 +128,7 @@ npm start
 - `npm run dev:web` / `node scripts/dev.mjs --web-only`：仅启动浏览器前端与 Python 后端进行本地调试。
 - `npm run package:desktop -- --dir`：打包独立桌面应用；正式安装包、签名与发布见[发行流程](docs/releasing.md)。
 
-首次启动选择界面语言和数据目录，页面会检查 FFmpeg、`yt-dlp`、Python 依赖和本地模型准备状态（Whisper 默认使用 `large-v3-turbo`，也可按需切换下载其他 Whisper 模型或一键更新 `yt-dlp`）。
+首次启动选择界面语言和数据目录，页面会检查 FFmpeg、`yt-dlp`、Python 依赖和本地模型准备状态（Whisper 默认使用 `large-v3-turbo`，也可以切换下载其他 Whisper 模型或更新 `yt-dlp`）。
 
 ## 架构概览
 

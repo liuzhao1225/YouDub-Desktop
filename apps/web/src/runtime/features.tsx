@@ -1,17 +1,20 @@
-import { createContext, useContext, useSyncExternalStore, type AnchorHTMLAttributes, type MouseEvent, type ReactNode } from 'react'
+import { createContext, useContext, useSyncExternalStore, type AnchorHTMLAttributes, type FocusEvent, type MouseEvent, type PointerEvent, type ReactNode } from 'react'
 import type { ClientBindings, SlotMap, UseQuery } from '@/plugin/sdk'
 import type { Request as ApiRequest } from '@/plugin/runtime/types'
 import type { WorkflowDocument } from '@/plugin/contracts'
-import { QueryClient, QueryResource } from '@/plugin/runtime/query'
-import { WorkflowResourceChecks, changesResources } from '@/plugin/runtime/workflow-resources'
+import { QueryClient, QueryResource, type WorkflowDocuments } from '@/plugin/runtime/query'
+import { ResourcesController, WorkflowResourceChecks, changesResources } from '@/plugin/runtime/workflow-resources'
 import { StudioDraftStore } from '@/runtime/studio-draft'
 import { EventStreamClient } from '@/lib/api'
+import { preloadRouteChunks } from '@/lib/route-preload'
 
 export type NavigateFn = (path: string) => void
 export const NavigationContext = createContext<NavigateFn>(() => {})
+export const PrefetchContext = createContext<(href: string) => void>(() => {})
 
-export function Link({ href, onClick, target, rel, ...rest }: { href: string } & Omit<AnchorHTMLAttributes<HTMLAnchorElement>, 'href'>) {
+export function Link({ href, onClick, onPointerEnter, onFocus, target, rel, ...rest }: { href: string } & Omit<AnchorHTMLAttributes<HTMLAnchorElement>, 'href'>) {
   const navigate = useContext(NavigationContext)
+  const prefetch = useContext(PrefetchContext)
   function handleClick(event: MouseEvent<HTMLAnchorElement>) {
     onClick?.(event)
     if (event.defaultPrevented || target === '_blank' || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0) return
@@ -19,7 +22,15 @@ export function Link({ href, onClick, target, rel, ...rest }: { href: string } &
     event.preventDefault()
     navigate(href)
   }
-  return <a href={href} target={target} rel={rel} onClick={handleClick} {...rest} />
+  function handlePointerEnter(event: PointerEvent<HTMLAnchorElement>) {
+    onPointerEnter?.(event)
+    if (target !== '_blank' && !/^(?:https?:|mailto:|tel:)/i.test(href)) prefetch(href)
+  }
+  function handleFocus(event: FocusEvent<HTMLAnchorElement>) {
+    onFocus?.(event)
+    if (target !== '_blank' && !/^(?:https?:|mailto:|tel:)/i.test(href)) prefetch(href)
+  }
+  return <a href={href} target={target} rel={rel} onClick={handleClick} onPointerEnter={handlePointerEnter} onFocus={handleFocus} {...rest} />
 }
 
 export type SlotRegistry = {
@@ -39,6 +50,7 @@ export function createFeatures(
   const resourceChecks = new WorkflowResourceChecks(rawRequest, () => {
     window.dispatchEvent(new CustomEvent('youdub:resources-ready'))
   })
+  const resourcesController = new ResourcesController(rawRequest)
 
   // Coalesce synchronous same-turn invalidations so each subscribed resource refreshes once per microtask.
   const pendingRefreshes = new Set<QueryResource<unknown>>()
@@ -59,7 +71,10 @@ export function createFeatures(
     const result = await rawRequest<T>(path, init)
     const method = (init?.method ?? 'GET').toUpperCase()
     if (method !== 'GET') {
-      if (changesResources(path, method, init?.body)) resourceChecks.invalidate()
+      if (changesResources(path, method, init?.body)) {
+        resourceChecks.invalidate()
+        resourcesController.invalidate()
+      }
       if (path.startsWith('/api/llm/') || path.startsWith('/api/image/') || path.startsWith('/api/settings') || path.startsWith('/api/resources')) {
         refreshQueries((p) => p.startsWith('/api/node-types') || p.startsWith('/api/resources') || p.startsWith('/api/settings') || p.startsWith('/api/llm/') || p.startsWith('/api/image/'))
       }
@@ -85,14 +100,17 @@ export function createFeatures(
     events.on('task.deleted', () => refreshQueries((p) => p.startsWith('/api/tasks')))
     events.on('resources.updated', () => {
       resourceChecks.invalidate()
+      resourcesController.invalidate()
       refreshQueries((p) => p.startsWith('/api/resources') || p.startsWith('/api/node-types'))
     })
     events.on('providers.updated', () => {
       resourceChecks.invalidate()
+      resourcesController.invalidate()
       refreshQueries((p) => p.startsWith('/api/llm/') || p.startsWith('/api/image/') || p.startsWith('/api/node-types'))
     })
     events.on('settings.updated', () => {
       resourceChecks.invalidate()
+      resourcesController.invalidate()
       refreshQueries((p) => p.startsWith('/api/settings'))
     })
     events.on('connected', () => {
@@ -113,9 +131,62 @@ export function createFeatures(
       resource = path === 'workflow-documents'
         ? (wrappedClient.workflowDocuments() as unknown as QueryResource<T>)
         : wrappedClient.query<T>(path, pollMs, effectiveShouldPoll)
+      // Relay already-loaded workflow documents into single-document editor queries for 0 ms opens.
+      if (path.startsWith('/api/workflow-documents/') && !path.includes('?')) {
+        const docId = decodeURIComponent(path.slice('/api/workflow-documents/'.length))
+        const cachedList = queries.get('workflow-documents')?.getSnapshot().data as WorkflowDocuments | null | undefined
+        const matched = cachedList?.items.find((item) => item.id === docId)
+        if (matched) resource.seed(matched as unknown as T)
+      }
       queries.set(path, resource as QueryResource<unknown>)
     }
     return resource
+  }
+
+  const seedQuery = <T,>(path: string, data: T) => {
+    getQuery<T>(path).seed(data)
+  }
+
+  const prefetchRoute = (href: string) => {
+    preloadRouteChunks(href)
+    const pathname = href.split('?')[0].replace(/\/+$/, '') || '/'
+    if (pathname === '/') {
+      getQuery('/api/tasks?limit=12&offset=0').prefetch()
+      getQuery('/api/node-types').prefetch()
+      getQuery('workflow-documents').prefetch()
+      return
+    }
+    if (pathname === '/tasks') {
+      getQuery('/api/tasks?limit=20&offset=0').prefetch()
+      return
+    }
+    const taskNodeMatch = /^\/tasks\/([^/]+)\/nodes\/([^/]+)$/.exec(pathname)
+    if (taskNodeMatch) {
+      getQuery(`/api/tasks/${encodeURIComponent(decodeURIComponent(taskNodeMatch[1]))}/nodes/${encodeURIComponent(decodeURIComponent(taskNodeMatch[2]))}`).prefetch()
+      return
+    }
+    const taskMatch = /^\/tasks\/([^/]+)$/.exec(pathname)
+    if (taskMatch) {
+      getQuery(`/api/tasks/${encodeURIComponent(decodeURIComponent(taskMatch[1]))}`).prefetch()
+      return
+    }
+    if (pathname === '/workflows') {
+      getQuery('workflow-documents').prefetch()
+      getQuery('/api/node-types').prefetch()
+      return
+    }
+    const wfMatch = /^\/workflows\/([^/]+)(?:\/nodes\/[^/]+)?$/.exec(pathname)
+    if (wfMatch) {
+      getQuery('/api/node-types').prefetch()
+      const id = decodeURIComponent(wfMatch[1])
+      if (id !== 'new') {
+        getQuery(`/api/workflow-documents/${encodeURIComponent(id)}`).prefetch()
+      }
+      return
+    }
+    if (pathname === '/resources' || pathname === '/settings/resources') {
+      resourcesController.prefetch()
+    }
   }
 
   const useQuery: UseQuery = <T,>(path: string, pollMs?: number, shouldPoll?: (value: T) => boolean) => {
@@ -163,6 +234,9 @@ export function createFeatures(
     draftStore: new StudioDraftStore(),
     submissionStore: new StudioDraftStore(),
     events,
+    prefetchRoute,
+    seedQuery,
+    resourcesController,
   }
 }
 

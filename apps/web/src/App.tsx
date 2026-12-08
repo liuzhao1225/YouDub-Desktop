@@ -22,11 +22,20 @@ import {
   createFeatures,
   FeatureProvider,
   NavigationContext,
+  PrefetchContext,
   useFeatures,
   type SlotRegistry,
 } from '@/runtime/features'
+import {
+  loadLibraryModule,
+  loadSettingsModalModule,
+  loadSettingsResourcesModule,
+  loadWorkflowCanvasModule,
+  loadWorkflowTaskModule,
+  scheduleIdleWarmup,
+} from '@/lib/route-preload'
 import { matchRoute } from '@/plugin/domain-helpers'
-import type { NodeDetailProps, NodeEditorProps, PanelProps, SlotMap } from '@/plugin/sdk'
+import type { NodeDetailProps, NodeEditorProps, PanelProps, SlotMap, TaskPage } from '@/plugin/sdk'
 import { Studio } from '@/plugin/builtin/studio'
 import { WorkflowLibrary, WorkflowRoute } from '@/plugin/builtin/workflows'
 import { SynthesizeNodeEditor } from '@/plugin/builtin/workflow-settings'
@@ -36,16 +45,32 @@ import { SettingsActionContext, type SettingsFocusSection } from '@/lib/settings
 import { AppShell } from '@/components/shell/AppShell'
 import { Page } from '@/components/page-layout'
 import { Button } from '@/components/ui/button'
+import { taskNeedsPolling } from '@/plugin/runtime/query'
 
-// Only Studio paints on first load; heavy routes, the settings modal, and WorkflowCanvas load on demand.
-const Library = lazy(() => import('@/plugin/builtin/library').then((m) => ({ default: m.Library })))
-const TaskDetail = lazy(() => import('@/plugin/builtin/library').then((m) => ({ default: m.TaskDetail })))
-const TaskNodePage = lazy(() => import('@/plugin/builtin/workflow-task').then((m) => ({ default: m.TaskNodePage })))
-const TaskWorkflowPanel = lazy(() => import('@/plugin/builtin/workflow-task').then((m) => ({ default: m.TaskWorkflowPanel })))
-const TranscriptNodeDetails = lazy(() => import('@/plugin/builtin/workflow-task').then((m) => ({ default: m.TranscriptNodeDetails })))
-const TranslationNodeDetails = lazy(() => import('@/plugin/builtin/workflow-task').then((m) => ({ default: m.TranslationNodeDetails })))
-const SettingsResources = lazy(() => import('@/components/settings-resources').then((m) => ({ default: m.SettingsResources })))
-const SettingsModal = lazy(() => import('@/components/settings/SettingsModal').then((m) => ({ default: m.SettingsModal })))
+// Only Studio paints on first load; heavy routes, the settings modal, and WorkflowCanvas load on demand or on hover/idle.
+const Library = lazy(() => loadLibraryModule().then((m) => ({ default: m.Library })))
+const TaskDetail = lazy(() => loadLibraryModule().then((m) => ({ default: m.TaskDetail })))
+const TaskNodePage = lazy(() => loadWorkflowTaskModule().then((m) => ({ default: m.TaskNodePage })))
+const TaskWorkflowPanel = lazy(() => loadWorkflowTaskModule().then((m) => ({ default: m.TaskWorkflowPanel })))
+const TranscriptNodeDetails = lazy(() => loadWorkflowTaskModule().then((m) => ({ default: m.TranscriptNodeDetails })))
+const TranslationNodeDetails = lazy(() => loadWorkflowTaskModule().then((m) => ({ default: m.TranslationNodeDetails })))
+const SettingsResources = lazy(() => loadSettingsResourcesModule().then((m) => ({ default: m.SettingsResources })))
+const SettingsModal = lazy(() => loadSettingsModalModule().then((m) => ({ default: m.SettingsModal })))
+
+function RouteFallback() {
+  return (
+    <Page>
+      <div className="space-y-4 py-2" aria-busy="true">
+        <div className="h-7 w-44 animate-pulse rounded-lg bg-accent" />
+        <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+          {[0, 1, 2].map((i) => (
+            <div key={i} className="h-36 animate-pulse rounded-xl border border-border bg-accent/60" />
+          ))}
+        </div>
+      </div>
+    </Page>
+  )
+}
 
 interface RouterLocation {
   pathname: string
@@ -258,6 +283,16 @@ function Workbench({
       const currentHref = `${currentLocation.pathname}${currentLocation.search}`
       if (targetHref === currentHref) return
 
+      // Fast-path synchronous navigation when no unsaved-changes guard is active (zero microtask hop).
+      if (blockers.size === 0) {
+        if (typeof window !== 'undefined') {
+          window.history.pushState(null, '', targetHref)
+        }
+        currentLocation = next
+        notifyLocation()
+        return
+      }
+
       void runBlockers(targetHref).then((allowed) => {
         if (!allowed) return
         if (typeof window !== 'undefined') {
@@ -326,6 +361,31 @@ function Workbench({
   const location = useSyncExternalStore(controller.subscribeLocation, controller.getLocation, controller.getLocation)
   const settingsModal = useSyncExternalStore(controller.subscribeModal, controller.getModal, controller.getModal)
   const features = controller.features
+  // Reuse the Studio tasks query so Sidebar reflects live awaiting-review / running counts across all pages with zero extra requests.
+  const recentTasks = features.useQuery<TaskPage>('/api/tasks?limit=12&offset=0', 3000, (page) => page.items.some(taskNeedsPolling))
+  const taskBadge = useMemo(() => {
+    const items = recentTasks.data?.items ?? []
+    let awaitingReview = 0
+    let running = 0
+    for (const item of items) {
+      if (item.status === 'paused' || item.steps.some((step) => step.status === 'awaiting_review')) awaitingReview += 1
+      else if (['queued', 'running', 'waiting'].includes(item.status)) running += 1
+    }
+    return { awaitingReview, running }
+  }, [recentTasks.data])
+
+  // Idle warmup: preload common route chunks & lightweight views once first paint settles so subsequent tab clicks paint in <2 ms.
+  useEffect(() => {
+    return scheduleIdleWarmup(() => {
+      void loadLibraryModule()
+      void loadSettingsResourcesModule()
+      void loadSettingsModalModule()
+      void loadWorkflowCanvasModule()
+      features.prefetchRoute?.('/tasks')
+      features.prefetchRoute?.('/resources')
+    })
+  }, [features])
+
   // The settings modal chunk loads the first time it opens and stays mounted afterwards so it can animate closed.
   const [settingsMounted, setSettingsMounted] = useState(settingsModal.open)
   if (settingsModal.open && !settingsMounted) setSettingsMounted(true)
@@ -491,6 +551,7 @@ function Workbench({
         <Page>
           <SettingsResources
             request={features.request}
+            controller={features.resourcesController}
             title={tx('client.resources')}
             events={events}
             onOpenSettings={controller.openSettings}
@@ -513,28 +574,32 @@ function Workbench({
 
   return (
     <NavigationContext.Provider value={features.navigate}>
-      <SettingsActionContext.Provider value={controller.openSettings}>
-        <FeatureProvider value={features}>
-          <AppShell
-            pathname={location.pathname}
-            onNavigate={features.navigate}
-            onOpenSettings={openGeneralSettings}
-          >
-            <Suspense fallback={null}>{routeContent}</Suspense>
-          </AppShell>
-          {settingsMounted && (
-            <Suspense fallback={null}>
-              <SettingsModal
-                open={settingsModal.open}
-                onClose={closeSettingsModal}
-                initialTab={settingsModal.tab}
-                focusSection={settingsModal.focusSection}
-                request={features.request}
-              />
-            </Suspense>
-          )}
-        </FeatureProvider>
-      </SettingsActionContext.Provider>
+      <PrefetchContext.Provider value={features.prefetchRoute ?? (() => {})}>
+        <SettingsActionContext.Provider value={controller.openSettings}>
+          <FeatureProvider value={features}>
+            <AppShell
+              pathname={location.pathname}
+              onNavigate={features.navigate}
+              onPrefetch={features.prefetchRoute}
+              onOpenSettings={openGeneralSettings}
+              taskBadge={taskBadge}
+            >
+              <Suspense fallback={<RouteFallback />}>{routeContent}</Suspense>
+            </AppShell>
+            {settingsMounted && (
+              <Suspense fallback={null}>
+                <SettingsModal
+                  open={settingsModal.open}
+                  onClose={closeSettingsModal}
+                  initialTab={settingsModal.tab}
+                  focusSection={settingsModal.focusSection}
+                  request={features.request}
+                />
+              </Suspense>
+            )}
+          </FeatureProvider>
+        </SettingsActionContext.Provider>
+      </PrefetchContext.Provider>
     </NavigationContext.Provider>
   )
 }

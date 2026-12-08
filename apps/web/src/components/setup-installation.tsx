@@ -32,7 +32,10 @@ export function SetupInstallation({ path, busy, configure, pickDirectory }: {
     catch (failure) { setError(failure instanceof Error ? failure.message : String(failure)) }
   }
   return <form className="space-y-6" onSubmit={event => { event.preventDefault(); void submit() }}>
-    <PageTitle>{text('setup.installation')}</PageTitle>
+    <div className="space-y-1.5">
+      <PageTitle>{text('setup.installation')}</PageTitle>
+      <p className="text-sm text-muted-foreground">{text('setup.installationHint')}</p>
+    </div>
     <div className="space-y-2">
       <label htmlFor="setup-language" className="block text-sm font-medium">{text('nav.language')}</label>
       <NativeSelect id="setup-language" aria-label={text('nav.language')} value={language} disabled={busy || choosing} onChange={event => setLanguage(event.target.value)}>

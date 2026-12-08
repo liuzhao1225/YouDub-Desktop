@@ -3,7 +3,7 @@ import { Progress } from '@/components/ui/progress'
 import { Disclosure } from '@/components/ui/disclosure'
 import { Menu } from '@/components/ui/primitives/Menu'
 import { type Bindings } from '../sdk'
-import { useRef, useState, type ReactNode } from 'react'
+import { useDeferredValue, useRef, useState, type ReactNode } from 'react'
 import { ArrowLeft, AudioLines, Captions, Check, ChevronDown, Download, FileText, Film, ImageIcon, Loader2, RotateCw, Search, Square, Trash2 } from '@/lib/icons'
 import { Link, text, type PanelProps, type RouteProps, type TaskAction, type TaskNodeDetail, type TaskPage, type TaskView } from '../sdk'
 import { Input } from '@/components/ui/input'
@@ -29,10 +29,16 @@ const SECONDARY_STATUSES = ['queued', 'waiting', 'cancelling', 'cancelled'] as c
 export function Library({ useQuery, navigate }: Bindings<'useQuery' | 'navigate'>) {
   const tx = useText(), { language } = useI18n()
   const [status, setStatus] = useState(''), [search, setSearch] = useState(''), [offset, setOffset] = useState(0)
+  const deferredSearch = useDeferredValue(search)
   const [moreMenuOpen, setMoreMenuOpen] = useState(false)
   const { data, error, refresh } = useQuery<TaskPage>(`/api/tasks?limit=20&offset=${offset}${status ? `&status=${status}` : ''}`, 3000, (page) => page.items.some(taskNeedsPolling))
-  const items = (data?.items ?? []).filter((task) => {
-    const q = search.trim().toLowerCase()
+  // Keep previous filter/page results visible while the next filter loads so switching tabs never flashes a blank box.
+  const [previousPage, setPreviousPage] = useState<TaskPage | null>(null)
+  if (data && data !== previousPage) setPreviousPage(data)
+  const activePage = data ?? (error ? null : previousPage)
+  const filtering = !data && !error && previousPage !== null
+  const items = (activePage?.items ?? []).filter((task) => {
+    const q = deferredSearch.trim().toLowerCase()
     if (!q) return true
     return `${taskDisplayName(task)} ${task.sourceName ?? ''} ${task.workflowId}`.toLowerCase().includes(q)
   })
@@ -113,9 +119,16 @@ export function Library({ useQuery, navigate }: Bindings<'useQuery' | 'navigate'
       </div>
     </div>
     {error && <InlineAlert>{error}</InlineAlert>}
-    {!data && !error && <Surface as="div" role="status" className="border-dashed p-12 text-center text-sm text-muted-foreground">{tx("library.loading")}</Surface>}
-    {data && !items.length && <Surface as="div" className="border-dashed p-12 text-center text-muted-foreground">{search.trim() ? tx('workflow.task.no.matching.text') : offset > 0 ? tx("library.no.tasks.on.this.page") : status ? tx("library.no.tasks.with.this.status") : tx("library.no.tasks.yet")}</Surface>}
-    <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-3">{items.map((task) => {
+    {!activePage && !error && <Surface as="div" role="status" className="border-dashed p-12 text-center text-sm text-muted-foreground">{tx("library.loading")}</Surface>}
+    {activePage && !items.length && <Surface as="div" className="flex flex-col items-center gap-3 border-dashed p-12 text-center text-muted-foreground">
+      <p className="text-sm">{deferredSearch.trim() ? tx('workflow.task.no.matching.text') : offset > 0 ? tx("library.no.tasks.on.this.page") : status ? tx("library.no.tasks.with.this.status") : tx("library.no.tasks.yet")}</p>
+      {deferredSearch.trim() || status || offset > 0 ? (
+        <Button size="sm" variant="outline" onClick={() => { setSearch(''); setStatus(''); setOffset(0) }}>{tx('library.resetFilters')}</Button>
+      ) : (
+        <Button size="sm" onClick={() => navigate('/')}>{tx('library.new.task')}</Button>
+      )}
+    </Surface>}
+    <div className={cn('grid gap-4 sm:grid-cols-2 xl:grid-cols-3 transition-opacity duration-150', filtering && 'opacity-70')}>{items.map((task) => {
       const pausedStep = task.status === 'paused' ? task.steps.find((step) => step.status === 'awaiting_review') : undefined
       return <Link key={task.id} href={`/tasks/${task.id}`} className={cn(surfaceVariants({ interactive: true }), "group flex flex-col overflow-hidden")}>
         <TaskCover id={task.id} src={task.cover?.url ? assetUrl(task.cover.url) : undefined} processing={task.status === 'running'} size="lg" className="rounded-none" />
@@ -128,7 +141,7 @@ export function Library({ useQuery, navigate }: Bindings<'useQuery' | 'navigate'
         </div>
       </Link>
     })}</div>
-    {(offset > 0 || data?.hasMore) && <div className="flex justify-end gap-2"><Button variant="outline" disabled={offset === 0} onClick={() => setOffset(Math.max(0, offset - 20))}>{tx("library.previous")}</Button><Button variant="outline" disabled={!data?.hasMore} onClick={() => setOffset(offset + 20)}>{tx("library.next")}</Button></div>}
+    {(offset > 0 || activePage?.hasMore) && <div className="flex justify-end gap-2"><Button variant="outline" disabled={offset === 0} onClick={() => setOffset(Math.max(0, offset - 20))}>{tx("library.previous")}</Button><Button variant="outline" disabled={!activePage?.hasMore} onClick={() => setOffset(offset + 20)}>{tx("library.next")}</Button></div>}
   </Page>
 }
 

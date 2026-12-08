@@ -53,10 +53,35 @@ export function SetupScreen({ state, busy, onAction, onPrepare, onConfigure, pic
     : state.phase === 'failed' ? state.canRetry && <Button disabled={busy} onClick={() => onAction('retry')}><RotateCcw />{text('resource.action.retry')}</Button>
     : showModels && state.phase === 'models' ? <Button variant="outline" size="lg" disabled={busy || (!active && !failed && !entries.some(entry => entry.status === 'paused'))} onClick={() => onAction(active ? 'pause' : failed ? 'retry' : 'resume')}>{active ? <Pause /> : failed ? <RotateCcw /> : <ArrowDownToLine />}{active ? text('setup.pauseAll') : failed ? text('resource.action.retry') : text('resource.action.resume')}</Button>
     : state.phase === 'starting' && <Loader2 aria-label={text('setup.starting')} className="size-5 animate-spin text-status-running-fg" />
+  const setupStepIndex = state.phase === 'installation' ? 0 : showModels ? 2 : 1
+  const setupSteps = [text('setup.step.directory'), text('setup.step.environment'), text('setup.step.models')]
   return <SetupPage wordmarkSrc={wordmarkSrc} className="min-h-full" actions={<>
       <span className="inline-flex items-center gap-1.5 text-xs text-muted-foreground"><Cpu className="size-3.5 shrink-0" />{platform} · {arch}</span>
       {themeControl}
     </>}>
+      <ol className="mb-6 flex flex-wrap items-center gap-x-4 gap-y-2 text-xs text-muted-foreground">
+        {setupSteps.map((stepLabel, idx) => {
+          const done = idx < setupStepIndex
+          const current = idx === setupStepIndex
+          return (
+            <li key={stepLabel} className="inline-flex items-center gap-2">
+              <span
+                aria-hidden="true"
+                className={
+                  done
+                    ? 'inline-flex size-5 items-center justify-center rounded-full bg-status-success/15 text-status-success-fg'
+                    : current
+                      ? 'inline-flex size-5 items-center justify-center rounded-full bg-foreground font-semibold text-background'
+                      : 'inline-flex size-5 items-center justify-center rounded-full border border-border text-muted-foreground'
+                }
+              >
+                {done ? <Check className="size-3" /> : idx + 1}
+              </span>
+              <span className={current ? 'font-medium text-foreground' : undefined}>{stepLabel}</span>
+            </li>
+          )
+        })}
+      </ol>
       {state.phase === 'installation' && state.installation ? <SetupInstallation path={state.installation.path} busy={busy} configure={onConfigure} pickDirectory={pickDirectory} /> : <>
       <div className="flex min-w-0 flex-col gap-6">
       <div className="flex flex-wrap items-center justify-between gap-3">
@@ -87,10 +112,9 @@ export function SetupScreen({ state, busy, onAction, onPrepare, onConfigure, pic
         </div>
         <div className="divide-y divide-border px-4">
           {entries.filter(entry => entry.group === 'model').map(entry => <ResourceRow key={entry.id} entry={entry} busy={busy} onAction={awaitingPreparation ? undefined : (action, resource) => onAction(action === 'prepare' ? 'resume' : action, resource.downloadId)} />)}
-
-
         </div>
       </Surface>}
+      {showModels && !allReady && <p className="text-xs text-muted-foreground">{text('setup.modelsHint')}</p>}
       </>}
       </div>
       <div className="flex flex-wrap items-center justify-between gap-3">

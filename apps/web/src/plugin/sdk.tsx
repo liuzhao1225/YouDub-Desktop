@@ -4,7 +4,7 @@ export type * from './contracts'
 
 import type { Request } from './runtime/types'
 import type { QueryResult, WorkflowDocuments } from './runtime/query'
-import type { WorkflowResourcesResult } from './runtime/workflow-resources'
+import type { ResourcesController, WorkflowResourcesResult } from './runtime/workflow-resources'
 import type { StudioDraftStore } from '@/runtime/studio-draft'
 import type { WorkflowDocument } from './contracts'
 import type { EventStreamClient } from '@/lib/api'
@@ -21,6 +21,9 @@ export interface ClientBindings {
   draftStore: StudioDraftStore
   submissionStore: StudioDraftStore
   events?: EventStreamClient
+  prefetchRoute?(href: string): void
+  seedQuery?<T>(path: string, data: T): void
+  resourcesController?: ResourcesController
 }
 export type Bindings<K extends keyof ClientBindings> = Pick<ClientBindings, K>
 export type RouteProps = { params: Record<string, string> }

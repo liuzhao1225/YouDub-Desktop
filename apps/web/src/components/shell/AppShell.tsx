@@ -47,11 +47,13 @@ function readStoredWidth(): number {
 export interface AppShellProps {
   pathname: string
   onNavigate: (path: string) => void
+  onPrefetch?: (path: string) => void
   onOpenSettings: () => void
+  taskBadge?: { awaitingReview: number; running: number }
   children: ReactNode
 }
 
-export function AppShell({ pathname, onNavigate, onOpenSettings, children }: AppShellProps) {
+export function AppShell({ pathname, onNavigate, onPrefetch, onOpenSettings, taskBadge, children }: AppShellProps) {
   const tx = useText()
   const desktop = getDesktopBridge()
   const isDarwin = desktop?.platform === 'darwin'
@@ -263,10 +265,12 @@ export function AppShell({ pathname, onNavigate, onOpenSettings, children }: App
               isDarwin={isDarwin}
               railIn={railIn}
               updateState={updateState}
+              taskBadge={taskBadge}
               onQuitAndInstall={() => void quitAndInstall()}
               onToggleCollapse={toggleCollapse}
               onOpenSettings={onOpenSettings}
               onNavigate={handleNavigate}
+              onPrefetch={onPrefetch}
             />
           )}
         </div>

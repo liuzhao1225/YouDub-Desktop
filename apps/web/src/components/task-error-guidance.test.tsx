@@ -25,11 +25,11 @@ describe('TaskErrorAlert', () => {
       </SettingsActionContext.Provider>,
     )
 
-    expect(screen.getByText('YouTube 需要登录态验证（Cookies）')).toBeInTheDocument()
+    expect(screen.getByText('YouTube 需要登录验证')).toBeInTheDocument()
     expect(screen.getByText(/导出 cookies\.txt/)).toBeInTheDocument()
     expect(screen.queryByText(/--cookies-from-browser/)).not.toBeInTheDocument()
 
-    await userEvent.click(screen.getByRole('button', { name: '前往配置 YouTube Cookies' }))
+    await userEvent.click(screen.getByRole('button', { name: '配置 YouTube Cookies' }))
     expect(openSettings).toHaveBeenCalledWith('general', 'youtube-cookies')
 
     await userEvent.click(screen.getByRole('button', { name: '查看原始错误信息' }))
@@ -47,7 +47,7 @@ describe('TaskErrorAlert', () => {
         </LanguageProvider>
       </SettingsActionContext.Provider>,
     )
-    await user.click(screen.getByRole('button', { name: '前往更新 yt-dlp' }))
+    await user.click(screen.getByRole('button', { name: '更新 yt-dlp' }))
     expect(navigate).toHaveBeenCalledWith('/resources')
     await user.click(screen.getByRole('button', { name: '检查 YouTube Cookies' }))
     expect(openSettings).toHaveBeenCalledWith('general', 'youtube-cookies')

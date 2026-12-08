@@ -80,6 +80,11 @@ export class ResourcesController {
   }
   dispose = () => { this.stop(); this.stale = true; this.state.setState({ checking: false }, true) }
   invalidate = () => { this.stale = true; if (this.subscribers && !this.state.getState().checking) this.check() }
+  prefetch = () => {
+    const current = this.state.getState()
+    if (this.document || this.controller || current.inventory || !this.stale) return
+    this.runInventory()
+  }
   check = () => this.document ? this.run('check') : this.runInventory()
   prepare = (selections?: ResourceSelection[]) => this.document ? this.run('prepare') : this.runInventory({ action: 'prepare', selections })
   prepareResources = (resourceIds: string[]) => this.runInventory({ action: 'prepare', resourceIds })

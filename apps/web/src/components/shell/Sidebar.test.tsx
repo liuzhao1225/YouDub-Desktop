@@ -182,3 +182,27 @@ it('shares one desktop update store across multiple consumers without duplicate 
   expect(screen.getByTestId('a')).toHaveTextContent('downloaded')
   expect(screen.getByTestId('b')).toHaveTextContent('downloaded')
 })
+
+it('prefetches target routes on hover and displays live task review count badge', async () => {
+  const onPrefetch = vi.fn()
+  const user = userEvent.setup()
+  render(
+    <ThemeProvider>
+      <LanguageProvider>
+        <AppShell
+          pathname="/"
+          onNavigate={() => {}}
+          onPrefetch={onPrefetch}
+          onOpenSettings={() => {}}
+          taskBadge={{ awaitingReview: 2, running: 1 }}
+        >
+          <main>Studio</main>
+        </AppShell>
+      </LanguageProvider>
+    </ThemeProvider>,
+  )
+  const tasksLink = screen.getByRole('link', { name: '任务库' })
+  expect(tasksLink).toHaveTextContent('2')
+  await user.hover(tasksLink)
+  expect(onPrefetch).toHaveBeenCalledWith('/tasks')
+})

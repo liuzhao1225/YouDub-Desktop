@@ -260,15 +260,17 @@ function WorkflowPresetCard({
 
 export interface SettingsResourcesProps {
   request: Request
+  controller?: ResourcesController
   title: string
   events?: EventStreamClient
   onOpenSettings?: (tab?: SettingsTab) => void
   onNavigate?: (path: string) => void
 }
 
-export function SettingsResources({ request, title, events, onOpenSettings, onNavigate }: SettingsResourcesProps) {
+export function SettingsResources({ request, controller: sharedController, title, events, onOpenSettings, onNavigate }: SettingsResourcesProps) {
   const tx = useText()
-  const controller = useMemo(() => new ResourcesController(request), [request])
+  const localController = useMemo(() => (sharedController ? null : new ResourcesController(request)), [request, sharedController])
+  const controller = sharedController ?? localController!
   const { inventory, inspection, checking, error } = useObservableSource(controller)
   const [ytDlpBusy, setYtDlpBusy] = useState(false)
   const [ytDlpError, setYtDlpError] = useState('')

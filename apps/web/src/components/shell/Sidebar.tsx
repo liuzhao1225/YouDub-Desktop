@@ -11,7 +11,7 @@ import { BrandMark } from '@/components/brand/brand-mark'
 import { useText } from '@/lib/i18n'
 import { useTheme, type ThemePreference } from '@/lib/theme'
 import { formatDesktopUpdateText } from '@/lib/use-desktop-updates'
-import { NavigationContext } from '@/runtime/features'
+import { NavigationContext, PrefetchContext } from '@/runtime/features'
 import type { DesktopUpdateState } from '@/lib/desktop-bridge'
 import { cn } from '@/lib/utils'
 import css from './SidebarRoot.module.css'
@@ -23,10 +23,12 @@ export interface SidebarProps {
   isDarwin?: boolean
   railIn?: boolean
   updateState?: DesktopUpdateState | null
+  taskBadge?: { awaitingReview: number; running: number }
   onQuitAndInstall?: () => void
   onToggleCollapse: () => void
   onOpenSettings: () => void
   onNavigate?: (path: string) => void
+  onPrefetch?: (path: string) => void
 }
 
 const FEEDBACK_URL = 'https://github.com/liuzhao1225/YouDub-Desktop/issues'
@@ -45,19 +47,27 @@ export function Sidebar({
   isDarwin = false,
   railIn = false,
   updateState,
+  taskBadge,
   onQuitAndInstall,
   onToggleCollapse,
   onOpenSettings,
   onNavigate,
+  onPrefetch,
 }: SidebarProps) {
   const tx = useText()
   const { theme, setTheme } = useTheme()
   const contextNavigate = useContext(NavigationContext)
+  const contextPrefetch = useContext(PrefetchContext)
   const [themeMenuOpen, setThemeMenuOpen] = useState(false)
 
   function go(path: string) {
     if (onNavigate) onNavigate(path)
     else contextNavigate(path)
+  }
+
+  function warm(path: string) {
+    if (onPrefetch) onPrefetch(path)
+    else contextPrefetch(path)
   }
 
   function handleLinkClick(event: MouseEvent<HTMLAnchorElement>, path: string) {
@@ -196,19 +206,34 @@ export function Sidebar({
       <nav aria-label={tx('nav.primary')} className={css.panelList}>
         {navItems.map((item) => {
           const Icon = item.icon
+          const reviewCount = item.path === '/tasks' ? (taskBadge?.awaitingReview ?? 0) : 0
+          const runningCount = item.path === '/tasks' ? (taskBadge?.running ?? 0) : 0
+          const badgeCount = reviewCount > 0 ? reviewCount : runningCount
+          const badgeTone = reviewCount > 0 ? 'bg-status-warning/20 text-status-warning-fg' : 'bg-status-running/15 text-status-running-fg'
+          const badgeDot = reviewCount > 0 ? 'bg-status-warning-fg' : 'bg-status-running-fg'
           return (
             <Tooltip key={item.path} label={item.label} side="right" delayMs={500} portal disabled={!collapsed}>
               <a
                 href={item.path}
                 aria-label={item.label}
                 aria-current={item.active ? 'page' : undefined}
+                onPointerEnter={() => warm(item.path)}
+                onFocus={() => warm(item.path)}
+                onPointerDown={() => warm(item.path)}
                 onClick={(event) => handleLinkClick(event, item.path)}
-                className={cn(css.panelRow, item.active && css.panelActive, 'no-underline')}
+                className={cn(css.panelRow, item.active && css.panelActive, 'relative no-underline')}
               >
                 <span className={css.panelGlyph}>
                   <Icon className="size-4" />
                 </span>
                 {!collapsed && <span className={css.panelTitle}>{item.label}</span>}
+                {badgeCount > 0 && (collapsed ? (
+                  <span aria-hidden="true" className={cn('absolute right-1.5 top-1.5 size-2 rounded-full ring-2 ring-background', badgeDot)} />
+                ) : (
+                  <span aria-hidden="true" className={cn('ml-auto inline-flex min-w-5 items-center justify-center rounded-full px-1.5 py-0.5 text-[11px] font-medium tabular-nums', badgeTone)}>
+                    {badgeCount}
+                  </span>
+                ))}
               </a>
             </Tooltip>
           )
@@ -248,6 +273,8 @@ export function Sidebar({
           <Tooltip label={tx('client.settings')} side={tooltipSide} portal>
             <button
               type="button"
+              onPointerEnter={() => warm('/settings')}
+              onFocus={() => warm('/settings')}
               onClick={onOpenSettings}
               aria-label={tx('client.settings')}
               className={css.iconButton}

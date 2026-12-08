@@ -15,9 +15,20 @@ const templatePorts: Record<string, MessageKey[]> = {
   'source-subtitles': ['workflows.output.sourceSubtitles'],
   'translated-subtitles': ['workflows.output.translatedSubtitles'],
 }
+const templateDescriptions: Record<string, MessageKey> = {
+  'youdub.subtitles': 'workflows.template.desc.subtitles',
+  'youdub.dubbing': 'workflows.template.desc.dubbing',
+  'youdub.audio-subtitles': 'workflows.template.desc.audioSubtitles',
+  'youdub.audio-dubbing': 'workflows.template.desc.audioDubbing',
+  'youdub.subtitles-dubbing': 'workflows.template.desc.subtitlesDubbing',
+}
 export function workflowTemplateTitle(document: WorkflowDocument, tx: Text) {
   const key = templateTitles[document.id]
   return key && document.title === translateMessage('zh', key) ? tx(key) : document.title
+}
+export function workflowTemplateDescription(document: WorkflowDocument, tx: Text): string | undefined {
+  const key = templateDescriptions[document.id]
+  return key ? tx(key) : undefined
 }
 export function workflowPortLabel(document: WorkflowDocument, port: { id: string; label: string }, tx: Text) {
   const key = templateTitles[document.id] && templatePorts[port.id]?.find(key => port.label === translateMessage('zh', key))

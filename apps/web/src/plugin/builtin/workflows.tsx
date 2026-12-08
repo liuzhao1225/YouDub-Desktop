@@ -4,7 +4,7 @@ import { NativeSelect } from '@/components/ui/native-select'
 import { type Bindings } from '../sdk'
 import { useObservableSource } from '../view-hooks'
 import type { StudioDraftStore } from '@/runtime/studio-draft'
-import { Suspense, lazy, useCallback, useEffect, useId, useRef, useState, type ReactNode } from 'react'
+import { Suspense, lazy, useCallback, useContext, useEffect, useId, useRef, useState, type ReactNode } from 'react'
 import { ArrowLeft, Copy, Download, GitBranch, Loader2, Pencil, Play, Plus, Redo2, Save, Search, FileInput, FileOutput, Trash2, Undo2, Upload, X } from '@/lib/icons'
 import { Link, text, type Diagnostic, type JsonObject, type NodeTypeDefinition, type RouteProps, type WorkflowDocument, type WorkflowDocumentRecord, type WorkflowDescription } from '../sdk'
 import { useI18n, useText } from '@/lib/i18n'
@@ -14,9 +14,11 @@ import { Page, PageHeader, pageLayoutStyles, useWindowHeader } from '@/component
 import { Input } from '@/components/ui/input'
 import { InlineAlert } from '@/components/inline-alert'
 import { Disclosure } from '@/components/ui/disclosure'
-const WorkflowCanvas = lazy(() => import('./workflow-canvas').then((m) => ({ default: m.WorkflowCanvas })))
+import { PrefetchContext } from '@/runtime/features'
+import { loadWorkflowCanvasModule } from '@/lib/route-preload'
+const WorkflowCanvas = lazy(() => loadWorkflowCanvasModule().then((m) => ({ default: m.WorkflowCanvas })))
 import { GraphPorts, NodeSettings } from './workflow-settings'
-import { INPUTS_ID, OUTPUTS_ID, blankWorkflow, copyWorkflowLabels, nodeDefinition, parseWorkflow, serializeWorkflowEdits, workflowDrafts, workflowViews, workflowTemplateTitle } from './workflow-utils'
+import { INPUTS_ID, OUTPUTS_ID, blankWorkflow, copyWorkflowLabels, nodeDefinition, parseWorkflow, serializeWorkflowEdits, workflowDrafts, workflowViews, workflowTemplateDescription, workflowTemplateTitle } from './workflow-utils'
 import { useUnsavedChanges } from './workflow-guard'
 import { Select, SelectContent, SelectItem, SelectTrigger } from '@/components/ui/select'
 import { WorkflowOptions, optionPillClassName } from './workflow-options'
@@ -30,6 +32,7 @@ function workflowTitle(record: WorkflowDocumentRecord, tx: Text) {
 
 export function WorkflowLibrary({ request, navigate, useWorkflowDocuments }: Bindings<'request' | 'navigate' | 'useWorkflowDocuments'>) {
   const tx = useText()
+  const prefetch = useContext(PrefetchContext)
   const { data, error, refresh } = useWorkflowDocuments()
   const [failure, setFailure] = useState(''), [busy, setBusy] = useState(false), [deleting, setDeleting] = useState('')
   const invalidFile = failure === 'Unsupported workflow file. Expected youdub.workflow version 1.'
@@ -45,7 +48,8 @@ export function WorkflowLibrary({ request, navigate, useWorkflowDocuments }: Bin
     finally { setBusy(false); if (input.current) input.current.value = '' }
   }
   return <Page>
-    <PageHeader title={tx("workflows.workflows")} actions={<><Button size="sm" variant="outline" disabled={busy} onClick={() => input.current?.click()}><Upload />{tx("workflows.import")}</Button><Button size="sm" onClick={() => navigate('/workflows/new')}><Plus />{tx("workflows.new.workflow")}</Button><input ref={input} type="file" accept=".json,.workflow.json" className="hidden" onChange={(event) => { const file = event.target.files?.[0]; if (file) void importFile(file) }} /></>} />
+    <PageHeader title={tx("workflows.workflows")} actions={<><Button size="sm" variant="outline" disabled={busy} onClick={() => input.current?.click()}><Upload />{tx("workflows.import")}</Button><Button size="sm" onPointerEnter={() => prefetch('/workflows/new')} onFocus={() => prefetch('/workflows/new')} onClick={() => navigate('/workflows/new')}><Plus />{tx("workflows.new.workflow")}</Button><input ref={input} type="file" accept=".json,.workflow.json" className="hidden" onChange={(event) => { const file = event.target.files?.[0]; if (file) void importFile(file) }} /></>} />
+    <p className="text-sm text-muted-foreground">{tx("workflows.library.hint")}</p>
     {error && <InlineAlert>{error}</InlineAlert>}
     {failure && <InlineAlert>{invalidFile ? <div className="space-y-1.5"><p>{tx('workflows.invalid.import')}</p><Disclosure contained={false} title={tx('workflow.errors.diagnostics')}>{failure}</Disclosure></div> : failure}</InlineAlert>}
     {error && <Button variant="outline" onClick={refresh}>{tx("workflows.retry")}</Button>}
@@ -54,14 +58,18 @@ export function WorkflowLibrary({ request, navigate, useWorkflowDocuments }: Bin
     {(['builtin', 'user'] as const).map((origin) => {
       const items = data?.items.filter((item) => item.origin === origin) ?? []
       if (!items.length) return null
-      return <section key={origin} className="space-y-4"><h2 className="font-semibold">{origin === 'builtin' ? tx("workflows.built.in.templates") : tx("workflows.my.workflows")}</h2><div className="grid gap-3 @min-[30rem]/page:grid-cols-2 @min-[48rem]/page:grid-cols-3">{items.map((item) => <Surface as="article" key={item.id} className="flex min-w-0 flex-col gap-3 p-4">
-        <div className="flex items-start gap-3"><GitBranch className="size-5 shrink-0 text-status-running-fg" /><div className="min-w-0"><Link href={`/workflows/${item.id}`} className="font-semibold break-words hover:text-link">{workflowTitle(item, tx)}</Link><p className="mt-1 text-xs text-muted-foreground">{tx("workflows.value.nodes", { value1: item.document.nodes.length })}</p></div></div>
-        <div className="mt-auto flex flex-wrap gap-2"><Button size="sm" onClick={() => navigate(`/workflows/${encodeURIComponent(item.id)}?run=1`)}><Play />{tx("workflows.use")}</Button><Button size="sm" variant="outline" onClick={() => navigate(`/workflows/${encodeURIComponent(item.id)}`)}><Pencil />{tx("workflows.edit")}</Button>{origin === 'user' && <Button size="sm" variant={deleting === item.id ? 'destructive' : 'ghost'} disabled={busy} onClick={() => {
+      return <section key={origin} className="space-y-4"><h2 className="font-semibold">{origin === 'builtin' ? tx("workflows.built.in.templates") : tx("workflows.my.workflows")}</h2><div className="grid gap-3 @min-[30rem]/page:grid-cols-2 @min-[48rem]/page:grid-cols-3">{items.map((item) => {
+        const description = origin === 'builtin' ? workflowTemplateDescription(item.document, tx) : undefined
+        const targetHref = `/workflows/${encodeURIComponent(item.id)}`
+        return <Surface as="article" key={item.id} className="flex min-w-0 flex-col gap-3 p-4">
+        <div className="flex items-start gap-3"><GitBranch className="size-5 shrink-0 text-status-running-fg" /><div className="min-w-0"><Link href={targetHref} className="font-semibold break-words hover:text-link">{workflowTitle(item, tx)}</Link><p className="mt-1 text-xs text-muted-foreground">{tx("workflows.value.nodes", { value1: item.document.nodes.length })}</p>{description && <p className="mt-1.5 text-xs leading-relaxed text-muted-foreground">{description}</p>}</div></div>
+        <div className="mt-auto flex flex-wrap gap-2"><Button size="sm" onPointerEnter={() => prefetch(targetHref)} onFocus={() => prefetch(targetHref)} onClick={() => navigate(`${targetHref}?run=1`)}><Play />{tx("workflows.use")}</Button><Button size="sm" variant="outline" onPointerEnter={() => prefetch(targetHref)} onFocus={() => prefetch(targetHref)} onClick={() => navigate(targetHref)}><Pencil />{tx("workflows.edit")}</Button>{origin === 'user' && <Button size="sm" variant={deleting === item.id ? 'destructive' : 'ghost'} disabled={busy} onClick={() => {
           if (deleting !== item.id) { setDeleting(item.id); return }
           setBusy(true); setFailure('')
           void request(`/api/workflow-documents/${item.id}?expectedRevision=${item.revision}`, { method: 'DELETE' }).then(refresh).catch((error: Error) => setFailure(error.message)).finally(() => setBusy(false))
         }}><Trash2 />{deleting === item.id ? tx("workflows.confirm.delete") : tx("workflows.delete")}</Button>}{deleting === item.id && <Button size="sm" variant="ghost" onClick={() => setDeleting('')}>{tx("workflows.keep")}</Button>}</div>
-      </Surface>)}</div></section>
+      </Surface>
+      })}</div></section>
     })}
   </Page>
 }
@@ -219,10 +227,18 @@ function Editor({ query, initial, types, nodeId, request, navigate, blockNavigat
         <Button size="sm" variant="ghost" disabled={editingLocked} onClick={() => void validate()}>{tx("workflows.validate")}</Button>
         <div className="ml-auto flex gap-1">{initial.origin === 'user' && revision > 0 && <Button size="icon-sm" variant="ghost" aria-label={tx("workflows.save.as")} disabled={editingLocked} onClick={() => void save(true).catch(() => undefined)}><Copy /></Button>}<Button size="icon-sm" variant="ghost" disabled={editingLocked} aria-label={tx("workflows.export.workflow")} onClick={exportFile}><Download /></Button></div>
       </div>
-      <div className="workflow-editor-layout flex-1">
-        <Suspense fallback={null}>
+      <div className="workflow-editor-layout relative flex-1">
+        <Suspense fallback={<div className="flex flex-1 items-center justify-center text-sm text-muted-foreground" role="status"><Loader2 className="mr-2 size-4 animate-spin" />{tx("workflows.loading")}</div>}>
           <WorkflowCanvas document={document} types={types} selected={selected} disabled={editingLocked} fitOnLoad={fitOnLoad} addNodeRef={addAtCenter} onReady={() => { canvasViewed.current = true; const draft = workflowDrafts.get(initial.id); if (draft) draft.canvasViewed = true; workflowViews.set(initial.id, { revision, viewport: current.current.presentation.viewport, canvasViewed: true }) }} onSelect={(id) => { if (!runLock.current) { setSelected(id); setPanel(id === INPUTS_ID ? 'inputs' : id === OUTPUTS_ID ? 'outputs' : null) } }} onChange={change} onCheckpoint={() => { if (!runLock.current) { const nextUndo = [...history.current.undo.slice(-99), current.current]; history.current = { undo: nextUndo, redo: [] }; setUndo(nextUndo); setRedo([]) } }} onOpen={openNode} />
         </Suspense>
+        {!document.nodes.length && (
+          <div className="pointer-events-none absolute inset-0 flex items-center justify-center p-6">
+            <div className="max-w-sm rounded-xl border border-dashed border-border bg-background/85 p-5 text-center shadow-xs backdrop-blur-xs">
+              <p className="text-sm font-medium text-foreground">{tx("workflows.canvas.emptyTitle")}</p>
+              <p className="mt-1.5 text-xs leading-relaxed text-muted-foreground">{tx("workflows.canvas.emptyHint")}</p>
+            </div>
+          </div>
+        )}
         {(panel || active) && <aside id={panelId} className="workflow-inspector" onKeyDown={event => { if (panel && event.key === 'Escape' && !event.defaultPrevented && !editingLocked) { event.preventDefault(); event.stopPropagation(); closePanel() } }}>
           {active && !panel ? <NodeSettings useSlot={useSlot} document={document} node={active} types={types} readOnly={editingLocked} onChange={change} onClose={() => setSelected(undefined)} onOpen={() => openNode(active.id)} /> : <>
             <div className="flex items-center justify-between border-b border-border p-4"><h2 className="font-semibold">{panel === 'nodes' ? tx("workflows.nodes") : panel === 'run' ? tx("workflows.run.workflow") : panel === 'inputs' ? tx("workflow.canvas.inputs") : tx("workflow.canvas.outputs")}</h2><Button size="icon-sm" variant="ghost" disabled={editingLocked} aria-label={tx("workflows.close.panel")} onClick={closePanel}><X /></Button></div>
