@@ -1,6 +1,6 @@
 # YouDub GitHub Pages
 
-官网：https://liuzhao1225.github.io/YouDub-webui/
+官网：https://liuzhao1225.github.io/YouDub-Desktop/
 
 纯 HTML、CSS 和浏览器 JavaScript，无需安装依赖。修改 `site/` 后合入 `main`，`.github/workflows/pages.yml` 自动发布该目录。GitHub Pages 的发布方式设为 GitHub Actions。默认最新版的安装包、校验文件与版本说明使用 GitHub `/releases/latest` 固定链接；手动选择历史版本时使用该版本的资源。发布流程自动上传固定文件名资源并更新 Latest，Pages 从实际上传的资源生成下载入口。
 
@@ -31,7 +31,7 @@ Logo 与 `apps/web/public/` 使用相同的光学居中坐标和完整气泡尾�
 - `creator-en.mp4` / `creator-zh.mp4`：README 历史样例的 40 秒切片；[原片附件](https://github.com/user-attachments/assets/bd02936f-cf3c-4e4b-85b5-0410d38f69f5)、[配音附件](https://github.com/user-attachments/assets/158de60a-7de4-4ddf-b3d8-478d0423aee6)。
 - 两张 `*-poster.jpg`：从对应已有原片的第 1 秒提取，没有重新生成素材。
 
-播放器使用项目站点相对路径，部署到 `/YouDub-webui/` 子目录时无需改配置。媒体随静态站点发布，避免依赖附件链接的重定向和临时签名。
+播放器使用项目站点相对路径，部署到 `/YouDub-Desktop/` 子目录时无需改配置。媒体随静态站点发布，避免依赖附件链接的重定向和临时签名。
 
 ## 音频标准
 

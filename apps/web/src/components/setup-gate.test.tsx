@@ -158,7 +158,7 @@ describe('first-run setup', () => {
     const view = render(<SetupGate screenProps={screenOptions} request={request as never}><div>实际工作台</div></SetupGate>)
     await screen.findByText('Qwen3 Aligner')
     expect(screen.queryByText('实际工作台')).not.toBeInTheDocument()
-    expect(screen.getByRole('link', { name: '查看官网示例' })).toHaveAttribute('href', 'https://liuzhao1225.github.io/YouDub-webui/#demo')
+    expect(screen.getByRole('link', { name: '查看官网示例' })).toHaveAttribute('href', 'https://liuzhao1225.github.io/YouDub-Desktop/#demo')
     fireEvent.click(screen.getByRole('button', { name: '暂停 Qwen3 Aligner' }))
     await waitFor(() => expect(request).toHaveBeenCalledWith('/api/setup', expect.objectContaining({ method: 'POST', body: JSON.stringify({ action: 'pause', id: 'qwen' }) })))
     expect((await screen.findAllByText('已暂停')).length).toBeGreaterThan(0)

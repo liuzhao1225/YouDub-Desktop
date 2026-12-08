@@ -118,7 +118,7 @@ export function SetupScreen({ state, busy, onAction, onPrepare, onConfigure, pic
       </>}
       </div>
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <a href="https://liuzhao1225.github.io/YouDub-webui/#demo" target="_blank" rel="noopener noreferrer" className="text-sm text-muted-foreground underline-offset-4 hover:text-foreground hover:underline">{text('setup.examples')}</a>
+        <a href="https://liuzhao1225.github.io/YouDub-Desktop/#demo" target="_blank" rel="noopener noreferrer" className="text-sm text-muted-foreground underline-offset-4 hover:text-foreground hover:underline">{text('setup.examples')}</a>
         {(showTransfer || stageAction) && <div className="ml-auto flex flex-wrap items-center justify-end gap-3">
           {showTransfer && <span className="text-xs tabular-nums text-muted-foreground">{sizeLabel(received)}{totalKnown && <> / {sizeLabel(total)}</>}{speed > 0 && <span className="ml-3 text-subtle-foreground">{sizeLabel(speed)}/s</span>}</span>}
           {stageAction}

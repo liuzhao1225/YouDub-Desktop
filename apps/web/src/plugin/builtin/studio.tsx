@@ -44,7 +44,7 @@ export function Studio({ draftStore, request, navigate, useQuery, useSlot, useWo
         <div className="mt-8 animate-rise [animation-delay:120ms] [@media(max-height:820px)]:mt-6">
           <GraphStudio draftStore={draftStore} useWorkflowResources={useWorkflowResources} request={request} navigate={navigate} useQuery={useQuery} useSlot={useSlot} useWorkflowDocuments={useWorkflowDocuments} />
         </div>
-        <div className="mt-4 flex justify-center"><a href="https://liuzhao1225.github.io/YouDub-webui/#demo" target="_blank" rel="noopener noreferrer" className="text-sm text-muted-foreground underline-offset-4 hover:text-foreground hover:underline">{tx("studio.view.built.in.examples")}</a></div>
+        <div className="mt-4 flex justify-center"><a href="https://liuzhao1225.github.io/YouDub-Desktop/#demo" target="_blank" rel="noopener noreferrer" className="text-sm text-muted-foreground underline-offset-4 hover:text-foreground hover:underline">{tx("studio.view.built.in.examples")}</a></div>
         {tasks && tasks.items.length === 0 && (
           <ol className="mx-auto mt-6 grid max-w-3xl gap-2 text-xs text-muted-foreground sm:grid-cols-3">
             {[tx('studio.guide.step1'), tx('studio.guide.step2'), tx('studio.guide.step3')].map((step, index) => (

@@ -22,7 +22,7 @@ try {
   function show() {
     const release = releases[Number(select.value)]
     const latest = release === latestRelease
-    const releaseUrl = latest ? 'https://github.com/liuzhao1225/YouDub-webui/releases/latest' : release.url
+    const releaseUrl = latest ? 'https://github.com/liuzhao1225/YouDub-Desktop/releases/latest' : release.url
     list.replaceChildren()
     for (const platform of release.platforms) {
       const files = latest ? platform.latest : platform

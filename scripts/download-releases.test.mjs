@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { downloadReleases } from './download-releases.mjs'
-const release = (tag, files) => ({ tag_name: tag, assets: files.map(name => ({ name, state: 'uploaded', size: 1, browser_download_url: `https://github.com/liuzhao1225/YouDub-webui/releases/download/${tag}/${name}` })) })
+const release = (tag, files) => ({ tag_name: tag, assets: files.map(name => ({ name, state: 'uploaded', size: 1, browser_download_url: `https://github.com/liuzhao1225/YouDub-Desktop/releases/download/${tag}/${name}` })) })
 test('only published assets with checksums become downloads; older versions keep their platforms', () => {
   const old = release('v0.0.2', ['YouDub-0.0.2-macOS-arm64.dmg', 'YouDub-0.0.2-macOS-arm64.dmg.sha256'])
   const current = release('v0.0.3', ['YouDub-0.0.3-windows-x64.zip', 'YouDub-0.0.3-windows-x64.zip.sha256', 'YouDub-0.0.3-macOS-arm64.dmg'])
@@ -28,7 +28,7 @@ test('latest links require uploaded fixed-name assets and leave historical downl
   const previous = release('v0.0.5', assets('0.0.5'))
   const [latest, old] = downloadReleases([previous, current], 'v0.0.6')
   const windows = latest.platforms.find(item => item.id === 'windows-x64')
-  assert.equal(windows.latest.installer.url, 'https://github.com/liuzhao1225/YouDub-webui/releases/latest/download/YouDub-windows-x64-Setup.exe')
+  assert.equal(windows.latest.installer.url, 'https://github.com/liuzhao1225/YouDub-Desktop/releases/latest/download/YouDub-windows-x64-Setup.exe')
   assert.equal(windows.latest.checksum, windows.latest.url + '.sha256')
   assert.ok(windows.url.includes('/v0.0.6/YouDub-0.0.6-'))
   assert.ok(latest.platforms[0].latest.url.endsWith('/YouDub-macOS-arm64.dmg'))

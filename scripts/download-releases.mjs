@@ -1,7 +1,8 @@
 import { readFile, writeFile } from 'node:fs/promises'
 import { pathToFileURL } from 'node:url'
 
-const repository = 'https://github.com/liuzhao1225/YouDub-webui'
+const defaultRepository = 'https://github.com/liuzhao1225/YouDub-Desktop'
+const repository = process.env.GITHUB_REPOSITORY ? `https://github.com/${process.env.GITHUB_REPOSITORY}` : defaultRepository
 export function downloadReleases(releases, latestTag) {
   if (!/^v\d+\.\d+\.\d+$/.test(latestTag)) throw new Error('GitHub latest release must be a stable version tag.')
   const published = releases.flat().filter(item => !item.draft && !item.prerelease && /^v\d+\.\d+\.\d+$/.test(item.tag_name))
