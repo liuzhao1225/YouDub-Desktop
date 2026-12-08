@@ -1,79 +1,77 @@
 /** Product icons use unmodified Tabler artwork; names retain the domain vocabulary. */
-export {
-  IconArrowBarToDown as ArrowDownToLine,
-  IconArrowLeft as ArrowLeft,
-  IconArrowRight as ArrowRight,
-  IconArrowsExchange as ArrowRightLeft,
-  IconWaveSine as AudioLines,
-  IconWaveSine as AudioWaveform,
-  IconBrandGithub as BrandGithub,
-  IconSubtitles as Captions,
-  IconCheck as Check,
-  IconChevronDown as ChevronDown,
-  IconChevronRight as ChevronRight,
-  IconAlertCircle as CircleAlert,
-  IconMovie as Clapperboard,
-  IconCopy as Copy,
-  IconCpu as Cpu,
-  IconDatabase as Database,
-  IconDownload as Download,
-  IconExternalLink as ExternalLink,
-  IconEye as Eye,
-  IconEyeOff as EyeOff,
-  IconFileImport as FileInput,
-  IconFileExport as FileOutput,
-  IconFileText as FileText,
-  IconMovie as Film,
-  IconFolderOpen as FolderOpen,
-  IconGitBranch as GitBranch,
-  IconServer as HardDrive,
-  IconPhoto as ImageIcon,
-  IconInfoCircle as Info,
-  IconLanguage as Languages,
-  IconLink as Link2,
-  IconPlaylist as ListVideo,
-  IconLoader2 as Loader2,
-  IconCurrentLocation as LocateFixed,
-  IconMaximize as Maximize,
-  IconMessageReport as MessageReport,
-  IconMicrophone as Mic,
-  IconMicrophone as Mic2,
-  IconMinimize as Minimize,
-  IconMoon as Moon,
-  IconLayoutSidebarLeftCollapse as PanelLeftClose,
-  IconLayoutSidebarLeftExpand as PanelLeftOpen,
-  IconPlayerPause as Pause,
-  IconPlayerPauseFilled as PauseIcon,
-  IconPencil as Pencil,
-  IconPictureInPicture as PictureInPicture2,
-  IconPlayerPlay as Play,
-  IconPlayerPlayFilled as PlayIcon,
-  IconPlug as Plug,
-  IconPlus as Plus,
-  IconPuzzle as Puzzle,
-  IconArrowForwardUp as Redo2,
-  IconRefresh as RefreshCw,
-  IconRotate2 as RotateCcw,
-  IconRotateClockwise2 as RotateCw,
-  IconDeviceFloppy as Save,
-  IconSearch as Search,
-  IconSettings as Settings,
-  IconAdjustments as Settings2,
-  IconAdjustmentsHorizontal as SlidersHorizontal,
-  IconSparkles as Sparkles,
-  IconMessageLanguage as Speech,
-  IconPlayerStop as Square,
-  IconSun as Sun,
-  IconSunMoon as SunMoon,
-  IconTrash as Trash2,
-  IconAlertTriangle as TriangleAlert,
-  IconArrowBackUp as Undo2,
-  IconUpload as Upload,
-  IconVolume2 as Volume1,
-  IconVolume as Volume2,
-  IconVolumeOff as VolumeX,
-  IconRipple as Waves,
-  IconGitBranch as Workflow,
-  IconX as X,
-} from "@tabler/icons-react"
+export { default as ArrowDownToLine } from "@tabler/icons-react/dist/esm/icons/IconArrowBarToDown.mjs"
+export { default as ArrowLeft } from "@tabler/icons-react/dist/esm/icons/IconArrowLeft.mjs"
+export { default as ArrowRight } from "@tabler/icons-react/dist/esm/icons/IconArrowRight.mjs"
+export { default as ArrowRightLeft } from "@tabler/icons-react/dist/esm/icons/IconArrowsExchange.mjs"
+export { default as AudioLines } from "@tabler/icons-react/dist/esm/icons/IconWaveSine.mjs"
+export { default as AudioWaveform } from "@tabler/icons-react/dist/esm/icons/IconWaveSine.mjs"
+export { default as BrandGithub } from "@tabler/icons-react/dist/esm/icons/IconBrandGithub.mjs"
+export { default as Captions } from "@tabler/icons-react/dist/esm/icons/IconSubtitles.mjs"
+export { default as Check } from "@tabler/icons-react/dist/esm/icons/IconCheck.mjs"
+export { default as ChevronDown } from "@tabler/icons-react/dist/esm/icons/IconChevronDown.mjs"
+export { default as ChevronRight } from "@tabler/icons-react/dist/esm/icons/IconChevronRight.mjs"
+export { default as CircleAlert } from "@tabler/icons-react/dist/esm/icons/IconAlertCircle.mjs"
+export { default as Clapperboard } from "@tabler/icons-react/dist/esm/icons/IconMovie.mjs"
+export { default as Copy } from "@tabler/icons-react/dist/esm/icons/IconCopy.mjs"
+export { default as Cpu } from "@tabler/icons-react/dist/esm/icons/IconCpu.mjs"
+export { default as Database } from "@tabler/icons-react/dist/esm/icons/IconDatabase.mjs"
+export { default as Download } from "@tabler/icons-react/dist/esm/icons/IconDownload.mjs"
+export { default as ExternalLink } from "@tabler/icons-react/dist/esm/icons/IconExternalLink.mjs"
+export { default as Eye } from "@tabler/icons-react/dist/esm/icons/IconEye.mjs"
+export { default as EyeOff } from "@tabler/icons-react/dist/esm/icons/IconEyeOff.mjs"
+export { default as FileInput } from "@tabler/icons-react/dist/esm/icons/IconFileImport.mjs"
+export { default as FileOutput } from "@tabler/icons-react/dist/esm/icons/IconFileExport.mjs"
+export { default as FileText } from "@tabler/icons-react/dist/esm/icons/IconFileText.mjs"
+export { default as Film } from "@tabler/icons-react/dist/esm/icons/IconMovie.mjs"
+export { default as FolderOpen } from "@tabler/icons-react/dist/esm/icons/IconFolderOpen.mjs"
+export { default as GitBranch } from "@tabler/icons-react/dist/esm/icons/IconGitBranch.mjs"
+export { default as HardDrive } from "@tabler/icons-react/dist/esm/icons/IconServer.mjs"
+export { default as ImageIcon } from "@tabler/icons-react/dist/esm/icons/IconPhoto.mjs"
+export { default as Info } from "@tabler/icons-react/dist/esm/icons/IconInfoCircle.mjs"
+export { default as Languages } from "@tabler/icons-react/dist/esm/icons/IconLanguage.mjs"
+export { default as Link2 } from "@tabler/icons-react/dist/esm/icons/IconLink.mjs"
+export { default as ListVideo } from "@tabler/icons-react/dist/esm/icons/IconPlaylist.mjs"
+export { default as Loader2 } from "@tabler/icons-react/dist/esm/icons/IconLoader2.mjs"
+export { default as LocateFixed } from "@tabler/icons-react/dist/esm/icons/IconCurrentLocation.mjs"
+export { default as Maximize } from "@tabler/icons-react/dist/esm/icons/IconMaximize.mjs"
+export { default as MessageReport } from "@tabler/icons-react/dist/esm/icons/IconMessageReport.mjs"
+export { default as Mic } from "@tabler/icons-react/dist/esm/icons/IconMicrophone.mjs"
+export { default as Mic2 } from "@tabler/icons-react/dist/esm/icons/IconMicrophone.mjs"
+export { default as Minimize } from "@tabler/icons-react/dist/esm/icons/IconMinimize.mjs"
+export { default as Moon } from "@tabler/icons-react/dist/esm/icons/IconMoon.mjs"
+export { default as PanelLeftClose } from "@tabler/icons-react/dist/esm/icons/IconLayoutSidebarLeftCollapse.mjs"
+export { default as PanelLeftOpen } from "@tabler/icons-react/dist/esm/icons/IconLayoutSidebarLeftExpand.mjs"
+export { default as Pause } from "@tabler/icons-react/dist/esm/icons/IconPlayerPause.mjs"
+export { default as PauseIcon } from "@tabler/icons-react/dist/esm/icons/IconPlayerPauseFilled.mjs"
+export { default as Pencil } from "@tabler/icons-react/dist/esm/icons/IconPencil.mjs"
+export { default as PictureInPicture2 } from "@tabler/icons-react/dist/esm/icons/IconPictureInPicture.mjs"
+export { default as Play } from "@tabler/icons-react/dist/esm/icons/IconPlayerPlay.mjs"
+export { default as PlayIcon } from "@tabler/icons-react/dist/esm/icons/IconPlayerPlayFilled.mjs"
+export { default as Plug } from "@tabler/icons-react/dist/esm/icons/IconPlug.mjs"
+export { default as Plus } from "@tabler/icons-react/dist/esm/icons/IconPlus.mjs"
+export { default as Puzzle } from "@tabler/icons-react/dist/esm/icons/IconPuzzle.mjs"
+export { default as Redo2 } from "@tabler/icons-react/dist/esm/icons/IconArrowForwardUp.mjs"
+export { default as RefreshCw } from "@tabler/icons-react/dist/esm/icons/IconRefresh.mjs"
+export { default as RotateCcw } from "@tabler/icons-react/dist/esm/icons/IconRotate2.mjs"
+export { default as RotateCw } from "@tabler/icons-react/dist/esm/icons/IconRotateClockwise2.mjs"
+export { default as Save } from "@tabler/icons-react/dist/esm/icons/IconDeviceFloppy.mjs"
+export { default as Search } from "@tabler/icons-react/dist/esm/icons/IconSearch.mjs"
+export { default as Settings } from "@tabler/icons-react/dist/esm/icons/IconSettings.mjs"
+export { default as Settings2 } from "@tabler/icons-react/dist/esm/icons/IconAdjustments.mjs"
+export { default as SlidersHorizontal } from "@tabler/icons-react/dist/esm/icons/IconAdjustmentsHorizontal.mjs"
+export { default as Sparkles } from "@tabler/icons-react/dist/esm/icons/IconSparkles.mjs"
+export { default as Speech } from "@tabler/icons-react/dist/esm/icons/IconMessageLanguage.mjs"
+export { default as Square } from "@tabler/icons-react/dist/esm/icons/IconPlayerStop.mjs"
+export { default as Sun } from "@tabler/icons-react/dist/esm/icons/IconSun.mjs"
+export { default as SunMoon } from "@tabler/icons-react/dist/esm/icons/IconSunMoon.mjs"
+export { default as Trash2 } from "@tabler/icons-react/dist/esm/icons/IconTrash.mjs"
+export { default as TriangleAlert } from "@tabler/icons-react/dist/esm/icons/IconAlertTriangle.mjs"
+export { default as Undo2 } from "@tabler/icons-react/dist/esm/icons/IconArrowBackUp.mjs"
+export { default as Upload } from "@tabler/icons-react/dist/esm/icons/IconUpload.mjs"
+export { default as Volume1 } from "@tabler/icons-react/dist/esm/icons/IconVolume2.mjs"
+export { default as Volume2 } from "@tabler/icons-react/dist/esm/icons/IconVolume.mjs"
+export { default as VolumeX } from "@tabler/icons-react/dist/esm/icons/IconVolumeOff.mjs"
+export { default as Waves } from "@tabler/icons-react/dist/esm/icons/IconRipple.mjs"
+export { default as Workflow } from "@tabler/icons-react/dist/esm/icons/IconGitBranch.mjs"
+export { default as X } from "@tabler/icons-react/dist/esm/icons/IconX.mjs"
 export type { Icon as LucideIcon } from "@tabler/icons-react"

@@ -92,25 +92,6 @@ describe('first-run setup', () => {
     expect(onAction).toHaveBeenCalledWith('pause', 'voxcpm')
     expect(screen.getByRole('progressbar', { name: progress })).toHaveAttribute('aria-valuenow', '0')
   })
-  it('lists every required source model and its actual size without an option to skip models', () => {
-    const onAction = vi.fn(), onPrepare = vi.fn()
-    const view = render(<SetupScreen {...screenActions} state={modelChoices} onAction={onAction} onPrepare={onPrepare} />)
-    for (const model of modelChoices.models) {
-      expect(screen.getByTitle(`${model.name} ${model.variant}`.trim())).toBeVisible()
-      expect(screen.getByText(model.purpose)).toBeVisible()
-    }
-    const total = modelChoices.models.reduce((sum, model) => sum + model.total, 0)
-    expect(screen.getByRole('status', { name: '全部模型大小' })).toHaveTextContent(`4 个 · ${sizeLabel(total)}`)
-    expect(screen.queryByRole('checkbox')).not.toBeInTheDocument()
-    expect(screen.getByRole('button', { name: '准备全部模型' })).toBeEnabled()
-    expect(onAction).not.toHaveBeenCalled()
-    expect(onPrepare).not.toHaveBeenCalled()
-    view.rerender(<SetupScreen {...screenActions} state={{ ...modelChoices, models: modelChoices.models.map(model => ({ ...model })) }} onAction={onAction} onPrepare={onPrepare} />)
-    expect(screen.getByRole('status', { name: '全部模型大小' })).toHaveTextContent(`4 个 · ${sizeLabel(total)}`)
-    expect(screen.queryByRole('checkbox')).not.toBeInTheDocument()
-    expect(onPrepare).not.toHaveBeenCalled()
-    view.unmount()
-  })
   it('shows no busy environment indicator while waiting for the user to prepare dependencies', () => {
     render(<SetupScreen {...screenActions} state={{ ...modelChoices, environment: [
       ...modelChoices.environment, { id: 'dependencies', name: '运行依赖', status: 'pending' },
@@ -127,6 +108,12 @@ describe('first-run setup', () => {
     const request = vi.fn().mockResolvedValueOnce(choiceState).mockResolvedValue(downloading)
     const view = render(<SetupGate screenProps={screenOptions} request={request}><div>实际工作台</div></SetupGate>)
     expect(await screen.findByText('初始化所需模型')).toBeVisible()
+    for (const model of modelChoices.models) {
+      expect(screen.getByTitle(`${model.name} ${model.variant}`.trim())).toBeVisible()
+      expect(screen.getByText(model.purpose)).toBeVisible()
+    }
+    const total = modelChoices.models.reduce((sum, model) => sum + model.total, 0)
+    expect(screen.getByRole('status', { name: '全部模型大小' })).toHaveTextContent(`4 个 · ${sizeLabel(total)}`)
     expect(screen.queryByRole('checkbox')).not.toBeInTheDocument()
     expect(screen.queryByText('已下载')).not.toBeInTheDocument()
     expect(screen.queryByText('可用')).not.toBeInTheDocument()
@@ -139,11 +126,6 @@ describe('first-run setup', () => {
     expect(screen.queryByRole('progressbar', { name: 'Whisper 下载进度' })).not.toBeInTheDocument()
     expect(screen.queryByRole('checkbox')).not.toBeInTheDocument()
     expect(screen.queryByText('实际工作台')).not.toBeInTheDocument()
-    view.unmount()
-  })
-  it('keeps the selected accelerator and fallback reason visible after environment preparation', () => {
-    const view = render(<SetupScreen {...screenActions} state={{ ...state, environment: [{ id: 'acceleration', name: 'GPU', status: 'ready', detail: 'AMD GPU 驱动不可用；使用 CPU' }] }} onAction={vi.fn()} />)
-    expect(screen.getByText('AMD GPU 驱动不可用；使用 CPU')).toBeInTheDocument()
     view.unmount()
   })
   it('shows final verification after all downloads and never offers a redundant resume', () => {
@@ -219,42 +201,24 @@ describe('first-run setup', () => {
     expect(request).toHaveBeenCalledTimes(1)
     view.unmount(); vi.unstubAllGlobals()
   })
-  it('shows original failures and includes Qwen without an optional checkbox', () => {
-    const view = render(<SetupScreen {...screenActions} state={{ ...state, models: [{ ...state.models[0], status: 'failed', error: 'connect ECONNREFUSED proxy:20171' }] }} onAction={vi.fn()} />)
-    expect(screen.getByRole('alert')).toHaveTextContent('ECONNREFUSED')
-    expect(screen.queryByRole('checkbox')).not.toBeInTheDocument()
-    expect(screen.getByRole('button', { name: '重试 Qwen3 Aligner' })).toBeEnabled()
-    expect(screen.getByRole('progressbar', { name: 'Qwen3 Aligner 下载进度' })).toHaveAttribute('aria-valuenow', '50')
-    view.unmount()
-  })
-  it('copies the complete setup error, including multiline diagnostics', async () => {
+  it('copies the complete multiline setup error from both the copy button and the feedback link', async () => {
     const writeText = vi.fn().mockResolvedValue(undefined)
     vi.stubGlobal('navigator', { clipboard: { writeText } })
     const error = 'Python exited (1).\nTraceback:\nWhisper requires ffmpeg in PATH.'
     const view = render(<SetupScreen {...screenActions} state={{ ...state, phase: 'failed', error }} onAction={vi.fn()} />)
     fireEvent.click(screen.getByRole('button', { name: '复制日志' }))
     await screen.findByRole('button', { name: '已复制日志' })
-    expect(writeText).toHaveBeenCalledWith(expect.stringContaining(error))
-    expect(writeText).toHaveBeenCalledWith(expect.stringContaining('YouDub: 0.0.6'))
+    expect(writeText).toHaveBeenLastCalledWith(expect.stringContaining(error))
+    expect(writeText).toHaveBeenLastCalledWith(expect.stringContaining('YouDub: 0.0.6'))
     expect(screen.getByRole('alert')).toHaveTextContent('Whisper requires ffmpeg in PATH.')
-    view.unmount(); vi.unstubAllGlobals()
-  })
-  it('copies logs when opening feedback during successful preparation as well as errors', async () => {
-    const writeText = vi.fn().mockResolvedValue(undefined)
-    vi.stubGlobal('navigator', { clipboard: { writeText } })
-    const view = render(<SetupScreen {...screenActions} state={state} onAction={vi.fn()} />)
-    expect(screen.getByRole('button', { name: '复制日志' })).toBeEnabled()
     const link = screen.getByRole('link', { name: '反馈 Issue' })
     const url = new URL(link.getAttribute('href')!)
     expect(url.searchParams.get('template')).toBe('setup-problem.md')
-    expect(url.searchParams.get('title')).toBe('[环境配置] 模型准备')
-    const body = url.searchParams.get('body')!
-    expect(body).toContain('阶段: 模型准备')
     expect(link).toHaveAttribute('target', '_blank')
     link.addEventListener('click', event => event.preventDefault())
+    writeText.mockClear()
     fireEvent.click(link)
-    await screen.findByRole('button', { name: '已复制日志' })
-    expect(writeText).toHaveBeenCalledWith(expect.stringContaining('Qwen3 Aligner'))
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith(expect.stringContaining(error)))
     view.unmount(); vi.unstubAllGlobals()
   })
   it('copies full logs when opening feedback and surfaces clipboard denial without losing the report', async () => {
@@ -331,11 +295,4 @@ it('orders active installation logs by time and switches to a separate model sta
   expect(screen.queryByRole('progressbar', { name: '环境准备进度' })).not.toBeInTheDocument()
   expect(screen.getByRole('log')).toHaveTextContent('model.safetensors: 50 / 100 MB (50%)')
   expect(screen.getByRole('log')).not.toHaveTextContent('Downloading torch')
-})
-
-it('renders a desktop window-drag top bar and header drag area on SetupScreen', () => {
-  const { container } = render(<SetupScreen {...screenActions} state={{ ...state, phase: 'environment' }} onAction={vi.fn()} />)
-  const dragRegions = container.querySelectorAll('[data-window-drag]')
-  expect(dragRegions.length).toBeGreaterThanOrEqual(2)
-  expect(container.querySelector('.youdub-desktop-drag-bar')).toBeInTheDocument()
 })

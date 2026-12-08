@@ -29,14 +29,37 @@ export function createApiRequest(): ApiRequest {
 
 export class EventStreamClient {
   private source: EventSource | null = null
+  private connected = false
+  private hadOpen = false
   private listeners = new Map<string, Set<(payload: any) => void>>()
   private logListeners = new Map<string, Set<(chunk: string) => void>>()
+
+  isConnected(): boolean {
+    return this.connected
+  }
 
   start() {
     if (typeof window === 'undefined' || typeof EventSource === 'undefined' || this.source) return
     const url = assetUrl('/api/events')
     const source = new EventSource(url)
     this.source = source
+
+    source.onopen = () => {
+      const reconnected = this.hadOpen
+      this.connected = true
+      this.hadOpen = true
+      if (reconnected) {
+        this.listeners.get('connected')?.forEach((fn) => fn({}))
+      }
+    }
+
+    source.onerror = () => {
+      const wasConnected = this.connected
+      this.connected = false
+      if (wasConnected) {
+        this.listeners.get('disconnected')?.forEach((fn) => fn({}))
+      }
+    }
 
     const forward = (eventName: string) => {
       source.addEventListener(eventName, (event) => {
@@ -59,6 +82,8 @@ export class EventStreamClient {
   stop() {
     this.source?.close()
     this.source = null
+    this.connected = false
+    this.hadOpen = false
   }
 
   on(eventType: string, listener: (payload: any) => void): () => void {

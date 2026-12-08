@@ -1178,6 +1178,8 @@ def validate_workflow_document(
 
     node_map: dict[str, dict[str, Any]] = {}
     node_defs: dict[str, dict[str, Any]] = {}
+    node_outputs_by_name: dict[str, dict[str, dict[str, Any]]] = {}
+    node_inputs_by_id: dict[str, dict[str, dict[str, Any]]] = {}
     for node in nodes:
         nid = str(node.get("id") or "")
         if not nid:
@@ -1201,6 +1203,8 @@ def validate_workflow_document(
             )
             continue
         node_defs[nid] = ndef
+        node_outputs_by_name[nid] = {p["name"]: p for p in ndef.get("outputs", [])}
+        node_inputs_by_id[nid] = {p["id"]: p for p in ndef.get("inputs", [])}
         if runtime_inputs is not None and ndef.get("runtimeInputSchema"):
             req_fields = ndef["runtimeInputSchema"].get("required") or []
             values = runtime_inputs.get(nid) or {}
@@ -1240,7 +1244,7 @@ def validate_workflow_document(
                 diagnostics.append({"edgeId": eid, "code": "INVALID_EDGE", "message": f"Unknown source node {src_nid}."})
                 continue
             sdef = node_defs.get(src_nid)
-            sport = next((p for p in (sdef or {}).get("outputs", []) if p["name"] == src_port), None)
+            sport = node_outputs_by_name[src_nid].get(src_port) if sdef else None
             if sdef and sport is None:
                 diagnostics.append({"edgeId": eid, "nodeId": src_nid, "portId": src_port, "code": "UNKNOWN_PORT", "message": f"Unknown output port {src_nid}.{src_port}."})
                 continue
@@ -1248,7 +1252,7 @@ def validate_workflow_document(
             out_schema = sport["schemaId"] if sport else None
 
         tdef = node_defs.get(tgt_nid)
-        tport = next((p for p in (tdef or {}).get("inputs", []) if p["id"] == tgt_port), None)
+        tport = node_inputs_by_id[tgt_nid].get(tgt_port) if tdef else None
         if tdef and tport is None:
             diagnostics.append({"edgeId": eid, "nodeId": tgt_nid, "portId": tgt_port, "code": "UNKNOWN_PORT", "message": f"Unknown input port {tgt_nid}.{tgt_port}."})
             continue

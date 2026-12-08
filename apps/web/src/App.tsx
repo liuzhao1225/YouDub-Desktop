@@ -1,4 +1,6 @@
 import {
+  lazy,
+  Suspense,
   useCallback,
   useEffect,
   useMemo,
@@ -24,24 +26,26 @@ import {
   type SlotRegistry,
 } from '@/runtime/features'
 import { matchRoute } from '@/plugin/domain-helpers'
-import type { NodeEditorProps, PanelProps, SlotMap } from '@/plugin/sdk'
+import type { NodeDetailProps, NodeEditorProps, PanelProps, SlotMap } from '@/plugin/sdk'
 import { Studio } from '@/plugin/builtin/studio'
-import { Library, TaskDetail } from '@/plugin/builtin/library'
 import { WorkflowLibrary, WorkflowRoute } from '@/plugin/builtin/workflows'
-import {
-  TaskNodePage,
-  TaskWorkflowPanel,
-  TranscriptNodeDetails,
-  TranslationNodeDetails,
-} from '@/plugin/builtin/workflow-task'
 import { SynthesizeNodeEditor } from '@/plugin/builtin/workflow-settings'
 import { SetupGate } from '@/components/setup-gate'
-import { SettingsResources } from '@/components/settings-resources'
-import { SettingsModal, type SettingsTab } from '@/components/settings/SettingsModal'
+import type { SettingsTab } from '@/components/settings/SettingsModal'
 import { SettingsActionContext, type SettingsFocusSection } from '@/lib/settings-navigation'
 import { AppShell } from '@/components/shell/AppShell'
 import { Page } from '@/components/page-layout'
 import { Button } from '@/components/ui/button'
+
+// Only Studio paints on first load; heavy routes, the settings modal, and WorkflowCanvas load on demand.
+const Library = lazy(() => import('@/plugin/builtin/library').then((m) => ({ default: m.Library })))
+const TaskDetail = lazy(() => import('@/plugin/builtin/library').then((m) => ({ default: m.TaskDetail })))
+const TaskNodePage = lazy(() => import('@/plugin/builtin/workflow-task').then((m) => ({ default: m.TaskNodePage })))
+const TaskWorkflowPanel = lazy(() => import('@/plugin/builtin/workflow-task').then((m) => ({ default: m.TaskWorkflowPanel })))
+const TranscriptNodeDetails = lazy(() => import('@/plugin/builtin/workflow-task').then((m) => ({ default: m.TranscriptNodeDetails })))
+const TranslationNodeDetails = lazy(() => import('@/plugin/builtin/workflow-task').then((m) => ({ default: m.TranslationNodeDetails })))
+const SettingsResources = lazy(() => import('@/components/settings-resources').then((m) => ({ default: m.SettingsResources })))
+const SettingsModal = lazy(() => import('@/components/settings/SettingsModal').then((m) => ({ default: m.SettingsModal })))
 
 interface RouterLocation {
   pathname: string
@@ -116,12 +120,32 @@ function readInitialRouterState(): {
 
 function BoundTaskWorkflowPanel(props: PanelProps) {
   const { request, navigate, useQuery } = useFeatures()
-  return <TaskWorkflowPanel {...props} request={request} navigate={navigate} useQuery={useQuery} />
+  return (
+    <Suspense fallback={null}>
+      <TaskWorkflowPanel {...props} request={request} navigate={navigate} useQuery={useQuery} />
+    </Suspense>
+  )
 }
 
 function BoundSynthesizeNodeEditor(props: NodeEditorProps) {
   const { useSlot } = useFeatures()
   return <SynthesizeNodeEditor {...props} useSlot={useSlot} />
+}
+
+function BoundTranscriptNodeDetails(props: NodeDetailProps) {
+  return (
+    <Suspense fallback={null}>
+      <TranscriptNodeDetails {...props} />
+    </Suspense>
+  )
+}
+
+function BoundTranslationNodeDetails(props: NodeDetailProps) {
+  return (
+    <Suspense fallback={null}>
+      <TranslationNodeDetails {...props} />
+    </Suspense>
+  )
 }
 
 export const builtinSlots: SlotRegistry = {
@@ -134,8 +158,8 @@ export const builtinSlots: SlotRegistry = {
     }
     if (slot === 'workflow.node.details') {
       return [
-        { id: 'youdub.transcript', component: TranscriptNodeDetails },
-        { id: 'youdub.translation', component: TranslationNodeDetails },
+        { id: 'youdub.transcript', component: BoundTranscriptNodeDetails },
+        { id: 'youdub.translation', component: BoundTranslationNodeDetails },
       ] as SlotMap[K][]
     }
     return []
@@ -302,6 +326,9 @@ function Workbench({
   const location = useSyncExternalStore(controller.subscribeLocation, controller.getLocation, controller.getLocation)
   const settingsModal = useSyncExternalStore(controller.subscribeModal, controller.getModal, controller.getModal)
   const features = controller.features
+  // The settings modal chunk loads the first time it opens and stays mounted afterwards so it can animate closed.
+  const [settingsMounted, setSettingsMounted] = useState(settingsModal.open)
+  if (settingsModal.open && !settingsMounted) setSettingsMounted(true)
 
   useEffect(() => {
     modalOpenRef.current = settingsModal.open
@@ -334,27 +361,34 @@ function Workbench({
 
   useEffect(() => {
     let cancelled = false
-    const syncRemoteSettings = () => {
-      void request<RemoteSettings>('/api/settings')
-        .then((remote) => {
-          if (cancelled) return
-          syncingSettingsRef.current = true
-          try {
-            if (remote.ui_language && VALID_LANGUAGES.has(remote.ui_language) && remote.ui_language !== languageRef.current) {
-              setLanguage(remote.ui_language)
-            }
-            if (remote.theme && VALID_THEMES.has(remote.theme as ThemePreference) && remote.theme !== themeRef.current) {
-              setTheme(remote.theme as ThemePreference)
-            }
-          } finally {
-            syncingSettingsRef.current = false
-          }
-        })
-        .catch(() => undefined)
+    let sawRemoteEvent = false
+    const applyRemoteSettings = (remote: RemoteSettings | null | undefined) => {
+      if (!remote) return
+      syncingSettingsRef.current = true
+      try {
+        if (remote.ui_language && VALID_LANGUAGES.has(remote.ui_language) && remote.ui_language !== languageRef.current) {
+          setLanguage(remote.ui_language)
+        }
+        if (remote.theme && VALID_THEMES.has(remote.theme as ThemePreference) && remote.theme !== themeRef.current) {
+          setTheme(remote.theme as ThemePreference)
+        }
+      } finally {
+        syncingSettingsRef.current = false
+      }
     }
 
-    syncRemoteSettings()
-    const unsubscribe = events.on('settings.updated', syncRemoteSettings)
+    const onSettingsEvent = (remote: RemoteSettings | null | undefined) => {
+      if (remote) sawRemoteEvent = true
+      applyRemoteSettings(remote)
+    }
+
+    void request<RemoteSettings>('/api/settings')
+      .then((remote) => {
+        if (!cancelled && !sawRemoteEvent) applyRemoteSettings(remote)
+      })
+      .catch(() => undefined)
+    // The server publishes the complete settings view with every update, so no refetch is needed.
+    const unsubscribe = events.on('settings.updated', onSettingsEvent)
     return () => {
       cancelled = true
       unsubscribe()
@@ -486,15 +520,19 @@ function Workbench({
             onNavigate={features.navigate}
             onOpenSettings={openGeneralSettings}
           >
-            {routeContent}
+            <Suspense fallback={null}>{routeContent}</Suspense>
           </AppShell>
-          <SettingsModal
-            open={settingsModal.open}
-            onClose={closeSettingsModal}
-            initialTab={settingsModal.tab}
-            focusSection={settingsModal.focusSection}
-            request={features.request}
-          />
+          {settingsMounted && (
+            <Suspense fallback={null}>
+              <SettingsModal
+                open={settingsModal.open}
+                onClose={closeSettingsModal}
+                initialTab={settingsModal.tab}
+                focusSection={settingsModal.focusSection}
+                request={features.request}
+              />
+            </Suspense>
+          )}
         </FeatureProvider>
       </SettingsActionContext.Provider>
     </NavigationContext.Provider>

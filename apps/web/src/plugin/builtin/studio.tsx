@@ -13,8 +13,11 @@ import { PageContainer } from '@/components/page-layout'
 import { InlineAlert } from '@/components/inline-alert'
 import { Button } from '@/components/ui/button'
 import { ACTIVE_STATUSES, TaskProgress, TaskState, taskDisplayName } from './task-status'
+import { taskNeedsPolling } from '../runtime/query'
 import { StudioDraftStore } from '@/runtime/studio-draft'
 import { GraphStudio } from './workflows'
+
+const hasActiveTasks = (page: TaskPage) => page.items.some(taskNeedsPolling)
 
 function TaskSection({ id, title, children }: { id: string; title: string; children: ReactNode }) {
   const tx = useText()
@@ -22,7 +25,7 @@ function TaskSection({ id, title, children }: { id: string; title: string; child
 }
 export function Studio({ draftStore, request, navigate, useQuery, useSlot, useWorkflowDocuments, useWorkflowResources }: { draftStore: StudioDraftStore } & Bindings<'request' | 'navigate' | 'useQuery' | 'useSlot' | 'useWorkflowDocuments' | 'useWorkflowResources'>) {
   const tx = useText()
-  const { data: tasks, error: taskError, refresh: refreshTasks } = useQuery<TaskPage>('/api/tasks?limit=12&offset=0', 3000)
+  const { data: tasks, error: taskError, refresh: refreshTasks } = useQuery<TaskPage>('/api/tasks?limit=12&offset=0', 3000, hasActiveTasks)
   const { language, t } = useI18n()
   const active = tasks?.items.filter((task) => ACTIVE_STATUSES.has(task.status)) ?? []
   const awaitingReview = active.flatMap((task) => task.steps.filter((step) => step.status === 'awaiting_review').map((step) => ({ task, step })))

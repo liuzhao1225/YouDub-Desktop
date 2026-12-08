@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { expect, it } from 'vitest'
 import { nodeDescriptors } from '@/lib/node-descriptors'
 import { videoSource } from '@/lib/video-source'

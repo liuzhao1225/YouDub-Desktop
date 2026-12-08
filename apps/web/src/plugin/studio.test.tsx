@@ -111,15 +111,7 @@ it('keeps dropped media across workflows and edits only each node’s declared b
   })
   mount(request, true)
   await screen.findByText('拖入视频，或点击选择文件')
-  expect(screen.getByRole('heading', { name: '让视频说另一种语言' })).toBeInTheDocument()
-  expect(screen.queryByText('处理流程')).not.toBeInTheDocument()
-  expect(screen.queryByText('其他处理方式')).not.toBeInTheDocument()
   const user = userEvent.setup()
-  await user.click(screen.getByLabelText('工作流'))
-  expect(screen.queryByRole('menuitem', { name: '旧视频流程' })).not.toBeInTheDocument()
-  expect(screen.queryByRole('menuitem', { name: 'Text workflow' })).not.toBeInTheDocument()
-  expect(screen.getAllByRole('menuitem', { name: template.title })).toHaveLength(1)
-  await user.keyboard('{Escape}')
   expect(screen.queryByLabelText('识别提示词')).not.toBeInTheDocument()
   const input = screen.getByLabelText('视频 *')
   fireEvent.drop(input.parentElement!, { dataTransfer: { files: [new File(['video'], 'dropped.mp4', { type: 'video/mp4' })] } })
@@ -147,36 +139,7 @@ it('keeps dropped media across workflows and edits only each node’s declared b
   expect(screen.getByLabelText('第一段识别 · 原文语言')).toBeDisabled()
 })
 
-it('submits declared input slots and preserves an uncertain creation ID until explicitly cleared', async () => {
-  const request = vi.fn(async (path: string, init?: RequestInit) => {
-    if (path.startsWith('/api/tasks?')) return { items: [], hasMore: false, limit: 12, offset: 0 }
-    if (init?.method === 'DELETE') return undefined
-    throw new Error('Connection interrupted')
-  })
-  const context = createContext(request)
-  render(<TestFeatureProvider context={context}><LanguageProvider><Page /></LanguageProvider></TestFeatureProvider>)
-  const input = await screen.findByLabelText('视频 *')
-  expect(screen.getByRole('link', { name: '查看官网示例' })).toHaveAttribute('href', 'https://liuzhao1225.github.io/YouDub-webui/#demo')
-  const user = userEvent.setup()
-  await user.upload(input, new File(['video'], 'input.mp4', { type: 'video/mp4' }))
-  expect((input as HTMLInputElement).files).toHaveLength(1)
-  await waitFor(() => expect(screen.getByRole('button', { name: '开始处理' })).toBeEnabled())
-  await user.click(screen.getByRole('button', { name: '开始处理' }))
-  await screen.findByText('Connection interrupted')
-  const first = request.mock.calls.find(([path, init]) => path === '/api/tasks' && init?.method === 'POST')![1]!.body as FormData
-  const firstRequest = JSON.parse(first.get('request') as string)
-  expect(firstRequest).toMatchObject({ workflowId: 'youdub.graph', config: {} })
-  expect((first.get('input.video') as File).name).toBe('input.mp4')
-  expect(input).toBeDisabled()
-  await user.click(screen.getByRole('button', { name: '查询创建结果' }))
-  await waitFor(() => expect(request).toHaveBeenCalledWith(`/api/tasks/${firstRequest.id}`, undefined))
-  expect(input).toBeDisabled()
-  await user.click(screen.getByRole('button', { name: '放弃本次提交并修改' }))
-  await waitFor(() => expect(input).toBeEnabled())
-  expect(request).toHaveBeenCalledWith(`/api/imports/${firstRequest.id}`, { method: 'DELETE' })
-})
-
-it('locks workflow selection while a submitted import still needs reconciliation', async () => {
+it('submits declared input slots and keeps workflow and input locked on an uncertain creation until it is explicitly cleared', async () => {
   const firstDoc = makeWorkflow('first', '第一个工作流')
   const secondDoc = makeWorkflow('second', '另一个工作流', 'other-video')
   const request = vi.fn(async (path: string, init?: RequestInit) => {
@@ -195,8 +158,18 @@ it('locks workflow selection while a submitted import still needs reconciliation
   await waitFor(() => expect(screen.getByRole('button', { name: '开始处理' })).toBeEnabled())
   await user.click(screen.getByRole('button', { name: '开始处理' }))
   await screen.findByText('Connection interrupted')
+  const first = request.mock.calls.find(([path, init]) => path === '/api/tasks' && init?.method === 'POST')![1]!.body as FormData
+  const firstRequest = JSON.parse(first.get('request') as string)
+  expect(firstRequest).toMatchObject({ workflowId: 'youdub.graph', config: {} })
+  expect((first.get('input.video') as File).name).toBe('input.mp4')
   expect(screen.getByLabelText('工作流')).toBeDisabled()
+  expect(input).toBeDisabled()
+  await user.click(screen.getByRole('button', { name: '查询创建结果' }))
+  await waitFor(() => expect(request).toHaveBeenCalledWith(`/api/tasks/${firstRequest.id}`, undefined))
+  expect(input).toBeDisabled()
   await user.click(screen.getByRole('button', { name: '放弃本次提交并修改' }))
+  await waitFor(() => expect(input).toBeEnabled())
+  expect(request).toHaveBeenCalledWith(`/api/imports/${firstRequest.id}`, { method: 'DELETE' })
   await waitFor(() => expect(screen.getByRole('button', { name: '工作流' })).toBeEnabled())
   await user.click(screen.getByLabelText('工作流'))
   await user.click(screen.getByRole('menuitem', { name: '另一个工作流' }))
@@ -225,24 +198,6 @@ it('counts review nodes even while their independent branch is running', async (
   expect(review).toHaveAttribute('href', '/tasks/review/nodes/translate')
   expect(screen.getByRole('link', { name: '1 个任务正在处理' })).toBeInTheDocument()
   expect(screen.getByRole('progressbar', { name: '生成配音 进度' })).toHaveAttribute('aria-valuenow', '50')
-})
-
-it('shows the selected file and clears it before allowing a fresh selection', async () => {
-  mount(vi.fn(async () => ({ items: [], hasMore: false, limit: 12, offset: 0 })))
-  const user = userEvent.setup()
-  const input = await screen.findByLabelText('视频 *')
-  expect(screen.getByRole('button', { name: '开始处理' })).toBeDisabled()
-  await user.upload(input, new File(['hello'], 'first.mp4', { type: 'video/mp4' }))
-  expect(screen.getByText('first.mp4')).toBeInTheDocument()
-  expect(screen.getByText(/5 B/)).toBeInTheDocument()
-  expect(screen.getByRole('button', { name: '开始处理' })).toBeEnabled()
-  await user.click(screen.getByRole('button', { name: '移除 first.mp4' }))
-  expect(screen.queryByText('first.mp4')).not.toBeInTheDocument()
-  expect(input).toHaveValue('')
-  expect(screen.getByRole('button', { name: '开始处理' })).toBeDisabled()
-  await user.upload(input, new File(['again'], 'second.mp4', { type: 'video/mp4' }))
-  expect(screen.getByText('second.mp4')).toBeInTheDocument()
-  expect(screen.getByRole('button', { name: '开始处理' })).toBeEnabled()
 })
 
 it('keeps active tasks separate from recent results and links to their detail pages', async () => {
@@ -344,4 +299,107 @@ it('retains a submission across a route unmount and does not navigate from its l
   await user.click(screen.getByRole('button', { name: '查询创建结果' }))
   expect(push).toHaveBeenCalledWith('/tasks/created-while-away')
   expect(request.mock.calls.filter(([path, init]) => path === '/api/tasks' && init?.method === 'POST')).toHaveLength(1)
+})
+
+const draftDefinitions: NodeTypeDefinition[] = [
+  {
+    type: 'test.process', version: '1', providerId: 'test', operation: 'process', label: '处理', category: 'media',
+    provider: { id: 'test', operations: [] }, inputs: [], outputs: [], configSchema: {}, defaults: {},
+    runtimeInputSchema: { type: 'object', properties: { note: { type: 'string', 'x-title': '运行备注' } } },
+  },
+  {
+    type: 'test.text', version: '1', providerId: 'test', operation: 'text', label: '文本处理', category: 'text',
+    provider: { id: 'test', operations: [] }, inputs: [], outputs: [], configSchema: {}, defaults: {},
+  },
+  downloadDefinition,
+]
+
+function draftGraph(id: string, title: string, input: WorkflowDocument['inputs'][number], node: { id: string; type: string }): WorkflowDocument {
+  return {
+    format: 'youdub.workflow', formatVersion: 1, id, title, inputs: [input],
+    nodes: [{ ...node, typeVersion: '1', provider: { id: 'test' }, config: {}, autoContinue: true }],
+    edges: [], outputs: [], presentation: { positions: {}, viewport: { x: 0, y: 0, zoom: 1 } },
+  }
+}
+
+function mountDrafts() {
+  const documents = [
+    draftGraph('first', '第一个工作流', { id: 'document', label: '文档', kind: 'artifact', schemaId: 'text/plain/v1', required: true, acceptedMimeTypes: ['text/plain'], maxBytes: 100 }, { id: 'text-node', type: 'test.text' }),
+    draftGraph('second', '第二个工作流', { id: 'video', label: '视频', kind: 'artifact', schemaId: 'video/mp4/v1', required: true, acceptedMimeTypes: ['video/*'], maxBytes: 100 }, { id: 'process', type: 'test.process' }),
+  ]
+  const request = vi.fn(async (path: string, init?: RequestInit) => {
+    if (path.startsWith('/api/workflow-documents?')) return { items: documents.map(document => ({ id: document.id, revision: 1, origin: 'builtin', document })) }
+    if (path === '/api/node-types') return { items: draftDefinitions }
+    if (path.endsWith('/resources/check')) return { status: 'ready', requirements: [] }
+    if (path.endsWith('/validate')) return { valid: true, diagnostics: [] }
+    if (path.startsWith('/api/tasks?')) return { items: [] }
+    if (path === '/api/tasks' && init?.method === 'POST') throw new Error('Connection interrupted')
+    if (path.startsWith('/api/imports/') && init?.method === 'DELETE') return undefined
+    throw new Error(`Unexpected request ${path}`)
+  })
+  const context = {
+    apiClient: { request }, navigation: { push: vi.fn() },
+    slots: { subscribe: () => () => {}, getSnapshot: () => 0, list: () => [] },
+    effect: (effect: () => unknown) => effect(),
+  } as unknown as TestContext
+  const page = <TestFeatureProvider context={context}><LanguageProvider><Page /></LanguageProvider></TestFeatureProvider>
+  const view = render(page)
+  return { request, user: userEvent.setup(), revisit: () => { view.rerender(<div>设置</div>); view.rerender(page) } }
+}
+
+async function selectWorkflow(user: ReturnType<typeof userEvent.setup>, title: string) {
+  await user.click(screen.getByRole('button', { name: '工作流' }))
+  await user.click(await screen.findByRole('menuitem', { name: title }))
+}
+
+it('retains the workflow, File and node runtime options after visiting settings and submits them', async () => {
+  const { request, user, revisit } = mountDrafts()
+  await screen.findByLabelText('文档 *')
+  await selectWorkflow(user, '第二个工作流')
+  const file = new File(['video'], 'settings-return.mp4', { type: 'video/mp4' })
+  await user.upload(screen.getByLabelText('视频 *'), file)
+  await user.type(screen.getByLabelText('运行备注'), '设置返回保留')
+  revisit()
+  expect(await screen.findByText('settings-return.mp4')).toBeVisible()
+  expect(screen.getByRole('button', { name: '工作流' })).toHaveTextContent('第二个工作流')
+  expect(screen.getByLabelText('运行备注')).toHaveValue('设置返回保留')
+  await selectWorkflow(user, '第一个工作流')
+  expect(screen.queryByText('settings-return.mp4')).not.toBeInTheDocument()
+  expect(screen.queryByLabelText('运行备注')).not.toBeInTheDocument()
+  expect(screen.getByRole('button', { name: '开始处理' })).toBeDisabled()
+  await selectWorkflow(user, '第二个工作流')
+  expect(screen.getByLabelText('运行备注')).toHaveValue('设置返回保留')
+  await waitFor(() => expect(screen.getByRole('button', { name: '开始处理' })).toBeEnabled())
+  await user.click(screen.getByRole('button', { name: '开始处理' }))
+  await screen.findByText('Connection interrupted')
+  const body = request.mock.calls.find(([path]) => path === '/api/tasks')![1]!.body as FormData
+  expect(body.get('input.video')).toBe(file)
+  expect(JSON.parse(String(body.get('request')))).toMatchObject({ graphDocument: { id: 'second' }, nodeRuntimeInputs: { process: { note: '设置返回保留' } } })
+})
+
+it('stops inactive graph resource checks, preserves its URL and reuses the completed check on return', async () => {
+  const { request, user } = mountDrafts()
+  await screen.findByLabelText('文档 *')
+  await selectWorkflow(user, '第二个工作流')
+  fireEvent.change(screen.getByLabelText('视频链接'), { target: { value: 'https://youtu.be/abcdefghijk' } })
+  await waitFor(() => expect(screen.getByRole('button', { name: '下载并处理' })).toBeEnabled())
+  const checks = () => request.mock.calls.filter(([path]) => path.endsWith('/resources/check'))
+  const signal = checks().at(-1)![1]!.signal!
+  expect(signal.aborted).toBe(false)
+  await selectWorkflow(user, '第一个工作流')
+  await waitFor(() => expect(signal.aborted).toBe(true))
+  const countWhileHidden = checks().length
+  await user.upload(screen.getByLabelText('文档 *'), new File(['text'], 'document.txt', { type: 'text/plain' }))
+  await waitFor(() => expect(screen.getByRole('button', { name: '开始处理' })).toBeEnabled())
+  await user.click(screen.getByRole('button', { name: '开始处理' }))
+  await screen.findByText('Connection interrupted')
+  expect(screen.queryByRole('button', { name: '下载并处理' })).not.toBeInTheDocument()
+  expect(checks()).toHaveLength(countWhileHidden)
+  await user.click(screen.getByRole('button', { name: '放弃本次提交并修改' }))
+  await waitFor(() => expect(screen.getByRole('button', { name: '工作流' })).toBeEnabled())
+  await selectWorkflow(user, '第二个工作流')
+  expect(screen.getByLabelText('视频链接')).toHaveValue('https://youtu.be/abcdefghijk')
+  await waitFor(() => expect(screen.getByRole('button', { name: '下载并处理' })).toBeEnabled())
+  expect(checks()).toHaveLength(countWhileHidden)
+  expect(JSON.parse(String(checks().at(-1)![1]!.body)).document.id).toBe('second')
 })

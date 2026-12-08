@@ -150,19 +150,28 @@ def build_cover_prompt(
     return "\n".join(parts)
 
 
-def _jpeg_base64(image: Image.Image) -> str:
+def _jpeg_bytes(image: Image.Image) -> bytes:
     buffer = BytesIO()
     image.save(buffer, format="JPEG", quality=95)
-    return base64.b64encode(buffer.getvalue()).decode("ascii")
+    return buffer.getvalue()
 
 
-def encode_source_cover_jpeg(image_path: Path) -> tuple[tuple[int, int], str]:
+def _jpeg_base64(image: Image.Image) -> str:
+    return base64.b64encode(_jpeg_bytes(image)).decode("ascii")
+
+
+def _encode_source_cover_jpeg_bytes(image_path: Path) -> tuple[tuple[int, int], bytes]:
     with Image.open(image_path) as source:
         image = ImageOps.exif_transpose(source).convert("RGB")
     original_size = image.size
     if max(original_size) > MAX_SOURCE_IMAGE_DIM:
         image.thumbnail((MAX_SOURCE_IMAGE_DIM, MAX_SOURCE_IMAGE_DIM), Image.Resampling.LANCZOS)
-    return original_size, _jpeg_base64(image)
+    return original_size, _jpeg_bytes(image)
+
+
+def encode_source_cover_jpeg(image_path: Path) -> tuple[tuple[int, int], str]:
+    original_size, raw = _encode_source_cover_jpeg_bytes(image_path)
+    return original_size, base64.b64encode(raw).decode("ascii")
 
 
 def _validate_aspect_ratio(aspect_ratio: str) -> None:
@@ -319,29 +328,26 @@ async def _generate_gemini(
     return _parse_gemini_image_response(response)
 
 
-async def _download_generated_image(
-    image_url: str, *, proxy_url: str = "", transport: httpx.AsyncBaseTransport | None = None,
-) -> bytes:
+async def _download_generated_image_with_client(dl_client: httpx.AsyncClient, image_url: str) -> bytes:
     if urllib.parse.urlsplit(image_url).scheme.lower() not in {"http", "https"}:
         raise AppError(502, "INVALID_PROVIDER_RESULT", "Generated image URL must use http or https.")
-    async with _build_client(image_url, proxy_url=proxy_url, timeout=60.0, transport=transport) as dl_client:
-        async with dl_client.stream("GET", image_url, timeout=60.0, follow_redirects=True) as response:
-            if response.status_code >= 400:
-                await response.aread()
-                _check_download_response(response)
-            raw_length = response.headers.get("content-length")
-            if raw_length is not None:
-                try:
-                    if int(raw_length) > MAX_DOWNLOAD_IMAGE_BYTES:
-                        raise AppError(502, "INVALID_PROVIDER_RESULT", "Downloaded cover image exceeds maximum allowed size.")
-                except ValueError:
-                    pass
-            chunks = bytearray()
-            async for chunk in response.aiter_bytes():
-                chunks.extend(chunk)
-                if len(chunks) > MAX_DOWNLOAD_IMAGE_BYTES:
+    async with dl_client.stream("GET", image_url, timeout=60.0, follow_redirects=True) as response:
+        if response.status_code >= 400:
+            await response.aread()
+            _check_download_response(response)
+        raw_length = response.headers.get("content-length")
+        if raw_length is not None:
+            try:
+                if int(raw_length) > MAX_DOWNLOAD_IMAGE_BYTES:
                     raise AppError(502, "INVALID_PROVIDER_RESULT", "Downloaded cover image exceeds maximum allowed size.")
-            return bytes(chunks)
+            except ValueError:
+                pass
+        chunks = bytearray()
+        async for chunk in response.aiter_bytes():
+            chunks.extend(chunk)
+            if len(chunks) > MAX_DOWNLOAD_IMAGE_BYTES:
+                raise AppError(502, "INVALID_PROVIDER_RESULT", "Downloaded cover image exceeds maximum allowed size.")
+        return bytes(chunks)
 
 
 async def translate_cover(
@@ -359,24 +365,25 @@ async def translate_cover(
     protocol = provider.protocol
     if on_progress:
         on_progress(0.15, "Preparing source cover")
-    original_size, encoded = await asyncio.to_thread(encode_source_cover_jpeg, source_image_path)
     prompt = build_cover_prompt(
         target_language=target_language, cover_title=cover_title, context_excerpt=context_excerpt,
         custom_prompt=custom_prompt, aspect_ratio=aspect_ratio,
     )
-    if protocol == "volcengine":
+    if protocol == "openai":
+        original_size, source_jpeg_bytes = await asyncio.to_thread(_encode_source_cover_jpeg_bytes, source_image_path)
+        endpoint = normalize_openai_image_edit_endpoint(provider.base_url)
+        profile_name = "openai-images"
+        progress_label = "Translating cover image"
+    elif protocol == "volcengine":
+        original_size, encoded = await asyncio.to_thread(encode_source_cover_jpeg, source_image_path)
         endpoint = normalize_ark_image_endpoint(provider.base_url)
         payload, seedream_profile = build_seedream_payload(
             model=chosen_model, prompt=prompt, image_base64=encoded, watermark=watermark,
         )
         profile_name = seedream_profile.name
         progress_label = "Translating cover with Volcengine Seedream"
-    elif protocol == "openai":
-        endpoint = normalize_openai_image_edit_endpoint(provider.base_url)
-        source_jpeg_bytes = base64.b64decode(encoded)
-        profile_name = "openai-images"
-        progress_label = "Translating cover image"
     elif protocol == "gemini":
+        original_size, encoded = await asyncio.to_thread(encode_source_cover_jpeg, source_image_path)
         endpoint = normalize_gemini_image_endpoint(provider.base_url, chosen_model)
         payload = build_gemini_cover_payload(prompt=prompt, image_base64=encoded)
         profile_name = "gemini-image"
@@ -430,23 +437,22 @@ async def translate_cover(
                 raise _request_error(exc) from exc
 
     if image_url:
-        for attempt in range(1, 4):
-            if check_cancel:
-                check_cancel()
-            try:
-                image_bytes = await _download_generated_image(
-                    image_url, proxy_url=proxy_url, transport=transport,
-                )
-                break
-            except (httpx.TransportError, httpx.HTTPStatusError) as exc:
-                error = _request_error(exc)
-                if attempt == 3:
-                    raise error from exc
-                if on_log:
-                    on_log(f"Cover download failed on attempt {attempt}: {error}. Retrying in {attempt}s.")
+        async with _build_client(image_url, proxy_url=proxy_url, timeout=60.0, transport=transport) as dl_client:
+            for attempt in range(1, 4):
                 if check_cancel:
                     check_cancel()
-                await asyncio.sleep(attempt)
+                try:
+                    image_bytes = await _download_generated_image_with_client(dl_client, image_url)
+                    break
+                except (httpx.TransportError, httpx.HTTPStatusError) as exc:
+                    error = _request_error(exc)
+                    if attempt == 3:
+                        raise error from exc
+                    if on_log:
+                        on_log(f"Cover download failed on attempt {attempt}: {error}. Retrying in {attempt}s.")
+                    if check_cancel:
+                        check_cancel()
+                    await asyncio.sleep(attempt)
 
     if check_cancel:
         check_cancel()

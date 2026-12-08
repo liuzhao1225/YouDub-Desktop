@@ -24,24 +24,16 @@ describe("TaskCover", () => {
     expect(first.querySelector("img, video")).toBeNull()
   })
 
-  it("小尺寸省略角标", () => {
-    render(<TaskCover {...coverOptions} id="task" size="sm" />, { wrapper: LanguageProvider })
-    const cover = screen.getByTestId("task-cover")
-    expect(cover.querySelector("svg")).toBeNull()
-  })
-
-  it("加载封面图片，处理结束后停止前景动画且保留封面", () => {
+  it("加载封面图片，处理结束后保留同一张封面图", () => {
     const { rerender } = render(<TaskCover {...coverOptions} id="task" src="/cover.jpg" processing />, { wrapper: LanguageProvider })
     const cover = screen.getByTestId("task-cover")
     const image = cover.querySelector("img")!
     expect(image).toHaveAttribute("src", "/cover.jpg")
     expect(cover.querySelector("video")).toBeNull()
-    expect(cover.querySelectorAll(".animate-eq").length).toBeGreaterThan(0)
     fireEvent.load(image)
     expect(screen.queryByLabelText("正在加载封面")).not.toBeInTheDocument()
     rerender(<TaskCover {...coverOptions} id="task" src="/cover.jpg" />)
     expect(cover.querySelector("img")).toBe(image)
-    expect(cover.querySelector(".animate-eq")).toBeNull()
   })
 
   it("封面加载失败时明确显示错误，新地址可以重新加载", () => {

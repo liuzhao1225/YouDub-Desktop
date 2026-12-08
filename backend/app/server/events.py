@@ -19,6 +19,8 @@ class EventHub:
         self._loop = loop
 
     def publish(self, event_type: str, payload: dict[str, Any] | None = None) -> None:
+        if not self._subscribers:
+            return
         message = f"event: {event_type}\ndata: {json.dumps(payload or {}, ensure_ascii=False)}\n\n"
         loop = self._loop
         if loop is not None and loop.is_running():

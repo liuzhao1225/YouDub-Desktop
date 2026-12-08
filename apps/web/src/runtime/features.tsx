@@ -40,10 +40,19 @@ export function createFeatures(
     window.dispatchEvent(new CustomEvent('youdub:resources-ready'))
   })
 
+  // Coalesce synchronous same-turn invalidations so each subscribed resource refreshes once per microtask.
+  const pendingRefreshes = new Set<QueryResource<unknown>>()
   const refreshQueries = (predicate: (path: string) => boolean) => {
+    const schedule = pendingRefreshes.size === 0
     for (const [path, resource] of queries.entries()) {
-      if (predicate(path)) resource.refresh()
+      if (predicate(path)) pendingRefreshes.add(resource)
     }
+    if (!schedule || pendingRefreshes.size === 0) return
+    queueMicrotask(() => {
+      const batch = [...pendingRefreshes]
+      pendingRefreshes.clear()
+      batch.forEach((resource) => resource.refresh())
+    })
   }
 
   const request: ApiRequest = async <T,>(path: string, init?: RequestInit) => {
@@ -86,14 +95,24 @@ export function createFeatures(
       resourceChecks.invalidate()
       refreshQueries((p) => p.startsWith('/api/settings'))
     })
+    events.on('connected', () => {
+      refreshQueries((p) => p.startsWith('/api/tasks') || p.startsWith('/api/resources'))
+    })
+    events.on('disconnected', () => {
+      refreshQueries((p) => p.startsWith('/api/tasks?'))
+    })
   }
 
   const getQuery = <T,>(path: string, pollMs?: number, shouldPoll?: (value: T) => boolean): QueryResource<T> => {
     let resource = queries.get(path) as QueryResource<T> | undefined
     if (!resource) {
+      const effectiveShouldPoll =
+        events && shouldPoll && path.startsWith('/api/tasks?')
+          ? (value: T) => shouldPoll(value) || !events.isConnected()
+          : shouldPoll
       resource = path === 'workflow-documents'
         ? (wrappedClient.workflowDocuments() as unknown as QueryResource<T>)
-        : wrappedClient.query<T>(path, pollMs, shouldPoll)
+        : wrappedClient.query<T>(path, pollMs, effectiveShouldPoll)
       queries.set(path, resource as QueryResource<unknown>)
     }
     return resource

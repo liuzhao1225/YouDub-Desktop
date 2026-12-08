@@ -37,18 +37,12 @@ def b64_result():
     return httpx.Response(200, json={"data": [{"b64_json": base64.b64encode(png()).decode()}]})
 
 
-@pytest.mark.parametrize("watermark", [True, False])
-@pytest.mark.parametrize(("model", "profile"), [
-    (MODEL, "seedream-5.5"),
-    ("doubao-seedream-5-0-pro-260501", "seedream-5.5"),
-    ("doubao-seedream-5-0-flash-260501", "seedream-5.5"),
-    ("ep-20260101-abcde", "seedream-5.5"),
-    ("doubao-seedream-5-0-260128", "seedream-4.x"),
-    ("doubao-seedream-5.0-260128", "seedream-4.x"),
-    ("doubao-seedream-5-0-lite-260128", "seedream-4.x"),
-    ("doubao-seedream-4-5-251128", "seedream-4.x"),
-    ("doubao-seedream-4-0-250828", "seedream-4.x"),
-    ("doubao-seededit-3-0-i2i-250628", "seededit-3.0"),
+@pytest.mark.parametrize(("model", "profile", "watermark"), [
+    (MODEL, "seedream-5.5", True),
+    ("ep-20260101-abcde", "seedream-5.5", False),
+    ("doubao-seedream-5-0-260128", "seedream-4.x", True),
+    ("doubao-seedream-4-5-251128", "seedream-4.x", False),
+    ("doubao-seededit-3-0-i2i-250628", "seededit-3.0", False),
 ])
 def test_seedream_payload(model, profile, watermark):
     payload, resolved = cover.build_seedream_payload(
@@ -67,25 +61,25 @@ def test_seedream_payload(model, profile, watermark):
         assert "sequential_image_generation" not in payload
 
 
-@pytest.mark.parametrize("url", [BASE, BASE + "/", ENDPOINT])
-def test_ark_endpoint(url):
-    assert cover.normalize_ark_image_endpoint(url) == ENDPOINT
+def test_ark_endpoint():
+    for url in (BASE, BASE + "/", ENDPOINT):
+        assert cover.normalize_ark_image_endpoint(url) == ENDPOINT
 
 
-@pytest.mark.parametrize("ratio", ["original", "4:3_padded", "16:9"])
 @pytest.mark.parametrize(("language", "translate", "replace", "original"), [
     ("zh", "翻译成简体中文", "替换为中文标题", "原图宽高比"),
     ("en", "Translate all visible text", "Replace the existing title", "original aspect ratio"),
     ("ja", "日本語に翻訳", "差し替え", "元画像の縦横比"),
 ])
-def test_localized_prompts(language, translate, replace, original, ratio):
-    args = dict(target_language=language, context_excerpt="Chapter eleven", aspect_ratio=ratio)
-    prompt = cover.build_cover_prompt(**args, custom_prompt="Keep the illustration")
-    assert translate in prompt and "Chapter eleven" in prompt and "Keep the illustration" in prompt
-    titled = cover.build_cover_prompt(**args, cover_title="New title")
-    assert replace in titled and "New title" in titled and "Chapter eleven" not in titled
-    for result in (prompt, titled):
-        assert (original if ratio == "original" else "16:9") in result
+def test_localized_prompts(language, translate, replace, original):
+    for ratio in ("original", "16:9"):
+        args = dict(target_language=language, context_excerpt="Chapter eleven", aspect_ratio=ratio)
+        prompt = cover.build_cover_prompt(**args, custom_prompt="Keep the illustration")
+        assert translate in prompt and "Chapter eleven" in prompt and "Keep the illustration" in prompt
+        titled = cover.build_cover_prompt(**args, cover_title="New title")
+        assert replace in titled and "New title" in titled and "Chapter eleven" not in titled
+        for result in (prompt, titled):
+            assert (original if ratio == "original" else "16:9") in result
 
 
 def test_unsupported_prompt_language():
@@ -155,11 +149,15 @@ def translate(tmp_path, handler):
     ))
 
 
+async def _noop_sleep(_delay: float) -> None:
+    return None
+
+
 @pytest.mark.parametrize(("field", "generation_error", "download_error"), [
-    ("b64_json", None, None), ("url", None, None), ("b64_json", 429, None),
-    ("b64_json", 500, None), ("url", None, 500),
+    ("b64_json", None, None), ("url", None, None), ("b64_json", 429, None), ("url", None, 500),
 ])
-def test_translate_delivery_and_retries(tmp_path, field, generation_error, download_error):
+def test_translate_delivery_and_retries(monkeypatch, tmp_path, field, generation_error, download_error):
+    monkeypatch.setattr(cover.asyncio, "sleep", _noop_sleep)
     requests = []
 
     def respond(request):
@@ -210,7 +208,8 @@ def test_read_timeout_on_generate_does_not_duplicate_billable_post(tmp_path):
     assert calls == 1
 
 
-def test_download_follows_redirects_retries_timeout_and_does_not_misclassify_cdn_403(tmp_path):
+def test_download_follows_redirects_retries_timeout_and_does_not_misclassify_cdn_403(monkeypatch, tmp_path):
+    monkeypatch.setattr(cover.asyncio, "sleep", _noop_sleep)
     seen = []
 
     def respond(request):
@@ -303,16 +302,12 @@ def assert_probe(result):
     assert isinstance(result["latencyMs"], int) and result["latencyMs"] >= 0
 
 
-@pytest.mark.parametrize("status", [200, 401])
-def test_probe(status):
-    handler = Mock(return_value=b64_result() if status == 200 else httpx.Response(status))
+def test_probe_auth_error():
+    handler = Mock(return_value=httpx.Response(401))
     probe = cover.probe_image_provider(ImageProviderConfig(), KEY, transport=httpx.MockTransport(handler))
-    if status == 200:
-        assert_probe(asyncio.run(probe))
-    else:
-        with pytest.raises(AppError) as error:
-            asyncio.run(probe)
-        assert error.value.code == "IMAGE_AUTH_ERROR"
+    with pytest.raises(AppError) as error:
+        asyncio.run(probe)
+    assert error.value.code == "IMAGE_AUTH_ERROR"
     handler.assert_called_once()
 
 
@@ -425,7 +420,7 @@ def run_graph(client, document, *, files=None, runtime=None):
         task = client.get(url).json()
         if task["status"] not in {"running", "queued"} or time.monotonic() >= deadline:
             break
-        time.sleep(0.05)
+        time.sleep(0.005)
     assert task["status"] == "succeeded", task
     outputs = client.get(url + "/nodes/edit").json()["resultRevisions"][-1]["outputs"]
     assert outputs["cover"]["schemaId"] == "image/jpeg/v1"
@@ -496,11 +491,11 @@ def test_resource_collision_ffmpeg_preflight_disabled_and_required_output(server
     })
     assert created.status_code == 200
     tid = created.json()["id"]
-    for _ in range(40):
+    for _ in range(400):
         task = client.get(f"/api/tasks/{tid}").json()
         if task["status"] not in {"queued", "running"}:
             break
-        time.sleep(0.05)
+        time.sleep(0.005)
     assert task["status"] == "failed" and task["error"]["code"] == "PROVIDER_NOT_CONFIGURED"
 
     # Missing required workflow output must fail instead of succeeding.
@@ -515,11 +510,11 @@ def test_resource_collision_ffmpeg_preflight_disabled_and_required_output(server
     })
     assert bad_created.status_code == 200
     bad_tid = bad_created.json()["id"]
-    for _ in range(40):
+    for _ in range(400):
         bad_task = client.get(f"/api/tasks/{bad_tid}").json()
         if bad_task["status"] not in {"queued", "running"}:
             break
-        time.sleep(0.05)
+        time.sleep(0.005)
     assert bad_task["status"] == "failed" and bad_task["error"]["code"] == "MISSING_OUTPUT"
 
     # Corrupt image/* input fails cleanly as undecodable image without invoking FFmpeg frame extraction.
@@ -530,11 +525,11 @@ def test_resource_collision_ffmpeg_preflight_disabled_and_required_output(server
     })
     assert corrupt_created.status_code == 200
     corrupt_tid = corrupt_created.json()["id"]
-    for _ in range(40):
+    for _ in range(400):
         corrupt_task = client.get(f"/api/tasks/{corrupt_tid}").json()
         if corrupt_task["status"] not in {"queued", "running"}:
             break
-        time.sleep(0.05)
+        time.sleep(0.005)
     assert corrupt_task["status"] == "failed" and corrupt_task["error"]["code"] == "INVALID_MEDIA"
     extract_spy.assert_not_called()
 

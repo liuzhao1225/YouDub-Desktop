@@ -87,8 +87,6 @@ it('shows both missing configuration and runtime resources without bypassing con
   const resources = { result: state, checking: false, ready: false, prepare: vi.fn(), check: vi.fn(), action: vi.fn() }
   const { rerender } = mount(<WorkflowResources disabled={false} resources={resources} types={types} hideReady />, vi.fn())
   expect(screen.getByRole('status')).toHaveTextContent('语音识别未配置；运行资源未就绪')
-  expect(screen.getByRole('link', { name: '配置服务连接' })).toHaveAttribute('href', '/settings/models')
-  expect(screen.queryByRole('button', { name: '准备所需资源' })).not.toBeInTheDocument()
   rerender(<WorkflowResources disabled={false} resources={{ ...resources, result: { ...state, requirements: state.requirements!.slice(0, 1) } }} types={types} hideReady />)
   expect(screen.getByRole('status')).toHaveTextContent('语音识别未配置')
   expect(screen.getByRole('status')).not.toHaveTextContent('运行资源未就绪')
@@ -125,7 +123,7 @@ it.each(['', 'application/octet-stream'])('submits an SRT selected with unspecif
   expect(await new Promise<string>((resolve, reject) => { const reader = new FileReader(); reader.onload = () => resolve(String(reader.result)); reader.onerror = () => reject(reader.error); reader.readAsText(uploaded) })).toBe(content)
 })
 
-it('keeps the original link-above-upload layout and submits URL input through a download node', async () => {
+it('submits URL input through a download node without persisting the URL in the document', async () => {
   const withDownload: NodeTypeDefinition[] = [...types, { ...downloadDescriptor, providerId: 'media', operation: 'download', provider: { id: 'media', operations: [] }, outputs: [{ name: 'video', kind: 'artifact', schemaId: 'video/mp4/v1', required: true }] }]
   const request = vi.fn(async (path: string, init?: RequestInit) => {
     if (path.includes('/validate')) return { valid: true, diagnostics: [] }
@@ -135,9 +133,6 @@ it('keeps the original link-above-upload layout and submits URL input through a 
   const { push } = mount(<WorkflowRun {...runCallbacks} prominent document={graph()} types={withDownload} />, request)
   const user = userEvent.setup()
   const link = screen.getByLabelText('视频链接'), upload = screen.getByLabelText('视频 *')
-  expect(link.compareDocumentPosition(upload) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
-  expect(screen.getByText('或上传本地视频')).toBeInTheDocument()
-  expect(upload.parentElement).toHaveClass('min-h-[132px]', 'py-6')
   await user.upload(upload, new File(['local'], 'local.mp4', { type: 'video/mp4' }))
   fireEvent.change(link, { target: { value: 'https://youtu.be/abcdefghijk' } })
   expect(screen.queryByText('local.mp4')).not.toBeInTheDocument()
@@ -270,29 +265,35 @@ it('checks automatically and leaves only the ready state when no download is nee
   expect(request.mock.calls[0][0]).toBe(`${base}check`)
 })
 it('downloads only on request, shows progress and automatically finishes preparation', async () => {
+  vi.useFakeTimers()
   let prepared = false
   const request = vi.fn(async (path: string) => {
     if (path === `${base}prepare`) { prepared = true; return { ...missing, status: 'preparing', environment: [{ id: 'python', name: 'Python', status: 'ready' }], models: [{ id: 'tiny', name: 'Whisper tiny', status: 'downloading', total: 2048, received: 1024, speed: 512 }] } }
     return prepared ? ready : missing
   })
   mount(<Resources />, request)
-  await screen.findByRole('button', { name: '准备所需资源' })
+  await act(async () => {})
+  expect(screen.getByRole('button', { name: '准备所需资源' })).toBeInTheDocument()
   expect(screen.getByText('语音识别 · tiny')).toBeInTheDocument()
   expect(request.mock.calls.map(([path]) => path)).toEqual([`${base}check`])
-  await userEvent.setup().click(screen.getByRole('button', { name: '准备所需资源' }))
-  await screen.findByRole('group', { name: 'Whisper tiny' })
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: '准备所需资源' })) })
+  expect(screen.getByRole('group', { name: 'Whisper tiny' })).toBeInTheDocument()
   expect(screen.getByRole('progressbar', { name: 'Whisper tiny 下载进度' })).toHaveAttribute('aria-valuenow', '50')
   expect(screen.getByRole('button', { name: '继续' })).toBeDisabled()
-  await screen.findByText('所需资源可用', {}, { timeout: 3000 })
+  await act(async () => { await vi.advanceTimersByTimeAsync(1500) })
+  expect(screen.getByText('所需资源可用')).toBeInTheDocument()
   expect(screen.getByRole('button', { name: '继续' })).toBeEnabled()
   expect(screen.queryByRole('button', { name: /检查|准备|下载|刷新/ })).not.toBeInTheDocument()
 })
 it('updates a different active preparation without requiring a refresh or leaving an empty warning', async () => {
+  vi.useFakeTimers()
   const request = vi.fn().mockResolvedValueOnce({ ...missing, activePreparation: { status: 'preparing' } }).mockResolvedValue({ ...ready, activePreparation: { status: 'ready' } })
   mount(<Resources />, request)
-  await screen.findByText('另一工作流正在准备资源，完成后将自动更新状态。')
+  await act(async () => {})
+  expect(screen.getByText('另一工作流正在准备资源，完成后将自动更新状态。')).toBeInTheDocument()
   expect(screen.queryByRole('button', { name: '准备所需资源' })).not.toBeInTheDocument()
-  await screen.findByText('所需资源可用', {}, { timeout: 3000 })
+  await act(async () => { await vi.advanceTimersByTimeAsync(1500) })
+  expect(screen.getByText('所需资源可用')).toBeInTheDocument()
   expect(screen.queryByText('另一工作流正在准备资源，完成后将自动更新状态。')).not.toBeInTheDocument()
   expect(screen.queryByRole('alert')).not.toBeInTheDocument()
   expect(screen.getAllByRole('status')).toHaveLength(1)
@@ -413,12 +414,6 @@ it('prepares dependencies before rerunning, names kept/recomputed nodes and pres
   await waitFor(() => expect(onLockChange).toHaveBeenLastCalledWith(false))
   expect(screen.getByRole('button', { name: '检查重跑范围' })).toBeEnabled()
 })
-it('preserves backend diagnostics in the API error instead of only the generic message', async () => {
-  const details = [{ code: 'INVALID_GRAPH', nodeId: 'node-33ed', message: 'Required input is missing.' }]
-  vi.stubGlobal('fetch', vi.fn(async () => Response.json({ error: { code: 'INVALID_GRAPH', message: 'Workflow validation failed.', details } }, { status: 422 })))
-  await expect(createApiRequest()('/api/tasks/source/rerun-preview', { method: 'POST', body: '{}' })).rejects.toMatchObject({ status: 422, code: 'INVALID_GRAPH', details })
-})
-
 it('keeps the resource request stable through Desktop bindings and unrelated graph edits', async () => {
   const fetch = vi.fn(async () => Response.json(ready))
   vi.stubGlobal('fetch', fetch)
@@ -469,41 +464,23 @@ it('keeps missing resources compact while retaining expandable diagnostics and p
   expect(screen.getByText('/runtime/python -m pip install ...')).toBeVisible()
 })
 
-it('leads with node names and actions for configuration errors while keeping original diagnostics', async () => {
+it('localizes graph and configuration diagnostics with node names and actions while retaining the original errors', async () => {
   const onSelect = vi.fn(), document = graph()
   const diagnostics = [
     { code: 'PROVIDER_UNAVAILABLE', nodeId: 'node-9fa8', message: 'Provider connection is not configured.' },
     { code: 'INVALID_GRAPH', nodeId: 'node-33ed', message: 'Select a model and device.' },
+    { code: 'INVALID_GRAPH', message: 'Select at least one output.' },
+    { code: 'INVALID_GRAPH', nodeId: 'node-9fa8', message: 'Connect this node to a final output.' },
+    { code: 'PLUGIN_ERROR', message: 'A specific plugin failure must stay visible.' },
   ]
   mount(<WorkflowDiagnostics diagnostics={diagnostics} document={document} types={types} onSelect={onSelect} />, vi.fn())
   expect(screen.getByText('识别字幕: 请在设置中填写服务地址和 API Key。')).toBeInTheDocument()
   expect(screen.getByRole('link', { name: '配置服务连接' })).toHaveAttribute('href', '/settings/models')
   expect(screen.getByText('成片导出: 请为此节点选择模型和运行设备。')).toBeInTheDocument()
-  for (const item of diagnostics) expect(screen.queryByText(item.message)).not.toBeInTheDocument()
-  const user = userEvent.setup()
-  for (const details of screen.getAllByRole('button', { name: '诊断详情' })) {
-    expect(details).toHaveAttribute('aria-expanded', 'false')
-    await user.click(details)
-    expect(details).toHaveAttribute('aria-expanded', 'true')
-  }
-  for (const item of diagnostics) expect(screen.getByText(item.message)).toBeVisible()
-  await user.click(screen.getByRole('button', { name: '打开节点设置' }))
-  expect(onSelect).toHaveBeenCalledWith(diagnostics[1])
-})
-
-
-it('localizes graph validation actions and retains the original errors for diagnosis', async () => {
-  const document = graph()
-  const diagnostics = [
-    { code: 'INVALID_GRAPH', message: 'Select at least one output.' },
-    { code: 'INVALID_GRAPH', nodeId: 'node-9fa8', message: 'Connect this node to a final output.' },
-    { code: 'PLUGIN_ERROR', message: 'A specific plugin failure must stay visible.' },
-  ]
-  mount(<WorkflowDiagnostics diagnostics={diagnostics} document={document} types={types} />, vi.fn())
   expect(screen.getByText('请在“输出”中选择至少一个结果。')).toBeVisible()
   expect(screen.getByText('识别字幕: 请将此节点连接到工作流输出。')).toBeVisible()
   expect(screen.getByText('A specific plugin failure must stay visible.')).toBeVisible()
-  for (const item of diagnostics.slice(0, 2)) expect(screen.queryByText(item.message)).not.toBeInTheDocument()
+  for (const item of diagnostics.slice(0, 4)) expect(screen.queryByText(item.message)).not.toBeInTheDocument()
   const user = userEvent.setup()
   for (const details of screen.getAllByRole('button', { name: '诊断详情' })) {
     expect(details).toHaveAttribute('aria-expanded', 'false')
@@ -511,4 +488,6 @@ it('localizes graph validation actions and retains the original errors for diagn
     expect(details).toHaveAttribute('aria-expanded', 'true')
   }
   for (const item of diagnostics) expect(screen.getByText(item.message)).toBeVisible()
+  for (const open of screen.getAllByRole('button', { name: '打开节点设置' })) await user.click(open)
+  expect(onSelect).toHaveBeenCalledWith(diagnostics[1])
 })

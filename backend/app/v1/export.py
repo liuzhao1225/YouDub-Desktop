@@ -9,7 +9,7 @@ import os
 import platform
 import shutil
 import subprocess
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -45,6 +45,16 @@ SUBTITLE_FONT_SIZES = {
     "en": {"portrait": 9, "landscape": 18},
 }
 SUBTITLE_BREAK_PUNCTUATION = "，,；;：:。?？!！、.—"
+
+_SUBTITLE_SEPARATORS = frozenset("，,；;：:。?？!！、")
+_SUBTITLE_PAIRS = {"《": "》", "（": "）", "【": "】", "「": "」", "『": "』", "(": ")", "[": "]"}
+_SUBTITLE_PUNCTUATION = frozenset(SUBTITLE_BREAK_PUNCTUATION)
+_SUBTITLE_END_MARKS = _SUBTITLE_PUNCTUATION | frozenset("\"'”’」』》）】)]")
+_DEFAULT_FONTS = {
+    "Darwin": {"zh": "Hiragino Sans GB", "ja": "Hiragino Sans"},
+    "Windows": {"zh": "Microsoft YaHei", "ja": "Yu Gothic"},
+    "Linux": {"zh": "Noto Sans CJK SC", "ja": "Noto Sans CJK JP"},
+}
 
 
 def _subtitle_style(font: str, size: int, margin_v: int) -> str:
@@ -142,8 +152,7 @@ def _display_parts(text: str, language: str) -> list[str]:
         # Map its unchanged decisions back to source spans for Qwen and the
         # complete-translation check. No text or punctuation is discarded here.
         parts = split_sentence_by_punctuation(text)
-        separators = frozenset("，,；;：:。?？!！、")
-        keep = lambda char: not char.isspace() and char not in separators
+        keep = lambda char: not char.isspace() and char not in _SUBTITLE_SEPARATORS
         offsets = [index for index, char in enumerate(text) if keep(char)]
         normalized = ["".join(char for char in part if keep(char)) for part in parts]
         if "".join(normalized) != "".join(text[index] for index in offsets):
@@ -155,24 +164,21 @@ def _display_parts(text: str, language: str) -> list[str]:
             result.append(text[start:end])
             start = end
         return result
-    pairs = {"《": "》", "（": "）", "【": "】", "「": "」", "『": "』", "(": ")", "[": "]"}
-    punctuation = frozenset(SUBTITLE_BREAK_PUNCTUATION)
-    closing = frozenset("\"'”’」』》）】)]")
     stack, parts = [], []
     start = index = 0
     while index < len(text):
         char = text[index]
-        if char in pairs:
-            stack.append(pairs[char])
+        if char in _SUBTITLE_PAIRS:
+            stack.append(_SUBTITLE_PAIRS[char])
         elif stack and char == stack[-1]:
             stack.pop()
-        elif not stack and char in punctuation:
+        elif not stack and char in _SUBTITLE_PUNCTUATION:
             # Keep decimal numbers and dotted words together.
             if char == "." and index + 1 < len(text) and text[index + 1].isalnum():
                 index += 1
                 continue
             end = index + 1
-            while end < len(text) and text[end] in closing | punctuation:
+            while end < len(text) and text[end] in _SUBTITLE_END_MARKS:
                 end += 1
             parts.append(text[start:end])
             start = end
@@ -221,12 +227,7 @@ def _display_cues(text: str, start_ms: int, end_ms: int, language: str) -> list[
 
 
 def _font(language: str) -> str:
-    defaults = {
-        "Darwin": {"zh": "Hiragino Sans GB", "ja": "Hiragino Sans"},
-        "Windows": {"zh": "Microsoft YaHei", "ja": "Yu Gothic"},
-        "Linux": {"zh": "Noto Sans CJK SC", "ja": "Noto Sans CJK JP"},
-    }
-    font = os.getenv("YOUDUB_SUBTITLE_FONT", "").strip() or defaults.get(platform.system(), {}).get(
+    font = os.getenv("YOUDUB_SUBTITLE_FONT", "").strip() or _DEFAULT_FONTS.get(platform.system(), {}).get(
         language, "sans-serif",
     )
     if any(character in font for character in "'\\,:;[]=\n\r"):
@@ -306,10 +307,13 @@ def _build_export_command(
         command.extend(["-i", str(audio.resolve())])
     if subtitle_style is not None:
         command.extend(["-vf", f"subtitles=filename=translated.srt:force_style='{subtitle_style}'"])
+    command.extend(["-map", "0:v:0", "-map", "1:a:0" if audio is not None else "0:a:0"])
+    if encoder == "copy":
+        command.extend(["-c:v", "copy"])
+    else:
+        command.extend([*_VIDEO_ENCODER_ARGS[encoder], "-pix_fmt", "yuv420p"])
     command.extend([
-        "-map", "0:v:0", "-map", "1:a:0" if audio is not None else "0:a:0",
-        *_VIDEO_ENCODER_ARGS[encoder],
-        "-pix_fmt", "yuv420p", "-c:a", "aac", "-movflags", "+faststart",
+        "-c:a", "aac", "-movflags", "+faststart",
         str(final_video.resolve()),
     ])
     return command
@@ -349,7 +353,12 @@ def run(context: StageContext, progress: Callable[[float | None, str], None], *,
                 or audio_info.frames != round(info["duration_ms"] * audio_info.samplerate / 1000)):
             raise _invalid("The final WAV must cover exactly the source video duration.")
         final_audio = output / "audio.wav"
-        shutil.copyfile(mixed_audio, final_audio)
+        if not final_audio.exists() or not final_audio.samefile(mixed_audio):
+            final_audio.unlink(missing_ok=True)
+            try:
+                os.link(mixed_audio, final_audio)
+            except OSError:
+                shutil.copyfile(mixed_audio, final_audio)
         context.check_cancel()
         outputs["audio"] = final_audio
         translated_rows = [(segment.model_copy(update={
@@ -376,10 +385,43 @@ def run(context: StageContext, progress: Callable[[float | None, str], None], *,
             _font(context.config.target_language),
             context.config.target_language,
         )
-    encoders = _select_video_encoders(ffmpeg_exec)
+
+    def _can_stream_copy_video() -> bool:
+        if subtitle_style is not None or os.getenv("YOUDUB_VIDEO_ENCODER", "").strip().lower() not in {"", "auto"}:
+            return False
+        if str(info.get("video_codec") or "").lower() != "h264":
+            return False
+        try:
+            probe = media._probe(video, check_cancel=context.check_cancel)
+        except ApiError:
+            return False
+        streams = probe.get("streams")
+        if not isinstance(streams, list):
+            return False
+        first_video = next(
+            (s for s in streams if isinstance(s, dict) and s.get("codec_type") == "video"
+             and (s.get("disposition") or {}).get("attached_pic") != 1),
+            None,
+        )
+        if first_video is None:
+            return False
+        if str(first_video.get("codec_name") or "").lower() != "h264":
+            return False
+        if first_video.get("pix_fmt") != "yuv420p":
+            return False
+        try:
+            return media._stream_start_ms(first_video) == 0
+        except ApiError:
+            return False
+
+    def encoder_candidates() -> Iterator[str]:
+        if _can_stream_copy_video():
+            yield "copy"
+        yield from _select_video_encoders(ffmpeg_exec)
+
     progress(None, "Rendering output video")
     last_result: subprocess.CompletedProcess[str] | None = None
-    for index, encoder in enumerate(encoders):
+    for index, encoder in enumerate(encoder_candidates()):
         context.check_cancel()
         command = _build_export_command(
             ffmpeg_exec,
@@ -399,13 +441,7 @@ def run(context: StageContext, progress: Callable[[float | None, str], None], *,
                 _LOGGER.info("Video export succeeded with fallback encoder %s", encoder)
             break
         final_video.unlink(missing_ok=True)
-        if index + 1 < len(encoders):
-            _LOGGER.warning(
-                "Hardware video encoder %s failed (exit %s); falling back to %s",
-                encoder,
-                result.returncode,
-                encoders[index + 1],
-            )
+        _LOGGER.warning("Video export with %s failed (exit %s)", encoder, result.returncode)
     if last_result is None or last_result.returncode != 0:
         code = last_result.returncode if last_result is not None else -1
         raise ApiError(500, "INTERNAL_ERROR", f"FFmpeg video export failed (exit {code}).",

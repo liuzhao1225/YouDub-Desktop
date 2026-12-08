@@ -30,7 +30,7 @@ export function Library({ useQuery, navigate }: Bindings<'useQuery' | 'navigate'
   const tx = useText(), { language } = useI18n()
   const [status, setStatus] = useState(''), [search, setSearch] = useState(''), [offset, setOffset] = useState(0)
   const [moreMenuOpen, setMoreMenuOpen] = useState(false)
-  const { data, error, refresh } = useQuery<TaskPage>(`/api/tasks?limit=20&offset=${offset}${status ? `&status=${status}` : ''}`, 3000)
+  const { data, error, refresh } = useQuery<TaskPage>(`/api/tasks?limit=20&offset=${offset}${status ? `&status=${status}` : ''}`, 3000, (page) => page.items.some(taskNeedsPolling))
   const items = (data?.items ?? []).filter((task) => {
     const q = search.trim().toLowerCase()
     if (!q) return true

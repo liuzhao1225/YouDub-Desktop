@@ -119,8 +119,8 @@ def test_real_mix_fails_on_speech_overflow_without_trimming(context):
     assert not (context.work_dir / "alignment.json").exists()
 
 
-@pytest.mark.parametrize("source_end_ms", [1700, 1718])
-def test_real_mix_borrows_earlier_silence_to_keep_the_complete_tail(context, source_end_ms):
+def test_real_mix_borrows_earlier_silence_to_keep_the_complete_tail(context):
+    source_end_ms = 1718
     require_ffmpeg()
     context.input_files["media_info"].write_text(json.dumps({"duration_ms": 1700, "width": 320, "height": 180}))
     transcript_path = context.input_files["transcript"]

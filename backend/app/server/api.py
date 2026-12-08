@@ -98,14 +98,15 @@ def _origin(raw: str) -> tuple[str, str, int | None] | None:
 
 
 def _read_log_tail(path: Path, lines: int) -> tuple[str, bool]:
-    """Read the last `lines` lines without loading an entire large log file into memory."""
-    if not path.is_file():
+    """Read the last `lines` lines in O(N) without loading an entire large log file into memory."""
+    try:
+        size = path.stat().st_size
+    except OSError:
         return "", False
-    size = path.stat().st_size
     if size == 0:
         return "", False
     chunk_size = 65536
-    data = b""
+    chunks: list[bytes] = []
     pos = size
     newline_count = 0
     truncated = False
@@ -115,10 +116,11 @@ def _read_log_tail(path: Path, lines: int) -> tuple[str, bool]:
             pos -= read_len
             handle.seek(pos)
             chunk = handle.read(read_len)
-            data = chunk + data
-            newline_count = data.count(b"\n")
+            chunks.append(chunk)
+            newline_count += chunk.count(b"\n")
         if pos > 0:
             truncated = True
+    data = b"".join(reversed(chunks))
     text_lines = data.decode("utf-8", errors="replace").splitlines(keepends=True)
     if len(text_lines) > lines:
         truncated = True
@@ -225,7 +227,7 @@ def create_app(
 
     @app.get("/api/setup")
     async def get_setup() -> dict[str, Any]:
-        return resources.setup_state()
+        return await asyncio.to_thread(resources.setup_state)
 
     @app.post("/api/setup")
     async def post_setup(request: Request) -> dict[str, Any]:
@@ -406,14 +408,14 @@ def create_app(
 
     @app.get("/api/resources")
     async def get_resources() -> dict[str, Any]:
-        return resources.inventory()
+        return await asyncio.to_thread(resources.inventory)
 
     @app.post("/api/resources/check")
     async def check_resources(request: Request) -> dict[str, Any]:
         body = await request.json()
         if isinstance(body.get("document"), dict):
-            return resources.check_document(body["document"])
-        return resources.check(body.get("selections") or [])
+            return await asyncio.to_thread(resources.check_document, body["document"])
+        return await asyncio.to_thread(resources.check, body.get("selections") or [])
 
     @app.post("/api/resources/prepare")
     async def prepare_resources(request: Request) -> dict[str, Any]:
@@ -439,7 +441,7 @@ def create_app(
     @app.post("/api/workflow-documents/resources/check")
     async def check_workflow_resources(request: Request) -> dict[str, Any]:
         body = await request.json()
-        return resources.check_document(body.get("document") or {})
+        return await asyncio.to_thread(resources.check_document, body.get("document") or {})
 
     @app.post("/api/workflow-documents/resources/prepare")
     async def prepare_workflow_resources(request: Request) -> dict[str, Any]:
@@ -449,15 +451,18 @@ def create_app(
 
     @app.get("/api/node-types")
     async def get_node_types() -> dict[str, Any]:
-        return {"items": build_node_types(settings, resources)}
+        return {"items": await asyncio.to_thread(build_node_types, settings, resources)}
 
     @app.get("/api/runtime")
     async def get_runtime() -> dict[str, Any]:
-        return {
-            "devices": resources.detect_compute_devices(),
-            "whisperVariants": resources._whisper_variants_payload(),
-            "ytDlp": {"version": resources.yt_dlp_version()},
-        }
+        def _snapshot() -> dict[str, Any]:
+            return {
+                "devices": resources.detect_compute_devices(),
+                "whisperVariants": resources._whisper_variants_payload(),
+                "ytDlp": {"version": resources.yt_dlp_version()},
+            }
+
+        return await asyncio.to_thread(_snapshot)
 
     # ------------------------------------------------------------------
     # Workflow Documents
@@ -540,7 +545,7 @@ def create_app(
                     raise AppError(422, "INVALID_REQUEST", "Multipart submission requires a 'request' JSON field.")
                 meta = json.loads(raw_req)
                 task_id = str(meta.get("id") or uuid.uuid4())
-                staging_dir = data_root / "uploads" / task_id
+                staging_dir = data_root / "uploads" / f"{task_id}-{uuid.uuid4().hex[:8]}"
                 staging_dir.mkdir(parents=True, exist_ok=True)
                 for key, value in form.multi_items():
                     if key.startswith("input.") and isinstance(value, UploadFile):
@@ -643,8 +648,7 @@ def create_app(
 
     @app.get("/api/tasks/{task_id}/cover")
     async def get_cover(task_id: str) -> FileResponse:
-        task = db.get_task(task_id)
-        if not task.get("cover"):
+        if not db.get_task_cover_path(task_id):
             raise AppError(404, "COVER_NOT_FOUND", "Task cover is not available.")
         cover_file = runner.task_dir(task_id) / "cover.jpg"
         if not cover_file.is_file():
@@ -658,8 +662,8 @@ def create_app(
 
     @app.get("/api/tasks/{task_id}/files/{output_id}")
     async def get_output_file(task_id: str, output_id: str) -> FileResponse:
-        task = db.get_task(task_id)
-        out = next((item for item in task["outputs"] if item["id"] == output_id), None)
+        outputs = db.get_task_outputs(task_id)
+        out = next((item for item in outputs if item["id"] == output_id), None)
         if out is None or not out.get("artifactId"):
             raise AppError(404, "FILE_NOT_FOUND", f"Output {output_id!r} not found.")
         path, entry = runner.resolve_artifact_path(task_id, out["artifactId"])
@@ -672,7 +676,8 @@ def create_app(
         full: bool = Query(False),
         download: bool = Query(False),
     ) -> Response:
-        db.get_task(task_id)
+        if not db.task_exists(task_id):
+            raise AppError(404, "TASK_NOT_FOUND", f"Task {task_id!r} does not exist.")
         log_file = runner.log_path(task_id)
         if not log_file.is_file():
             if download:
@@ -700,6 +705,7 @@ def create_app(
     if resolved_dist is not None and resolved_dist.is_dir():
         dist_root = resolved_dist.resolve()
         index_html = dist_root / "index.html"
+        index_cache: dict[str, Any] = {"sig": None, "content": None}
 
         @app.get("/{full_path:path}")
         async def serve_spa(full_path: str) -> Response:
@@ -707,9 +713,16 @@ def create_app(
                 return JSONResponse(status_code=404, content={"error": {"code": "NOT_FOUND", "message": "Not found."}})
             candidate = (dist_root / full_path).resolve()
             if full_path and candidate.is_relative_to(dist_root) and candidate.is_file():
-                return FileResponse(candidate)
-            if index_html.is_file():
-                return HTMLResponse(index_html.read_text(encoding="utf-8"))
-            return JSONResponse(status_code=404, content={"error": {"code": "NOT_FOUND", "message": "SPA build missing."}})
+                headers = {"Cache-Control": "public, max-age=31536000, immutable"} if candidate.is_relative_to(dist_root / "assets") else None
+                return FileResponse(candidate, headers=headers)
+            try:
+                st = index_html.stat()
+            except OSError:
+                return JSONResponse(status_code=404, content={"error": {"code": "NOT_FOUND", "message": "SPA build missing."}})
+            sig = (st.st_ino, st.st_mtime_ns, st.st_size)
+            if index_cache["sig"] != sig:
+                index_cache["content"] = index_html.read_text(encoding="utf-8")
+                index_cache["sig"] = sig
+            return HTMLResponse(index_cache["content"])
 
     return app

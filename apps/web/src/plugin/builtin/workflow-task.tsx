@@ -47,33 +47,37 @@ function sameValue(left: unknown, right: unknown): boolean {
 function correctionPatch(next: JsonObject, original: JsonObject): JsonObject {
   const normalized = { ...next }
   const transcript = next.transcript as Transcript | undefined, previous = original.transcript as Transcript | undefined
-  if (transcript?.segments && previous?.segments) normalized.transcript = { ...transcript, segments: transcript.segments.map((segment) => {
-    const source = previous.segments.find((item) => item.id === segment.id)
-    if (!source) return segment
-    const content = { ...segment }, sourceContent = { ...source }
-    delete content.words; delete sourceContent.words
-    // Reverting a text/timing edit also restores its original word timestamps.
-    return sameValue(content, sourceContent) ? source : segment
-  }) }
+  if (transcript?.segments && previous?.segments) {
+    const previousById = new Map<Transcript['segments'][number]['id'], Transcript['segments'][number]>()
+    for (const item of previous.segments) if (!previousById.has(item.id)) previousById.set(item.id, item)
+    normalized.transcript = { ...transcript, segments: transcript.segments.map((segment) => {
+      const source = previousById.get(segment.id)
+      if (!source) return segment
+      const content = { ...segment }, sourceContent = { ...source }
+      delete content.words; delete sourceContent.words
+      // Reverting a text/timing edit also restores its original word timestamps.
+      return sameValue(content, sourceContent) ? source : segment
+    }) }
+  }
   return Object.fromEntries(Object.entries(normalized).filter(([port, value]) => !sameValue(value, original[port])))
+}
+function fitTextAreaHeight(element: HTMLTextAreaElement) {
+  element.style.height = 'auto'
+  element.style.height = `${element.scrollHeight + element.offsetHeight - element.clientHeight}px`
 }
 function SegmentTextArea({ value, ...props }: ComponentProps<'textarea'>) {
   const ref = useRef<HTMLTextAreaElement>(null)
+  useLayoutEffect(() => { fitTextAreaHeight(ref.current!) }, [value])
   useLayoutEffect(() => {
     const element = ref.current!
-    const resize = () => {
-      element.style.height = 'auto'
-      element.style.height = `${element.scrollHeight + element.offsetHeight - element.clientHeight}px`
-    }
-    resize()
     let width = element.getBoundingClientRect().width
     const observer = new ResizeObserver(() => {
       const nextWidth = element.getBoundingClientRect().width
-      if (nextWidth !== width) { width = nextWidth; resize() }
+      if (nextWidth !== width) { width = nextWidth; fitTextAreaHeight(element) }
     })
     observer.observe(element)
     return () => observer.disconnect()
-  }, [value])
+  }, [])
   return <Textarea {...props} ref={ref} rows={1} value={value}  />
 }
 

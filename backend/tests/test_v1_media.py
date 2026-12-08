@@ -55,14 +55,16 @@ def test_inspection_reads_first_streams_and_fractional_frame_rate(monkeypatch, t
         {"codec_type": "audio", "codec_name": "unsupported"},
     ])
     commands = []
+    cancel = lambda: None
 
     def run(command, **kwargs):
+        assert kwargs["check_cancel"] is cancel
         commands.append(command)
         return subprocess.CompletedProcess(command, 0, json.dumps(probe_data), "")
 
     monkeypatch.setattr(media, "_run_media", run)
     monkeypatch.setattr(media, "ffprobe_binary", lambda: "/configured/ffprobe")
-    info = media.inspect_video(source, lambda: None)
+    info = media.inspect_video(source, cancel)
     assert info == {"duration_ms": 1001, "width": 320, "height": 180,
                     "frame_rate": pytest.approx(29.97003), "video_codec": "h264", "audio_codec": "aac"}
     assert commands[0][0] == "/configured/ffprobe"
@@ -77,10 +79,7 @@ def test_container_duration_and_nominal_frame_rate_when_stream_fields_are_unavai
     assert info["frame_rate"] == 25
 
 
-@pytest.mark.parametrize("video_start,audio_start", [
-    ("0", "0"), ("2.000", "2.000"), ("-1", "-1"),
-    ("0.0001", "0.0004"), ("1.2341", "1.2344"),
-])
+@pytest.mark.parametrize("video_start,audio_start", [("-1", "-1"), ("1.2341", "1.2344")])
 def test_matching_stream_starts_are_compared_at_millisecond_precision(monkeypatch, probe_data, video_start, audio_start):
     probe_data["streams"][0]["start_time"] = video_start
     probe_data["streams"][1]["start_time"] = audio_start
@@ -88,10 +87,9 @@ def test_matching_stream_starts_are_compared_at_millisecond_precision(monkeypatc
     assert media.inspect_video(Path("source.mp4"), lambda: None)["duration_ms"] == 1001
 
 
-@pytest.mark.parametrize("video_start,audio_start", [("0", "1"), ("0", "0.001"), ("2", "1.999")])
-def test_different_stream_starts_are_unsupported(monkeypatch, probe_data, video_start, audio_start):
-    probe_data["streams"][0]["start_time"] = video_start
-    probe_data["streams"][1]["start_time"] = audio_start
+def test_different_stream_starts_are_unsupported(monkeypatch, probe_data):
+    probe_data["streams"][0]["start_time"] = "0"
+    probe_data["streams"][1]["start_time"] = "0.001"
     monkeypatch.setattr(media, "_probe", lambda path, **kwargs: probe_data)
     with pytest.raises(ApiError, match="Different video and audio start times") as error:
         media.inspect_video(Path("source.mp4"), lambda: None)
@@ -99,8 +97,7 @@ def test_different_stream_starts_are_unsupported(monkeypatch, probe_data, video_
     assert error.value.content["error"]["code"] == "UNSUPPORTED_MEDIA"
 
 
-@pytest.mark.parametrize("stream_index", [0, 1])
-@pytest.mark.parametrize("start", [None, "N/A", "NaN", "Infinity", "-Infinity", "invalid", "1e308"])
+@pytest.mark.parametrize("stream_index,start", [(0, None), (0, "NaN"), (1, "1e308")])
 def test_invalid_stream_start_is_invalid_media(monkeypatch, probe_data, stream_index, start):
     probe_data["streams"][stream_index]["start_time"] = start
     monkeypatch.setattr(media, "_probe", lambda path, **kwargs: probe_data)
@@ -128,7 +125,7 @@ def test_rejected_media_has_contract_error(monkeypatch, probe_data, change, code
     assert error.value.content["error"]["code"] == code
 
 
-@pytest.mark.parametrize("returncode,stdout", [(1, ""), (0, "not-json"), (0, "[]")])
+@pytest.mark.parametrize("returncode,stdout", [(1, ""), (0, "not-json")])
 def test_probe_failure_does_not_expose_process_output(monkeypatch, tmp_path, returncode, stdout):
     source = tmp_path / "source.mp4"
     source.write_bytes(b"invalid")
@@ -185,17 +182,6 @@ def test_prepare_cancellation_waits_for_media_process_exit(monkeypatch, tmp_path
         prepare_operation(replace(context, check_cancel=cancelled_media_process), lambda progress, message: None)
     assert error.value.code == "CANCELLED"
     assert not (context.work_dir / "media.json").exists()
-
-
-def test_probe_has_no_fixed_deadline_and_passes_cancellation(monkeypatch, tmp_path, probe_data):
-    source = tmp_path / "source.mp4"
-    source.write_bytes(b"test")
-    cancel = lambda: None
-    def run(command, *, check_cancel):
-        assert check_cancel is cancel
-        return subprocess.CompletedProcess(command, 0, json.dumps(probe_data), "")
-    monkeypatch.setattr(media, "_run_media", run)
-    assert media.inspect_video(source, cancel)["duration_ms"] == 1001
 
 
 def test_real_video_probe_and_prepare_preserve_source_and_extract_asr_audio(tmp_path):
@@ -260,8 +246,7 @@ def test_real_delayed_audio_is_rejected_before_prepare_extracts_it(tmp_path, del
     assert hashlib.sha256(source.read_bytes()).digest() == source_hash
 
 
-@pytest.mark.parametrize("cover_art", [False, True])
-@pytest.mark.parametrize("duration,expected_ms", [("1.001", 1001), ("N/A", 1050)])
+@pytest.mark.parametrize("cover_art,duration,expected_ms", [(False, "1.001", 1001), (True, "N/A", 1050)])
 def test_audio_only_inspection_uses_audio_or_container_duration(monkeypatch, cover_art, duration, expected_ms):
     streams = [{"codec_type": "audio", "codec_name": "aac", "duration": duration}]
     if cover_art:

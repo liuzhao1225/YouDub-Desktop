@@ -83,7 +83,7 @@ def test_electron_safestorage_bridge_encrypt_decrypt(monkeypatch, tmp_path):
             pass
 
     server = HTTPServer(("127.0.0.1", 0), BridgeHandler)
-    thread = Thread(target=server.serve_forever, daemon=True)
+    thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
     thread.start()
     try:
         monkeypatch.setenv("YOUDUB_SECRETS_BRIDGE_URL", f"http://127.0.0.1:{server.server_port}")
@@ -94,7 +94,24 @@ def test_electron_safestorage_bridge_encrypt_decrypt(monkeypatch, tmp_path):
         assert saved["anthropic-1"]["scheme"] == "electron-safeStorage"
         assert "sk-ant-my-super-key" not in store.secrets.path.read_text()
         assert store.secrets.get("anthropic-1") == "sk-ant-my-super-key"
+        # Steady-state read hits in-memory cache without another bridge call.
+        assert store.secrets.get("anthropic-1") == "sk-ant-my-super-key"
         assert calls == ["/encrypt", "/decrypt"]
+
+        # A transient decrypt failure must not be pinned in cache once the bridge recovers.
+        store.secrets._plain_cache.clear()
+        orig_post = __import__("httpx").post
+        flaky = {"fail": True}
+
+        def flaky_post(*args, **kwargs):
+            if flaky["fail"]:
+                flaky["fail"] = False
+                raise __import__("httpx").ConnectTimeout("transient timeout")
+            return orig_post(*args, **kwargs)
+
+        monkeypatch.setattr("backend.app.server.settings.httpx.post", flaky_post)
+        assert store.secrets.get("anthropic-1") == ""
+        assert store.secrets.get("anthropic-1") == "sk-ant-my-super-key"
     finally:
         server.shutdown()
 

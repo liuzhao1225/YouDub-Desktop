@@ -92,14 +92,20 @@ it('shows the running step and completed step count without inventing total prog
   expect(document.querySelector('img')).toHaveAttribute('src', '/cover/current.jpg')
 })
 
-it('filters cancelling tasks and distinguishes an empty filter from an empty library', async () => {
+it('filters by status without duplicating primary filters and distinguishes an empty filter from an empty library', async () => {
   const request = vi.fn(async () => ({ items: [], hasMore: false, limit: 20, offset: 0 }))
   mount(request, 'library')
   await screen.findByText('还没有任务')
   expect(screen.queryByRole('button', { name: '上一页' })).not.toBeInTheDocument()
   expect(screen.queryByRole('button', { name: '下一页' })).not.toBeInTheDocument()
-  await userEvent.setup().click(screen.getByLabelText('任务状态'))
-  await userEvent.setup().click(screen.getByRole('menuitem', { name: '正在取消' }))
+  const user = userEvent.setup()
+  const finished = screen.getByRole('button', { name: '已完成' })
+  await user.click(finished)
+  expect(finished).toHaveAttribute('aria-pressed', 'true')
+  expect(request).toHaveBeenCalledWith('/api/tasks?limit=20&offset=0&status=succeeded', expect.anything())
+  await user.click(screen.getByLabelText('任务状态'))
+  expect(screen.queryByRole('menuitem', { name: '已完成' })).not.toBeInTheDocument()
+  await user.click(screen.getByRole('menuitem', { name: '正在取消' }))
   await screen.findByText('没有符合此状态的任务')
   expect(screen.queryByText('还没有任务')).not.toBeInTheDocument()
   expect(request).toHaveBeenCalledWith('/api/tasks?limit=20&offset=0&status=cancelling', expect.objectContaining({ signal: expect.any(AbortSignal) }))
@@ -178,22 +184,4 @@ it('retains unrecognized subtitle blocks alongside formatted cues', async () => 
   expect(dialog).toHaveTextContent('需要保留的开头')
   expect(dialog).toHaveTextContent('损坏的时间轴')
   expect(dialog).toHaveTextContent('这段文字不能消失')
-})
-
-it('uses one unified status bar without duplicate filter controls for primary statuses', async () => {
-  const request = vi.fn(async () => ({ items: [], hasMore: false, limit: 20, offset: 0 }))
-  mount(request, 'library')
-  await screen.findByText('还没有任务')
-
-  const user = userEvent.setup()
-  const finishedBtn = screen.getByRole('button', { name: '已完成' })
-  expect(finishedBtn).toHaveAttribute('aria-pressed', 'false')
-
-  await user.click(finishedBtn)
-  expect(finishedBtn).toHaveAttribute('aria-pressed', 'true')
-  expect(request).toHaveBeenCalledWith('/api/tasks?limit=20&offset=0&status=succeeded', expect.anything())
-
-  await user.click(screen.getByLabelText('任务状态'))
-  expect(screen.queryByRole('menuitem', { name: '已完成' })).not.toBeInTheDocument()
-  expect(screen.getByRole('menuitem', { name: '排队中' })).toBeInTheDocument()
 })

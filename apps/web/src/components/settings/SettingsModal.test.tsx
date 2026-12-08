@@ -5,8 +5,7 @@ import { LanguageProvider } from '@/test/language-provider'
 import { createMockDesktopBridge } from '@/test/desktop-bridge'
 import { ThemeProvider } from '@/lib/theme'
 import type { DesktopUpdateState } from '@/lib/desktop-bridge'
-import { AppShell } from '@/components/shell/AppShell'
-import { SettingsModal, type LLMProviderView, type SettingsTab } from './SettingsModal'
+import { SettingsModal, type ImageProviderView, type LLMProviderView, type SettingsTab } from './SettingsModal'
 
 afterEach(() => {
   cleanup()
@@ -314,55 +313,90 @@ it('shows Releases download link and hides update actions when desktop updates a
   expect(screen.queryByRole('button', { name: '重启以安装更新' })).not.toBeInTheDocument()
 })
 
-it('shares one desktop update store across AppShell and SettingsModal without duplicate subscriptions', async () => {
-  let listener: ((state: DesktopUpdateState) => void) | undefined
-  const getUpdateState = vi.fn(async (): Promise<DesktopUpdateState> => ({ status: 'idle' }))
-  const checkForUpdates = vi.fn(
-    async (): Promise<DesktopUpdateState> => ({ status: 'downloading', version: '2.1.0', percent: 35 }),
-  )
-  const onUpdateState = vi.fn((cb: (state: DesktopUpdateState) => void) => {
-    listener = cb
-    return () => {}
-  })
+const seedreamDefault = 'doubao-seedream-5-5-261028'
+const seedream4 = 'doubao-seedream-4-5-251128'
+const seedEdit = 'doubao-seededit-3-0-i2i-250628'
+const arkEndpoint = 'ep-20260101-test'
+const arkName = '火山方舟 (Seedream)'
+const arkPath = '/api/image/providers/volcengine'
 
-  window.youdubDesktop = createMockDesktopBridge({
-    getUpdateState,
-    checkForUpdates,
-    onUpdateState,
-  })
-
-  const request = vi.fn(async (path: string) => {
-    if (path === '/api/settings') {
-      return {
-        ui_language: 'zh',
-        theme: 'system',
-        data_dir: '/Users/test/.youdub',
-        default_data_dir: '/Users/test/.youdub',
-        proxy_url: '',
-      }
+function mountImageSettings(imageProviders: ImageProviderView[] = []) {
+  const request = vi.fn(async (path: string, init?: RequestInit) => {
+    if (path === '/api/settings') return { ui_language: 'zh', theme: 'system', image_providers: imageProviders }
+    if (path === '/api/llm/providers' || path === '/api/llm/presets') return { items: [] }
+    if (init?.method === 'POST' && path.endsWith('/test')) {
+      return path === arkPath + '/test'
+        ? { ok: true, model: seedream4, profile: 'seedream-4.x', latencyMs: 187 }
+        : { ok: true, model: 'gpt-image-1.5', profile: 'openai-images', latencyMs: 120 }
     }
-    return { items: [] }
+    if (init?.method === 'PUT') {
+      const { name, protocol, preset, base_url, default_model, models, enabled } = JSON.parse(String(init.body))
+      return { id: decodeURIComponent(path.split('/').pop()!), name, protocol, preset, base_url, default_model, models, enabled, requiresApiKey: true, hasApiKey: true, apiKeyHint: '***demo', available: true } satisfies ImageProviderView
+    }
+    if (init?.method === 'DELETE') return { deleted: true }
+    throw new Error(`Unexpected request: ${init?.method ?? 'GET'} ${path}`)
   })
-
   render(
     <ThemeProvider>
       <LanguageProvider>
-        <AppShell pathname="/" onNavigate={() => {}} onOpenSettings={() => {}}>
-          <SettingsModal open onClose={() => {}} initialTab="general" request={request as never} />
-        </AppShell>
+        <SettingsModal open initialTab="llm" focusSection="volcengine" onClose={vi.fn()} request={request as never} />
       </LanguageProvider>
     </ThemeProvider>,
   )
+  const body = (path: string, method: string) => JSON.parse(String(request.mock.calls.find(([url, init]) => url === path && init?.method === method)![1]!.body))
+  return { request, body }
+}
 
-  await waitFor(() => expect(getUpdateState).toHaveBeenCalledTimes(1))
-  expect(onUpdateState).toHaveBeenCalledTimes(1)
-
+it('focuses Seedream at the latest default, follows model compatibility, and sends clear_api_key on test and save', async () => {
   const user = userEvent.setup()
-  await user.click(screen.getByRole('button', { name: '检查更新' }))
-  await waitFor(() => expect(screen.getAllByText('正在下载 v2.1.0 (35%)')).toHaveLength(2))
+  const { body } = mountImageSettings([{
+    id: 'volcengine', name: arkName, preset: 'volcengine', base_url: 'https://ark.cn-beijing.volces.com/api/v3', default_model: seedreamDefault,
+    models: [seedreamDefault], enabled: true, requiresApiKey: true, hasApiKey: true, apiKeyHint: '***old', available: true,
+  }])
 
-  act(() => {
-    listener?.({ status: 'downloaded', version: '2.1.0' })
-  })
-  expect(screen.getAllByText('重启安装 v2.1.0')).toHaveLength(2)
+  expect(await screen.findByRole('button', { name: /火山方舟 \(Seedream\)/ })).toHaveAttribute('aria-current', 'true')
+  const model = screen.getByRole('textbox', { name: '默认模型' })
+  expect(model).toHaveValue(seedreamDefault)
+  expect(within(screen.getByRole('button', { name: new RegExp(seedreamDefault), pressed: true })).getByText('最新 · 默认')).toBeVisible()
+  const indicator = screen.getByText('兼容模式').closest('[aria-live="polite"]')!
+  expect(indicator).toHaveTextContent('Seedream 5.5 / Pro 模式')
+
+  await user.click(screen.getByRole('button', { name: new RegExp(seedream4) }))
+  expect(model).toHaveValue(seedream4)
+  expect(indicator).toHaveTextContent('Seedream 4.x / 5.0 模式')
+  await user.click(screen.getByRole('button', { name: new RegExp(seedEdit) }))
+  expect(indicator).toHaveTextContent('SeedEdit 3.0 模式')
+  expect(indicator).not.toHaveTextContent('接入点 ID')
+  await user.clear(model)
+  await user.type(model, arkEndpoint)
+  expect(indicator).toHaveTextContent('接入点 ID 按 Seedream 5.5 的参数调用')
+
+  await user.click(screen.getByRole('button', { name: '清除已保存密钥' }))
+  await user.click(screen.getByRole('button', { name: '测试连接' }))
+  expect(await screen.findByText(`连接成功（${seedream4} · Seedream 4.x / 5.0 模式，187 ms）`)).toBeVisible()
+  expect(body(arkPath + '/test', 'POST')).toMatchObject({ default_model: arkEndpoint, clear_api_key: true })
+  await user.click(screen.getByRole('button', { name: '保存' }))
+  expect(await screen.findByText('已保存')).toBeVisible()
+  const saved = body(arkPath, 'PUT')
+  expect(saved).toMatchObject({ default_model: arkEndpoint, clear_api_key: true })
+  expect(saved.models[0]).toBe(arkEndpoint)
+})
+
+it('adds, tests, saves, and deletes a custom OpenAI-compatible image provider', async () => {
+  const user = userEvent.setup()
+  const { request, body } = mountImageSettings()
+  await screen.findByRole('button', { name: /火山方舟 \(Seedream\)/ })
+  await user.click(screen.getByRole('button', { name: '添加生图服务' }))
+  expect(screen.getByRole('textbox', { name: '默认模型' })).toHaveValue('gpt-image-1.5')
+  expect(screen.getByRole('button', { name: '接口协议' })).toHaveTextContent('OpenAI 兼容')
+
+  await user.type(screen.getByLabelText('API Key'), 'sk-openai-img')
+  await user.click(screen.getByRole('button', { name: '测试连接' }))
+  expect(await screen.findByText('连接成功（gpt-image-1.5 · OpenAI Images 模式，120 ms）')).toBeVisible()
+  await user.click(screen.getByRole('button', { name: '保存' }))
+  expect(await screen.findByText('已保存')).toBeVisible()
+  expect(body('/api/image/providers/openai-image', 'PUT')).toMatchObject({ protocol: 'openai', default_model: 'gpt-image-1.5', api_key: 'sk-openai-img' })
+
+  await user.click(screen.getByRole('button', { name: '删除' }))
+  await waitFor(() => expect(request).toHaveBeenCalledWith('/api/image/providers/openai-image', { method: 'DELETE' }))
 })

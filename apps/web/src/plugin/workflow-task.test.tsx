@@ -136,7 +136,7 @@ it('restores history only on the results tab and never pairs old translation wit
   expect(screen.queryByRole('textbox')).not.toBeInTheDocument()
 })
 
-it.each(['transcript', 'translation'] as const)('clears dirty state when %s text is changed and restored', async (kind) => {
+it.each(['transcript', 'translation'] as const)('clears dirty state when %s text (and ASR word timing) is changed and restored', async (kind) => {
   const data = fixture(kind), request = mount(data)
   const field = await screen.findByLabelText(kind === 'transcript' ? '原文 1' : '译文 1')
   const original = (field as HTMLTextAreaElement).value
@@ -145,16 +145,14 @@ it.each(['transcript', 'translation'] as const)('clears dirty state when %s text
   fireEvent.change(field, { target: { value: original } })
   expect(screen.getByRole('button', { name: '保存订正' })).toBeDisabled()
   expect(screen.queryByText('订正未保存')).not.toBeInTheDocument()
+  if (kind === 'transcript') {
+    const end = screen.getByLabelText('结束 1')
+    fireEvent.change(end, { target: { value: '2' } })
+    expect(screen.getByRole('button', { name: '保存订正' })).toBeEnabled()
+    fireEvent.change(end, { target: { value: '1' } })
+    expect(screen.getByRole('button', { name: '保存订正' })).toBeDisabled()
+  }
   expect(request.mock.calls.some(([, init]) => init?.method === 'POST')).toBe(false)
-})
-
-it('restores ASR word timings when a timing edit is undone', async () => {
-  mount(fixture())
-  const end = await screen.findByLabelText('结束 1')
-  fireEvent.change(end, { target: { value: '2' } })
-  expect(screen.getByRole('button', { name: '保存订正' })).toBeEnabled()
-  fireEvent.change(end, { target: { value: '1' } })
-  expect(screen.getByRole('button', { name: '保存订正' })).toBeDisabled()
 })
 
 it('keeps a conflicting correction until the user explicitly discards and loads the latest result', async () => {

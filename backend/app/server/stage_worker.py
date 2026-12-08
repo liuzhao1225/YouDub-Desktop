@@ -10,22 +10,33 @@ from __future__ import annotations
 import json
 import sys
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from ..accelerators import detect_devices
-from ..config import ffmpeg_binary
-from ..v1 import asr, export, forced_alignment, media, mix, separate, tts
-from ..v1.contracts import TaskConfig
 from ..v1.errors import ApiError
-from ..v1.segments import read_transcript, read_translation
 from ..v1.steps import StageContext
-from .errors import AppError
-from .video_download import download_audio, download_video
+
+if TYPE_CHECKING:
+    from ..v1.contracts import TaskConfig
+
+
+def __getattr__(name: str):
+    # These worker entry points are also used by in-process workflow callers.
+    if name == "export":
+        from ..v1 import export
+
+        return export
+    if name in {"download_audio", "download_video"}:
+        from . import video_download
+
+        return getattr(video_download, name)
+    raise AttributeError(name)
 
 
 def _resolve_device(requested: str | None, *, allow_mps: bool) -> str:
     if requested and requested != "auto":
         return requested
+    from ..accelerators import detect_devices
+
     available = [d["id"] for d in detect_devices() if d.get("available")]
     for candidate in available:
         if candidate.startswith("cuda:"):
@@ -44,6 +55,8 @@ def _noop_cancel() -> None:
 
 
 def _base_task_config(spec: dict[str, Any]) -> TaskConfig:
+    from ..v1.contracts import TaskConfig
+
     cfg = spec.get("config") or {}
     provider = spec.get("provider") or {}
     operation = spec["operation"]
@@ -59,14 +72,20 @@ def _base_task_config(spec: dict[str, Any]) -> TaskConfig:
     output_mode = "both" if (has_dubbing and has_subtitles) else "dubbing" if has_dubbing else "subtitles"
 
     asr_model = str(provider.get("model") if operation == "speech.transcribe/v1" else "tiny")
-    asr_device = _resolve_device(provider.get("device") if operation == "speech.transcribe/v1" else "cpu", allow_mps=False)
-    tts_device = _resolve_device(provider.get("device") if operation in {"speech.synthesize/v1", "speech.reference/v1"} else "cpu", allow_mps=True)
-    sep_device = _resolve_device(provider.get("device") if operation == "audio.separate/v1" else "cpu", allow_mps=True)
-    align_device = _resolve_device(provider.get("device") if operation == "subtitles.align/v1" else "cpu", allow_mps=True)
-
     keep_bg = bool(cfg.get("keepBackground", True)) if has_dubbing else False
     voice_cfg = cfg.get("voice") if isinstance(cfg.get("voice"), dict) else {"mode": "source_clone"}
     need_sep = has_dubbing and (keep_bg or voice_cfg.get("mode") == "source_clone")
+
+    use_aligner = output_mode == "both" and operation == "subtitles.align/v1" and tgt_lang in {"zh", "en"}
+    requested = provider.get("device")
+    asr_device = _resolve_device(requested, allow_mps=False) if operation == "speech.transcribe/v1" else "cpu"
+    tts_device = "cpu"
+    if has_dubbing and operation == "speech.synthesize/v1":
+        tts_device = _resolve_device(requested, allow_mps=True)
+    elif operation == "speech.reference/v1" and requested and requested != "auto":
+        tts_device = requested
+    sep_device = _resolve_device(requested, allow_mps=True) if need_sep and operation == "audio.separate/v1" else "cpu"
+    align_device = _resolve_device(requested, allow_mps=True) if use_aligner else "cpu"
 
     payload: dict[str, Any] = {
         "source_language": "auto" if cfg.get("sourceLanguage") == "auto" else src_lang,
@@ -92,7 +111,7 @@ def _base_task_config(spec: dict[str, Any]) -> TaskConfig:
         ),
         "subtitle_alignment": (
             {"adapter": "qwen_forced_aligner", "model": "Qwen3-ForcedAligner-0.6B-hf", "device": align_device}
-            if output_mode == "both" and operation == "subtitles.align/v1" and tgt_lang in {"zh", "en"}
+            if use_aligner
             else None
         ),
     }
@@ -108,7 +127,8 @@ def execute_spec(spec: dict[str, Any]) -> dict[str, Any]:
     cfg = spec.get("config") or {}
 
     if op in {"video.download/v1", "audio.download/v1"}:
-        port, download = ("audio", download_audio) if op == "audio.download/v1" else ("video", download_video)
+        port = "audio" if op == "audio.download/v1" else "video"
+        download = getattr(sys.modules[__name__], f"download_{port}")
         url = str(spec.get("url") or "")
         proxy_port = int(cfg.get("proxyPort") or 0)
         proxy_url = str(spec.get("proxyUrl") or "")
@@ -137,6 +157,8 @@ def execute_spec(spec: dict[str, Any]) -> dict[str, Any]:
     task_cfg = _base_task_config(spec)
 
     if op == "media.prepare/v1":
+        from ..v1 import media
+
         info, source_audio, _ = media.prepare_media(
             input_files["video"], work_dir, _noop_cancel, _progress
         )
@@ -146,9 +168,14 @@ def execute_spec(spec: dict[str, Any]) -> dict[str, Any]:
         }
 
     if op == "audio.separate/v1":
+        from ..v1 import separate
+
         # Support both sourceAudio (from prepare) and video (v1 default) cleanly.
         if "sourceAudio" in input_files and "video" not in input_files:
             import soundfile as sf
+
+            from ..config import ffmpeg_binary
+            from ..v1 import media
 
             src_wav = input_files["sourceAudio"]
             directory = work_dir / "separation"
@@ -194,6 +221,8 @@ def execute_spec(spec: dict[str, Any]) -> dict[str, Any]:
         return {"artifacts": {k: str(v) for k, v in completed.output_files.items()}, "outputs": {}}
 
     if op == "speech.transcribe/v1":
+        from ..v1 import asr
+
         from .whisper_resegment import resegment_whisper
 
         audio_path = input_files.get("audio") or input_files.get("vocals") or input_files.get("source_audio")
@@ -208,6 +237,9 @@ def execute_spec(spec: dict[str, Any]) -> dict[str, Any]:
         return {"artifacts": {"asr_raw": str(completed.output_files["asr_raw"])}, "outputs": {"transcript": resegmented}}
 
     if op == "speech.reference/v1":
+        from ..v1 import tts
+        from ..v1.segments import read_transcript
+
         vocals_path = input_files.get("audio") or input_files.get("vocals")
         transcript_path = input_files["transcript"]
         transcript_obj = read_transcript(transcript_path, stage="tts")
@@ -217,6 +249,8 @@ def execute_spec(spec: dict[str, Any]) -> dict[str, Any]:
         return {"artifacts": {}, "outputs": {"references": serializable}}
 
     if op == "speech.synthesize/v1":
+        from ..v1 import tts
+
         refs_raw = json.loads(input_files["references"].read_text(encoding="utf-8"))
         prepared_refs = {k: {"path": Path(v["path"]), "text": v["text"]} for k, v in refs_raw.items()}
         ctx = StageContext(
@@ -248,6 +282,8 @@ def execute_spec(spec: dict[str, Any]) -> dict[str, Any]:
         }
 
     if op == "audio.mix/v1":
+        from ..v1 import mix
+
         speech_clips_json = work_dir / "speech_clips_input.json"
         speech_payload = json.loads(input_files["speechAudio"].read_text(encoding="utf-8"))
         speech_work_dir = Path(speech_payload["workDir"]).resolve() if speech_payload.get("workDir") else work_dir
@@ -296,6 +332,9 @@ def execute_spec(spec: dict[str, Any]) -> dict[str, Any]:
         }
 
     if op == "subtitles.align/v1":
+        from ..v1 import export
+        from ..v1.segments import read_transcript, read_translation
+
         transcript_obj = read_transcript(input_files["transcript"], stage="export")
         translation_obj = read_translation(input_files["translation"], transcript_obj, stage="export")
         translations = translation_obj.match(transcript_obj)
@@ -322,6 +361,8 @@ def execute_spec(spec: dict[str, Any]) -> dict[str, Any]:
                 mix_adjusted_paths.append(cand)
 
         if task_cfg.target_language in {"en", "zh"}:
+            from ..v1 import forced_alignment
+
             ctx = StageContext(stage="export", config=task_cfg, input_files={}, work_dir=work_dir, check_cancel=_noop_cancel)
             cues = forced_alignment.align(ctx, rows, export._display_parts, _progress, audio_paths=mix_adjusted_paths)
         else:
@@ -338,6 +379,8 @@ def execute_spec(spec: dict[str, Any]) -> dict[str, Any]:
         }
 
     if op == "media.export/v1":
+        from ..v1 import export
+
         has_dub = "finalAudio" in input_files and "dubbedTimeline" in input_files
         want_subs = bool(cfg.get("renderSubtitles", True)) or bool(spec.get("hasSubtitles", False))
         mode = "both" if (has_dub and want_subs) else "dubbing" if has_dub else "subtitles"
@@ -368,6 +411,8 @@ def execute_spec(spec: dict[str, Any]) -> dict[str, Any]:
             "outputs": {},
         }
 
+    from .errors import AppError
+
     raise AppError(400, "UNSUPPORTED_OPERATION", f"Unsupported worker operation: {op}")
 
 
@@ -382,12 +427,6 @@ def main(argv: list[str] | None = None) -> int:
         output = execute_spec(spec)
         result_path.write_text(json.dumps({"ok": True, **output}, ensure_ascii=False), encoding="utf-8")
         return 0
-    except AppError as exc:
-        result_path.write_text(
-            json.dumps({"ok": False, "code": exc.code, "message": exc.message}, ensure_ascii=False),
-            encoding="utf-8",
-        )
-        return 1
     except ApiError as exc:
         err = exc.content.get("error", {})
         result_path.write_text(
@@ -396,8 +435,11 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 1
     except Exception as exc:
+        from .errors import AppError
+
+        code, message = (exc.code, exc.message) if isinstance(exc, AppError) else ("STAGE_FAILED", f"{type(exc).__name__}: {exc}")
         result_path.write_text(
-            json.dumps({"ok": False, "code": "STAGE_FAILED", "message": f"{type(exc).__name__}: {exc}"}, ensure_ascii=False),
+            json.dumps({"ok": False, "code": code, "message": message}, ensure_ascii=False),
             encoding="utf-8",
         )
         return 1

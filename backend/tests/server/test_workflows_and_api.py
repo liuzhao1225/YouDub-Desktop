@@ -201,11 +201,11 @@ def test_dag_pause_correction_approve_rerun_and_log_tail(monkeypatch, tmp_path):
 
         # Wait until DAG pauses at 'recognize' (autoContinue: false)
         task = {}
-        for _ in range(40):
+        for _ in range(400):
             task = client.get("/api/tasks/task-1").json()
             if task["status"] == "paused":
                 break
-            time.sleep(0.05)
+            time.sleep(0.005)
         assert task["status"] == "paused"
         assert next(s for s in task["steps"] if s["id"] == "recognize")["status"] == "awaiting_review"
 
@@ -227,11 +227,11 @@ def test_dag_pause_correction_approve_rerun_and_log_tail(monkeypatch, tmp_path):
         assert res_corr.status_code == 200
 
         # Next node 'translate' also has autoContinue=false -> wait for pause
-        for _ in range(40):
+        for _ in range(400):
             task = client.get("/api/tasks/task-1").json()
             if task["status"] == "paused" and next(s for s in task["steps"] if s["id"] == "translate")["status"] == "awaiting_review":
                 break
-            time.sleep(0.05)
+            time.sleep(0.005)
         assert task["status"] == "paused"
 
         t_detail = client.get("/api/tasks/task-1/nodes/translate").json()
@@ -246,11 +246,11 @@ def test_dag_pause_correction_approve_rerun_and_log_tail(monkeypatch, tmp_path):
         )
         assert res_app.status_code == 200
 
-        for _ in range(40):
+        for _ in range(400):
             task = client.get("/api/tasks/task-1").json()
             if task["status"] == "succeeded":
                 break
-            time.sleep(0.05)
+            time.sleep(0.005)
         assert task["status"] == "succeeded"
         assert len(task["outputs"]) == 3
         assert client.get("/api/tasks/task-1/files/translated-subtitles").text.strip().endswith("你好世界")
@@ -270,41 +270,6 @@ def test_dag_pause_correction_approve_rerun_and_log_tail(monkeypatch, tmp_path):
         ).json()
         assert set(preview["reusedSteps"]) == {"prepare", "recognize", "translate", "export"}
         assert preview["dirtySteps"] == []
-
-
-def test_audio_download_worker(monkeypatch, tmp_path):
-    from backend.app.server import stage_worker
-
-    audio = tmp_path / "download.webm"
-    metadata = {"title": "Interview"}
-    download = Mock(return_value=(audio, metadata))
-    monkeypatch.setattr(stage_worker, "download_audio", download)
-    spec = {
-        "operation": "audio.download/v1", "workDir": str(tmp_path), "url": "https://example.com/interview",
-        "config": {"proxyPort": 8080}, "proxyUrl": "http://localhost:8080",
-        "ffmpegLocation": "/bin/ffmpeg", "cookiefile": str(tmp_path / "cookies.txt"),
-    }
-    assert stage_worker.execute_spec(spec) == {"artifacts": {"audio": str(audio)}, "outputs": {"metadata": metadata}}
-    download.assert_called_once_with(
-        spec["url"], tmp_path, proxy_port=8080, proxy_url=spec["proxyUrl"], ffmpeg_location=spec["ffmpegLocation"],
-        cookiefile=spec["cookiefile"], check_cancel=stage_worker._noop_cancel, progress=stage_worker._progress,
-    )
-
-
-def test_audio_export_worker_honors_requested_subtitle_files(monkeypatch, tmp_path):
-    from backend.app.server import stage_worker
-    from backend.app.v1.steps import Completed
-
-    run = Mock(return_value=Completed(output_files={}))
-    monkeypatch.setattr(stage_worker.export, "run", run)
-    stage_worker.execute_spec({
-        "operation": "media.export/v1", "workDir": str(tmp_path),
-        "config": {"renderSubtitles": False}, "hasDubbing": True, "hasSubtitles": True,
-        "inputFiles": {p: str(tmp_path / p) for p in ("mediaInfo", "transcript", "translation", "finalAudio", "dubbedTimeline")},
-    })
-    ctx = run.call_args.args[0]
-    assert ctx.config.output_mode == "both"
-    assert set(ctx.input_files) == {"media_info", "transcript", "translation", "mixed_audio", "alignment"}
 
 
 @pytest.mark.parametrize("template_id", ["youdub.audio-subtitles", "youdub.audio-dubbing"])
@@ -389,7 +354,7 @@ def test_audio_workflow_task(monkeypatch, tmp_path, template_id):
             task = client.get(task_url).json()
             if task["status"] not in {"queued", "running"} or time.monotonic() >= deadline:
                 break
-            time.sleep(0.05)
+            time.sleep(0.005)
         assert task["status"] == "succeeded", task
         cover.assert_not_called()
         export_dir = runner.task_dir(task_id) / "nodes" / "export" / "export_out"
@@ -579,3 +544,279 @@ def test_system_active_work_counts_all_active_tasks_and_prep(tmp_path):
 
         app.state.resources._state.status = "preparing"
         assert client.get("/api/system/active-work", headers=headers).json()["preparingResources"] is True
+
+
+def test_parallel_dag_branches_execute_concurrently_and_cancel_sibling_on_failure(monkeypatch, tmp_path):
+    import asyncio
+    from backend.app.server.errors import AppError
+
+    app, client = _make_client(tmp_path)
+    with client:
+        client.post("/api/setup", json={"action": "configure", "path": str(tmp_path / "data")})
+        doc = client.get("/api/workflow-documents/youdub.dubbing").json()["document"]
+        for n in doc["nodes"]:
+            n["autoContinue"] = True
+        # Remove downstream nodes past translate/reference so translate & reference are independent parallel leaves
+        doc["nodes"] = [n for n in doc["nodes"] if n["id"] in {"prepare", "separate", "recognize", "translate", "reference"}]
+        doc["edges"] = [e for e in doc["edges"] if e["target"]["nodeId"] in {"prepare", "separate", "recognize", "translate", "reference"}]
+        doc["outputs"] = []
+
+        active = 0
+        max_active = 0
+        both_started = asyncio.Event()
+        sibling_cancelled = False
+        fail_branch = False
+
+        async def fake_subprocess(task_id: str, node_id: str, spec: dict):
+            nonlocal active, max_active, sibling_cancelled
+            wdir = Path(spec["workDir"])
+            wdir.mkdir(parents=True, exist_ok=True)
+            op = spec["operation"]
+            if op == "media.prepare/v1":
+                audio = wdir / "sourceAudio.wav"
+                audio.write_bytes(b"RIFF0000")
+                return {"ok": True, "artifacts": {"sourceAudio": str(audio)}, "outputs": {"mediaInfo": {"duration_ms": 1000}}}
+            if op == "audio.separate/v1":
+                v, bg = wdir / "v.wav", wdir / "bg.wav"
+                v.write_bytes(b"v")
+                bg.write_bytes(b"bg")
+                return {"ok": True, "artifacts": {"vocals": str(v), "background": str(bg)}, "outputs": {}}
+            if op == "speech.transcribe/v1":
+                return {
+                    "ok": True,
+                    "artifacts": {},
+                    "outputs": {"transcript": {"detected_language": "en", "segments": [{"id": "s1", "start_ms": 0, "end_ms": 1000, "text": "Hi"}]}},
+                }
+            if op == "speech.reference/v1":
+                active += 1
+                max_active = max(max_active, active)
+                if active >= 2:
+                    both_started.set()
+                try:
+                    await asyncio.wait_for(both_started.wait(), timeout=2.0)
+                    if fail_branch:
+                        await asyncio.sleep(5.0)
+                except asyncio.CancelledError:
+                    sibling_cancelled = True
+                    raise
+                finally:
+                    active -= 1
+                return {"ok": True, "artifacts": {}, "outputs": {"references": {}}}
+            raise AssertionError(f"Unexpected op: {op}")
+
+        async def fake_translate(transcript, **_kwargs):
+            nonlocal active, max_active
+            active += 1
+            max_active = max(max_active, active)
+            if active >= 2:
+                both_started.set()
+            try:
+                await asyncio.wait_for(both_started.wait(), timeout=2.0)
+                if fail_branch:
+                    raise AppError(502, "TRANSLATION_FAILED", "boom")
+            finally:
+                active -= 1
+            return {"source_language": "en", "target_language": "zh", "segments": [{"segment_id": "s1", "text": "嗨"}]}
+
+        monkeypatch.setattr(app.state.runner, "_run_stage_subprocess", fake_subprocess)
+        monkeypatch.setattr("backend.app.server.dag.translate_transcript", fake_translate)
+
+        # 1. Both independent branches ('translate' and 'reference') must overlap concurrently and succeed.
+        res = client.post(
+            "/api/tasks",
+            data={"request": json.dumps({"id": "par-ok", "graphDocument": doc})},
+            files={"input.video": ("a.mp4", b"mp4", "video/mp4")},
+        )
+        assert res.status_code == 200
+        for _ in range(400):
+            task = client.get("/api/tasks/par-ok").json()
+            if task["status"] not in {"queued", "running"}:
+                break
+            time.sleep(0.005)
+        assert task["status"] == "succeeded", task
+        assert max_active == 2
+
+        # 2. Failure in one concurrent branch must cancel the sibling cleanly and mark the failing node.
+        fail_branch = True
+        both_started = asyncio.Event()
+        res2 = client.post(
+            "/api/tasks",
+            data={"request": json.dumps({"id": "par-fail", "graphDocument": doc})},
+            files={"input.video": ("a.mp4", b"mp4", "video/mp4")},
+        )
+        assert res2.status_code == 200
+        for _ in range(400):
+            task2 = client.get("/api/tasks/par-fail").json()
+            if task2["status"] not in {"queued", "running"}:
+                break
+            time.sleep(0.005)
+        assert task2["status"] == "failed", task2
+        assert task2["error"]["code"] == "TRANSLATION_FAILED"
+        assert sibling_cancelled is True
+        steps_by_id = {s["id"]: s["status"] for s in task2["steps"]}
+        assert steps_by_id["translate"] == "failed"
+
+
+def test_parallel_review_approval_stale_cancel_and_real_subprocess_reap(monkeypatch, tmp_path):
+    import asyncio
+    import sys
+    from backend.app.server.errors import AppError
+
+    app, client = _make_client(tmp_path)
+    with client:
+        client.post("/api/setup", json={"action": "configure", "path": str(tmp_path / "data")})
+        doc = client.get("/api/workflow-documents/youdub.dubbing").json()["document"]
+        # Keep prepare -> separate -> recognize -> (translate [review], reference [parallel]) -> synthesize
+        keep_ids = {"prepare", "separate", "recognize", "translate", "reference", "synthesize"}
+        doc["nodes"] = [n for n in doc["nodes"] if n["id"] in keep_ids]
+        doc["edges"] = [e for e in doc["edges"] if e["target"]["nodeId"] in keep_ids]
+        doc["outputs"] = []
+        for n in doc["nodes"]:
+            n["autoContinue"] = (n["id"] != "translate")
+
+        ref_started = asyncio.Event()
+        release_ref = asyncio.Event()
+        synth_called = False
+        mode = "approve_while_sibling_runs"
+
+        async def fake_subprocess(task_id: str, node_id: str, spec: dict):
+            nonlocal synth_called
+            wdir = Path(spec["workDir"])
+            wdir.mkdir(parents=True, exist_ok=True)
+            op = spec["operation"]
+            if op == "media.prepare/v1":
+                audio = wdir / "sourceAudio.wav"
+                audio.write_bytes(b"RIFF0000")
+                return {"ok": True, "artifacts": {"sourceAudio": str(audio)}, "outputs": {"mediaInfo": {"duration_ms": 1000}}}
+            if op == "audio.separate/v1":
+                v, bg = wdir / "v.wav", wdir / "bg.wav"
+                v.write_bytes(b"v")
+                bg.write_bytes(b"bg")
+                return {"ok": True, "artifacts": {"vocals": str(v), "background": str(bg)}, "outputs": {}}
+            if op == "speech.transcribe/v1":
+                return {"ok": True, "artifacts": {}, "outputs": {"transcript": {"detected_language": "en", "segments": [{"id": "s1", "start_ms": 0, "end_ms": 1000, "text": "Hi"}]}}}
+            if op == "speech.reference/v1":
+                ref_started.set()
+                await asyncio.wait_for(release_ref.wait(), timeout=3.0)
+                return {"ok": True, "artifacts": {}, "outputs": {"references": {}}}
+            if op == "speech.synthesize/v1":
+                synth_called = True
+                return {"ok": True, "artifacts": {}, "outputs": {"speechAudio": {"segments": []}}}
+            raise AssertionError(f"Unexpected op: {op}")
+
+        async def fake_translate(transcript, **_kwargs):
+            if mode == "real_subproc_fail":
+                await asyncio.wait_for(ref_started.wait(), timeout=3.0)
+                raise AppError(502, "TRANSLATION_FAILED", "boom")
+            return {"source_language": "en", "target_language": "zh", "segments": [{"segment_id": "s1", "text": "嗨"}]}
+
+        monkeypatch.setattr(app.state.runner, "_run_stage_subprocess", fake_subprocess)
+        monkeypatch.setattr("backend.app.server.dag.translate_transcript", fake_translate)
+
+        # 1. Approve 'translate' while sibling 'reference' is still running (and after a progress tick);
+        # task must NOT wedge in 'paused' and must run downstream 'synthesize' to completion.
+        res = client.post(
+            "/api/tasks",
+            data={"request": json.dumps({"id": "par-review", "graphDocument": doc})},
+            files={"input.video": ("a.mp4", b"mp4", "video/mp4")},
+        )
+        assert res.status_code == 200
+        for _ in range(400):
+            t = client.get("/api/tasks/par-review").json()
+            if any(s["id"] == "translate" and s["status"] == "awaiting_review" for s in t["steps"]) and ref_started.is_set():
+                break
+            time.sleep(0.005)
+        detail = client.get("/api/tasks/par-review/nodes/translate").json()
+        # Simulate sibling progress tick before human approval & stale-revision cancel rejection
+        app.state.runner._update_step_progress("par-review", "reference", 0.5, "Halfway")
+        stale_cancel = client.post(
+            "/api/tasks/par-review/cancel",
+            json={"expectedAttempt": detail["attempt"], "expectedTaskRevision": detail["taskRevision"] + 999},
+        )
+        assert stale_cancel.status_code == 409
+        approve = client.post(
+            "/api/tasks/par-review/nodes/translate/approve",
+            json={
+                "actionId": "approve-1",
+                "expectedAttempt": detail["attempt"],
+                "expectedTaskRevision": detail["taskRevision"],
+                "expectedOutputRevision": detail["outputRevision"],
+            },
+        )
+        assert approve.status_code == 200, approve.text
+        release_ref.set()
+        for _ in range(400):
+            t = client.get("/api/tasks/par-review").json()
+            if t["status"] in {"succeeded", "paused", "failed", "cancelled"}:
+                break
+            time.sleep(0.005)
+        assert t["status"] == "succeeded", t
+        assert synth_called is True
+
+        # 2. Cancelling a task with an awaiting_review step cancels that step and blocks late approval.
+        ref_started = asyncio.Event()
+        release_ref = asyncio.Event()
+        res_c = client.post(
+            "/api/tasks",
+            data={"request": json.dumps({"id": "par-cancel", "graphDocument": doc})},
+            files={"input.video": ("a.mp4", b"mp4", "video/mp4")},
+        )
+        assert res_c.status_code == 200
+        for _ in range(400):
+            t = client.get("/api/tasks/par-cancel").json()
+            if any(s["id"] == "translate" and s["status"] == "awaiting_review" for s in t["steps"]) and ref_started.is_set():
+                break
+            time.sleep(0.005)
+        d_cancel = client.get("/api/tasks/par-cancel/nodes/translate").json()
+        assert client.post("/api/tasks/par-cancel/cancel", json={"expectedAttempt": d_cancel["attempt"]}).status_code == 200
+        for _ in range(400):
+            t = client.get("/api/tasks/par-cancel").json()
+            if t["status"] == "cancelled":
+                break
+            time.sleep(0.005)
+        assert t["status"] == "cancelled"
+        assert next(s for s in t["steps"] if s["id"] == "translate")["status"] == "cancelled"
+        late_approve = client.post(
+            "/api/tasks/par-cancel/nodes/translate/approve",
+            json={
+                "actionId": "late-1",
+                "expectedAttempt": d_cancel["attempt"],
+                "expectedTaskRevision": d_cancel["taskRevision"],
+                "expectedOutputRevision": d_cancel["outputRevision"],
+            },
+        )
+        assert late_approve.status_code == 409
+
+        # 3. Real sleeping child subprocess is terminated promptly (no stdout-EOF hang) when sibling fails.
+        orig_run_subproc = app.state.runner._run_stage_subprocess
+
+        async def hybrid_subproc(task_id: str, node_id: str, spec: dict):
+            if spec["operation"] == "speech.reference/v1":
+                ref_started.set()
+                monkeypatch.setattr(app.state.resources, "compute_python", lambda: sys.executable)
+                real_create = asyncio.create_subprocess_exec
+
+                async def sleep_exec(*_args, **kwargs):
+                    return await real_create(sys.executable, "-c", "import time; time.sleep(10)", **kwargs)
+
+                monkeypatch.setattr(asyncio, "create_subprocess_exec", sleep_exec)
+                return await orig_run_subproc(task_id, node_id, spec)
+            return await fake_subprocess(task_id, node_id, spec)
+
+        mode = "real_subproc_fail"
+        ref_started = asyncio.Event()
+        monkeypatch.setattr(app.state.runner, "_run_stage_subprocess", hybrid_subproc)
+        started_at = time.monotonic()
+        res_f = client.post(
+            "/api/tasks",
+            data={"request": json.dumps({"id": "par-subproc-fail", "graphDocument": doc})},
+            files={"input.video": ("a.mp4", b"mp4", "video/mp4")},
+        )
+        assert res_f.status_code == 200
+        for _ in range(400):
+            t = client.get("/api/tasks/par-subproc-fail").json()
+            if t["status"] == "failed":
+                break
+            time.sleep(0.005)
+        assert t["status"] == "failed" and t["error"]["code"] == "TRANSLATION_FAILED"
+        assert time.monotonic() - started_at < 3.0

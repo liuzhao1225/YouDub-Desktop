@@ -1,7 +1,9 @@
+// @vitest-environment node
 import { describe, expect, it } from 'vitest'
 import { translateMessage, type Text } from '@/locales'
 import type { NodeTypeDefinition, WorkflowDocument } from './contracts'
 import { canConnect, connect, endpointKey, parseWorkflow, removeNodes, serializeWorkflowEdits, workflowPortLabel, workflowTemplateTitle } from './builtin/workflow-utils'
+import { applyQuickNodeOverride } from './builtin/workflows'
 
 const type: NodeTypeDefinition = {
   type: 'audio.process', version: '1', providerId: 'test', operation: 'audio.process',
@@ -99,5 +101,41 @@ describe('workflow unsaved changes', () => {
     expect(serializeWorkflowEdits(document)).not.toBe(saved)
     document.title = 'Test'
     expect(serializeWorkflowEdits(document)).toBe(saved)
+  })
+})
+
+const option = (value: string) => ({ value, label: value })
+const languageOptions = {
+  sourceLanguage: ['auto', 'en', 'ja'].map(option),
+  targetLanguage: ['zh', 'en', 'ja'].map(option),
+}
+function languageType(name: string, keys: Array<keyof typeof languageOptions>): NodeTypeDefinition {
+  return {
+    type: `youdub.${name}`, version: '1.0.0', providerId: name, operation: `${name}/v1`, label: name, category: name,
+    provider: { id: name, operations: [] }, inputs: [], outputs: [], defaults: {},
+    configSchema: { type: 'object', properties: Object.fromEntries(keys.map(key => [key, { type: 'string', 'x-options': languageOptions[key] }])) },
+  }
+}
+function languageNode(id: string, config: Record<string, string>) {
+  return { id, type: `youdub.${id}`, typeVersion: '1.0.0', provider: { id }, config, autoContinue: true }
+}
+
+it('propagates quick sourceLanguage and targetLanguage overrides across every node that declares the option', () => {
+  const types = [languageType('recognize', ['sourceLanguage']), languageType('translate', ['sourceLanguage', 'targetLanguage']), languageType('synthesize', ['targetLanguage']), languageType('export', ['sourceLanguage', 'targetLanguage'])]
+  const doc: WorkflowDocument = {
+    format: 'youdub.workflow', formatVersion: 1, id: 'youdub.subtitles-dubbing', title: '字幕＋配音', inputs: [], edges: [], outputs: [],
+    nodes: [
+      languageNode('recognize', { sourceLanguage: 'auto' }), languageNode('translate', { sourceLanguage: 'auto', targetLanguage: 'zh' }),
+      languageNode('synthesize', { targetLanguage: 'zh' }), languageNode('export', { sourceLanguage: 'auto', targetLanguage: 'zh' }),
+    ],
+    presentation: { positions: {}, viewport: { x: 0, y: 0, zoom: 1 } },
+  }
+  const afterTarget = applyQuickNodeOverride(doc, doc, types, undefined, 'translate', { sourceLanguage: 'auto', targetLanguage: 'ja' })
+  expect(afterTarget).toMatchObject({ translate: { targetLanguage: 'ja' }, synthesize: { targetLanguage: 'ja' }, export: { targetLanguage: 'ja' } })
+  expect(afterTarget.recognize).toBeUndefined()
+
+  const afterSource = applyQuickNodeOverride(doc, doc, types, afterTarget, 'recognize', { sourceLanguage: 'en' })
+  expect(afterSource).toMatchObject({
+    recognize: { sourceLanguage: 'en' }, translate: { sourceLanguage: 'en', targetLanguage: 'ja' }, export: { sourceLanguage: 'en', targetLanguage: 'ja' },
   })
 })

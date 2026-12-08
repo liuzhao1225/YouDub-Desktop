@@ -166,15 +166,38 @@ class SecretStore:
         self.path = path
         self._bridge_url = os.getenv("YOUDUB_SECRETS_BRIDGE_URL", "").strip().rstrip("/")
         self._bridge_token = os.getenv("YOUDUB_SECRETS_TOKEN", "").strip()
+        self._raw_sig: tuple[int, int, int] | None = None
+        self._raw_cache: dict[str, dict[str, str]] | None = None
+        self._plain_cache: dict[str, str] = {}
+
+    def _file_sig(self) -> tuple[int, int, int] | None:
+        try:
+            st = self.path.stat()
+        except OSError:
+            return None
+        return (st.st_ino, st.st_mtime_ns, st.st_size)
 
     def _read_raw(self) -> dict[str, dict[str, str]]:
-        if not self.path.is_file():
+        sig = self._file_sig()
+        if sig is None:
+            self._raw_sig = None
+            self._raw_cache = {}
+            self._plain_cache.clear()
             return {}
+        if self._raw_cache is not None and self._raw_sig == sig:
+            return self._raw_cache
         try:
             raw = json.loads(self.path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
+            self._raw_sig = None
+            self._raw_cache = None
+            self._plain_cache.clear()
             return {}
-        return raw if isinstance(raw, dict) else {}
+        parsed = raw if isinstance(raw, dict) else {}
+        self._raw_sig = sig
+        self._raw_cache = parsed
+        self._plain_cache.clear()
+        return parsed
 
     def _encrypt(self, plaintext: str) -> dict[str, str]:
         if self._bridge_url and self._bridge_token:
@@ -193,7 +216,7 @@ class SecretStore:
                 pass
         return {"scheme": "local-file", "value": base64.b64encode(plaintext.encode("utf-8")).decode("ascii")}
 
-    def _decrypt(self, entry: dict[str, str]) -> str:
+    def _decrypt(self, entry: dict[str, str]) -> str | None:
         scheme = entry.get("scheme")
         if scheme == "electron-safeStorage":
             ciphertext = entry.get("ciphertext", "")
@@ -209,8 +232,9 @@ class SecretStore:
                 if response.status_code == 200:
                     data = response.json()
                     return data.get("plaintext", "") if isinstance(data, dict) else ""
+                return None
             except httpx.HTTPError:
-                return ""
+                return None
         if scheme == "local-file":
             encoded = entry.get("value", "")
             if not encoded:
@@ -222,21 +246,32 @@ class SecretStore:
         return ""
 
     def get(self, provider_id: str) -> str:
-        entry = self._read_raw().get(provider_id)
+        raw = self._read_raw()
+        if provider_id in self._plain_cache:
+            return self._plain_cache[provider_id]
+        entry = raw.get(provider_id)
         if not isinstance(entry, dict):
+            self._plain_cache[provider_id] = ""
             return ""
-        return self._decrypt(entry)
+        decrypted = self._decrypt(entry)
+        if decrypted is None:
+            return ""
+        self._plain_cache[provider_id] = decrypted
+        return decrypted
 
     def has(self, provider_id: str) -> bool:
         return bool(self.get(provider_id).strip())
 
     def set(self, provider_id: str, plaintext: str | None) -> None:
-        raw = self._read_raw()
+        raw = dict(self._read_raw())
         if plaintext is None or not plaintext.strip():
             raw.pop(provider_id, None)
         else:
             raw[provider_id] = self._encrypt(plaintext.strip())
         _atomic_write_json(self.path, raw)
+        self._raw_sig = self._file_sig()
+        self._raw_cache = raw
+        self._plain_cache.pop(provider_id, None)
 
     def delete(self, provider_id: str) -> None:
         self.set(provider_id, None)
@@ -249,6 +284,7 @@ class SettingsStore:
         self.config_dir = (config_dir or default_config_dir()).expanduser().resolve()
         self.config_path = self.config_dir / "config.json"
         self.secrets = SecretStore(self.config_dir / "secrets.json")
+        self._data_path_cache: tuple[str, Path] | None = None
         self._config = self._load()
 
     def _load(self) -> AppConfig:
@@ -280,9 +316,15 @@ class SettingsStore:
         return self._config
 
     def data_path(self) -> Path | None:
-        if not self._config.data_dir:
+        raw = self._config.data_dir
+        if not raw:
             return None
-        return Path(self._config.data_dir).expanduser().resolve()
+        cached = self._data_path_cache
+        if cached is not None and cached[0] == raw:
+            return cached[1]
+        resolved = Path(raw).expanduser().resolve()
+        self._data_path_cache = (raw, resolved)
+        return resolved
 
     def configure_data_dir(self, raw_path: str) -> Path:
         candidate_str = raw_path.strip()

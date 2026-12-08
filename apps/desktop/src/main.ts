@@ -205,6 +205,8 @@ function resolvePythonBin(): string {
 
 async function waitForHealth(url: string, child: ChildProcess | null, timeoutMs = 30_000): Promise<void> {
   const deadline = Date.now() + timeoutMs
+  // A local backend usually becomes healthy within a second; poll quickly at first, then settle at 100ms.
+  let delayMs = 25
   while (Date.now() < deadline) {
     if (child && (child.exitCode !== null || child.signalCode !== null)) {
       throw new Error(`Backend exited before becoming healthy (code=${child.exitCode ?? child.signalCode}).`)
@@ -215,7 +217,8 @@ async function waitForHealth(url: string, child: ChildProcess | null, timeoutMs 
     } catch {
       // keep polling until deadline
     }
-    await new Promise((r) => setTimeout(r, 150))
+    await new Promise((r) => setTimeout(r, delayMs))
+    delayMs = Math.min(delayMs * 2, 100)
   }
   throw new Error(`Timed out waiting for backend health check at ${url}/api/health`)
 }

@@ -55,6 +55,16 @@ def _verify_image_file(path: Path) -> None:
         img.verify()
 
 
+_GPU_OPERATIONS = frozenset(
+    {
+        "audio.separate/v1",
+        "speech.transcribe/v1",
+        "speech.synthesize/v1",
+        "subtitles.align/v1",
+    }
+)
+
+
 class TaskRunner:
     """Executes DAG workflow tasks, manages human-in-the-loop review, and supports reruns."""
 
@@ -73,9 +83,13 @@ class TaskRunner:
         self.events = events
         self.llm_transport = llm_transport
         self._active_runs: dict[str, asyncio.Task[None]] = {}
-        self._active_procs: dict[str, asyncio.subprocess.Process] = {}
+        self._active_procs: dict[str, set[asyncio.subprocess.Process]] = {}
         self._cancel_flags: set[str] = set()
+        self._cancel_events: dict[str, asyncio.Event] = {}
+        self._wake_events: dict[str, asyncio.Event] = {}
         self._gpu_lock = asyncio.Semaphore(1)
+        self._seeded_db_path: Path | None = None
+        self._artifact_cache: dict[str, tuple[tuple[int, int, int] | None, dict[str, dict[str, Any]]]] = {}
 
     def _data_root(self) -> Path:
         root = self.settings.data_path()
@@ -103,10 +117,14 @@ class TaskRunner:
     def ensure_seeded_templates(self) -> None:
         if not self.db.ready:
             return
+        db_path = self.db.db_path
+        if db_path is not None and self._seeded_db_path == db_path:
+            return
         from .workflows import builtin_workflow_templates
 
         for template in builtin_workflow_templates():
             self.db.seed_builtin_template(template)
+        self._seeded_db_path = db_path
 
     def _node_types(self) -> list[dict[str, Any]]:
         return build_node_types(self.settings, self.resources)
@@ -134,8 +152,12 @@ class TaskRunner:
             src = uploaded_files.get(port_id)
             if src is not None and src.is_file():
                 dst = inp_dir / f"{port_id}-{src.name}"
-                if src.resolve() != dst.resolve():
-                    shutil.copy2(src, dst)
+                if not (dst.exists() and dst.samefile(src)):
+                    dst.unlink(missing_ok=True)
+                    try:
+                        os.link(src, dst)
+                    except OSError:
+                        shutil.copy2(src, dst)
                 art_id = f"input:{port_id}"
                 artifacts[art_id] = {
                     "id": art_id,
@@ -153,19 +175,36 @@ class TaskRunner:
 
     def _load_artifact_index(self, task_id: str) -> dict[str, dict[str, Any]]:
         p = self._artifact_index_path(task_id)
-        if not p.is_file():
-            return {}
         try:
-            return json.loads(p.read_text(encoding="utf-8"))
+            st = p.stat()
+            sig: tuple[int, int, int] | None = (st.st_ino, st.st_mtime_ns, st.st_size)
+        except OSError:
+            self._artifact_cache.pop(task_id, None)
+            return {}
+        cached = self._artifact_cache.get(task_id)
+        if cached is not None and cached[0] == sig:
+            return dict(cached[1])
+        try:
+            parsed = json.loads(p.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return {}
+        index = parsed if isinstance(parsed, dict) else {}
+        self._artifact_cache[task_id] = (sig, index)
+        return dict(index)
 
     def _persist_artifact_index(self, task_id: str, artifacts: dict[str, dict[str, Any]]) -> None:
         p = self._artifact_index_path(task_id)
         p.parent.mkdir(parents=True, exist_ok=True)
         existing = self._load_artifact_index(task_id)
         existing.update(artifacts)
-        p.write_text(json.dumps(existing, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp = p.with_name(f".{p.name}.{uuid.uuid4().hex}.tmp")
+        tmp.write_text(json.dumps(existing, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp, p)
+        try:
+            st = p.stat()
+            self._artifact_cache[task_id] = ((st.st_ino, st.st_mtime_ns, st.st_size), dict(existing))
+        except OSError:
+            self._artifact_cache.pop(task_id, None)
 
     def resolve_artifact_path(self, task_id: str, artifact_id: str) -> tuple[Path, dict[str, Any]]:
         index = self._load_artifact_index(task_id)
@@ -260,7 +299,7 @@ class TaskRunner:
         # Extract thumbnail immediately if an input video was uploaded
         video_art = artifacts.get("input:video")
         if video_art:
-            self._maybe_extract_cover(tid, Path(video_art["path"]))
+            await asyncio.to_thread(self._maybe_extract_cover, tid, Path(video_art["path"]))
             task = self.db.get_task(tid)
 
         self.append_log(tid, f"Task queued: {resolved_source_name}")
@@ -273,6 +312,8 @@ class TaskRunner:
         if existing is not None and not existing.done():
             return
         self._cancel_flags.discard(task_id)
+        self._cancel_events[task_id] = asyncio.Event()
+        self._wake_events[task_id] = asyncio.Event()
         loop = asyncio.get_running_loop()
         self._active_runs[task_id] = loop.create_task(self._execute_task(task_id))
 
@@ -286,7 +327,7 @@ class TaskRunner:
         task = self.db.get_task(task_id)
         if task["status"] in {"succeeded", "cancelled", "failed"}:
             return task
-        self._cancel_flags.add(task_id)
+        # Commit the version-checked transition before setting cancel flags so a 409 conflict cannot cancel the task.
         updated = self.db.update_task(
             task_id,
             status="cancelling",
@@ -294,10 +335,14 @@ class TaskRunner:
             expected_attempt=expected_attempt,
             expected_revision=expected_revision,
         )
+        self._cancel_flags.add(task_id)
+        cancel_event = self._cancel_events.get(task_id)
+        if cancel_event is not None:
+            cancel_event.set()
         self.append_log(task_id, "Cancellation requested by user.")
-        proc = self._active_procs.get(task_id)
-        if proc is not None and proc.returncode is None:
-            self._terminate_process_tree(proc)
+        for proc in list(self._active_procs.get(task_id) or ()):
+            if proc.returncode is None:
+                self._terminate_process_tree(proc)
 
         # If task was paused awaiting review (no runner running), transition directly to cancelled
         runner = self._active_runs.get(task_id)
@@ -343,6 +388,7 @@ class TaskRunner:
 
     def delete_task(self, task_id: str, *, expected_attempt: int | None = None) -> None:
         self.db.delete_task(task_id, expected_attempt=expected_attempt)
+        self._artifact_cache.pop(task_id, None)
         tdir = self.task_dir(task_id)
         if tdir.is_dir():
             shutil.rmtree(tdir, ignore_errors=True)
@@ -402,9 +448,10 @@ class TaskRunner:
     def _gather_node_inputs_for_detail(self, task_id: str, graph: dict[str, Any], node_id: str) -> dict[str, Any]:
         result: dict[str, Any] = {}
         artifacts = self._load_artifact_index(task_id)
-        for edge in graph.get("edges") or []:
-            if edge["target"]["nodeId"] != node_id:
-                continue
+        incoming = [edge for edge in (graph.get("edges") or []) if edge["target"]["nodeId"] == node_id]
+        upstream_ids = [edge["source"]["nodeId"] for edge in incoming if edge["source"]["nodeId"] != "$inputs"]
+        latest_outputs = self.db.get_latest_node_outputs(task_id, upstream_ids)
+        for edge in incoming:
             port_id = edge["target"]["portId"]
             src_nid = edge["source"]["nodeId"]
             src_port = edge["source"]["portId"]
@@ -413,9 +460,9 @@ class TaskRunner:
                 if art:
                     result[port_id] = {"$artifact": art["id"], "id": art["id"], "name": art["name"], "schemaId": art["schemaId"]}
             else:
-                revs = self.db.get_node_results(task_id, src_nid)
-                if revs and src_port in revs[-1]["outputs"]:
-                    result[port_id] = revs[-1]["outputs"][src_port]
+                outputs = latest_outputs.get(src_nid)
+                if outputs is not None and src_port in outputs:
+                    result[port_id] = outputs[src_port]
         return result
 
     def _validate_correction_patch(
@@ -493,9 +540,17 @@ class TaskRunner:
     def _assert_expected_revisions(
         self, task: dict[str, Any], task_id: str, node_id: str, body: dict[str, Any]
     ) -> None:
+        if task["status"] not in {"paused", "running"}:
+            raise AppError(409, "INVALID_STATE", "Task is no longer awaiting review.")
         if body.get("expectedAttempt") is not None and body["expectedAttempt"] != task["attempt"]:
             raise AppError(409, "CONFLICT", "Task attempt changed; reload before submitting.")
-        if body.get("expectedTaskRevision") is not None and body["expectedTaskRevision"] != task["revision"]:
+        # While parallel siblings are running, unrelated sibling step changes advance task.revision;
+        # attempt + awaiting_review status + outputRevision still guard this node's optimistic concurrency.
+        if (
+            task["status"] != "running"
+            and body.get("expectedTaskRevision") is not None
+            and body["expectedTaskRevision"] != task["revision"]
+        ):
             raise AppError(409, "CONFLICT", "Task state changed elsewhere; reload before submitting.")
         step = next((s for s in task["steps"] if s["id"] == node_id), None)
         if step is None:
@@ -509,16 +564,32 @@ class TaskRunner:
 
     def _complete_node_review_and_resume(self, task: dict[str, Any], node_id: str) -> dict[str, Any]:
         task_id = task["id"]
+        runner = self._active_runs.get(task_id)
+        if runner is not None and not runner.done():
+            # Active parallel scheduler owns task status; update only this step atomically and wake the loop.
+            self.db.update_step_fields(
+                task_id, node_id, status="completed", progress=1.0, message="Approved"
+            )
+            wake_event = self._wake_events.get(task_id)
+            if wake_event is not None:
+                wake_event.set()
+            updated = self.db.get_task(task_id)
+            self.events.publish("task.updated", {"taskId": task_id, "status": updated["status"]})
+            return updated
+
+        fresh = self.db.get_task(task_id)
+        if fresh["status"] not in {"paused", "running"}:
+            raise AppError(409, "INVALID_STATE", "Task is no longer awaiting review.")
         steps = [
             {**s, "status": "completed", "progress": 1.0, "message": "Approved"}
             if s["id"] == node_id
             else s
-            for s in task["steps"]
+            for s in fresh["steps"]
         ]
         all_done = all(s["status"] == "completed" for s in steps)
         still_paused = any(s["status"] == "awaiting_review" for s in steps)
         if all_done:
-            outputs = self._build_final_task_outputs(task_id, task["graphSnapshot"])
+            outputs = self._build_final_task_outputs(task_id, fresh["graphSnapshot"])
             updated = self.db.update_task(task_id, status="succeeded", steps=steps, outputs=outputs, message="Completed")
             self.append_log(task_id, "Task completed after review.")
         elif still_paused:
@@ -563,18 +634,20 @@ class TaskRunner:
         reused: list[str] = []
         dirty: list[str] = []
         source_revisions: dict[str, int] = {}
+        latest_revs = self.db.get_latest_node_revisions(task_id)
+        completed_steps = {s["id"] for s in source["steps"] if s["status"] == "completed"}
 
         for nid in topo:
             new_node = new_nodes[nid]
             old_node = old_nodes.get(nid)
-            revs = self.db.get_node_results(task_id, nid)
-            has_completed = bool(revs) and any(s["id"] == nid and s["status"] == "completed" for s in source["steps"])
+            latest_rev = latest_revs.get(nid)
+            has_completed = latest_rev is not None and nid in completed_steps
 
-            if nid in corrections and revs:
+            if nid in corrections and latest_rev is not None:
                 # Applying a correction directly onto `nid` updates `nid`'s output revision
                 # cleanly without recomputing `nid` itself; downstream nodes become dirty!
                 reused.append(nid)
-                source_revisions[nid] = revs[-1]["revision"]
+                source_revisions[nid] = latest_rev
                 # Mark all dependents downstream as dirty
                 for e in next_doc["edges"]:
                     if e["source"]["nodeId"] == nid:
@@ -600,7 +673,7 @@ class TaskRunner:
                 dirty.append(nid)
             else:
                 reused.append(nid)
-                source_revisions[nid] = revs[-1]["revision"]
+                source_revisions[nid] = latest_rev
 
         return {
             "reusedSteps": reused,
@@ -739,7 +812,11 @@ class TaskRunner:
             stderr=asyncio.subprocess.PIPE,
             start_new_session=(os.name == "posix"),
         )
-        self._active_procs[task_id] = proc
+        procs = self._active_procs.setdefault(task_id, set())
+        procs.add(proc)
+        cancel_event = self._cancel_events.setdefault(task_id, asyncio.Event())
+        if task_id in self._cancel_flags:
+            cancel_event.set()
         try:
             async def _read_stdout() -> None:
                 assert proc.stdout is not None
@@ -759,23 +836,48 @@ class TaskRunner:
                     self.append_log(task_id, f"[{node_id}] {text}")
 
             async def _watch_cancel() -> None:
-                while proc.returncode is None:
-                    if task_id in self._cancel_flags:
-                        self._terminate_process_tree(proc)
-                        raise TaskCancelledError("Cancelled while running stage.")
-                    await asyncio.sleep(0.15)
+                await cancel_event.wait()
+                if proc.returncode is None:
+                    self._terminate_process_tree(proc)
+                raise TaskCancelledError("Cancelled while running stage.")
 
             stdout_task = asyncio.create_task(_read_stdout())
             cancel_task = asyncio.create_task(_watch_cancel())
+            wait_task = asyncio.create_task(proc.wait())
             try:
-                await proc.wait()
+                done, _ = await asyncio.wait({wait_task, cancel_task}, return_when=asyncio.FIRST_COMPLETED)
+                if cancel_task in done and not wait_task.done():
+                    wait_task.cancel()
+                    try:
+                        await wait_task
+                    except asyncio.CancelledError:
+                        pass
+                    cancel_task.result()
+                else:
+                    await wait_task
+            except (TaskCancelledError, asyncio.CancelledError):
+                # Terminate the subprocess tree BEFORE draining/cancelling stdout so cancellation never hangs on EOF.
+                if proc.returncode is None:
+                    self._terminate_process_tree(proc)
+                    try:
+                        await asyncio.wait_for(proc.wait(), timeout=2.0)
+                    except asyncio.TimeoutError:
+                        proc.kill()
+                        await proc.wait()
+                stdout_task.cancel()
+                raise
             finally:
-                cancel_task.cancel()
+                for bg in (wait_task, cancel_task):
+                    if not bg.done():
+                        bg.cancel()
+                    try:
+                        await bg
+                    except (asyncio.CancelledError, TaskCancelledError):
+                        pass
                 try:
-                    await cancel_task
+                    await stdout_task
                 except (asyncio.CancelledError, TaskCancelledError):
                     pass
-                await stdout_task
 
             self._check_not_cancelled(task_id)
             if not result_path.is_file():
@@ -787,16 +889,10 @@ class TaskRunner:
             if not result.get("ok"):
                 raise AppError(502, result.get("code", "STAGE_FAILED"), result.get("message", "Stage failed."))
             return result
-        except TaskCancelledError:
-            self._terminate_process_tree(proc)
-            try:
-                await asyncio.wait_for(proc.wait(), timeout=2.0)
-            except asyncio.TimeoutError:
-                proc.kill()
-                await proc.wait()
-            raise
         finally:
-            self._active_procs.pop(task_id, None)
+            procs.discard(proc)
+            if not procs:
+                self._active_procs.pop(task_id, None)
 
     def _update_step_status(
         self,
@@ -807,35 +903,27 @@ class TaskRunner:
         progress: float | None = None,
         message: str | None = None,
         error: str | None = None,
-    ) -> dict[str, Any]:
-        task = self.db.get_task(task_id)
-        steps = [
-            {
-                **s,
-                "status": status,
-                "progress": progress if progress is not None else s.get("progress"),
-                "message": message if message is not None else s.get("message"),
-                "error": {"message": error} if error else None,
-            }
-            if s["id"] == node_id
-            else s
-            for s in task["steps"]
-        ]
-        updated = self.db.update_task(task_id, steps=steps, message=message or task.get("message"))
-        self.events.publish("task.updated", {"taskId": task_id, "status": updated["status"]})
-        return updated
+    ) -> None:
+        updated = self.db.update_step_fields(
+            task_id,
+            node_id,
+            status=status,
+            progress=progress if progress is not None else ...,
+            message=message if message is not None else ...,
+            error=error,
+        )
+        if updated is not None:
+            self.events.publish("task.updated", {"taskId": task_id, "status": updated[0]})
 
     def _update_step_progress(self, task_id: str, node_id: str, progress: float | None, message: str) -> None:
-        try:
-            task = self.db.get_task(task_id)
-        except AppError:
-            return
-        steps = [
-            {**s, "progress": progress, "message": message} if s["id"] == node_id else s
-            for s in task["steps"]
-        ]
-        self.db.update_task(task_id, steps=steps, message=message)
-        self.events.publish("task.updated", {"taskId": task_id, "status": task["status"]})
+        updated = self.db.update_step_fields(
+            task_id,
+            node_id,
+            progress=progress,
+            message=message,
+        )
+        if updated is not None:
+            self.events.publish("task.updated", {"taskId": task_id, "status": updated[0]})
 
     def _extract_cover_frame(self, video_path: Path, output_path: Path) -> None:
         ff, _ = self.resources.resolve_ffmpeg()
@@ -949,9 +1037,10 @@ class TaskRunner:
         artifacts = self._load_artifact_index(task_id)
         resolved: dict[str, str] = {}
 
-        for edge in graph.get("edges") or []:
-            if edge["target"]["nodeId"] != node_id:
-                continue
+        incoming = [edge for edge in (graph.get("edges") or []) if edge["target"]["nodeId"] == node_id]
+        upstream_ids = [edge["source"]["nodeId"] for edge in incoming if edge["source"]["nodeId"] != "$inputs"]
+        latest_by_node = self.db.get_latest_node_outputs(task_id, upstream_ids)
+        for edge in incoming:
             port_id = edge["target"]["portId"]
             src_nid = edge["source"]["nodeId"]
             src_port = edge["source"]["portId"]
@@ -961,10 +1050,9 @@ class TaskRunner:
                     resolved[port_id] = entry["path"]
                 continue
 
-            revs = self.db.get_node_results(task_id, src_nid)
-            if not revs:
+            latest_outputs = latest_by_node.get(src_nid)
+            if latest_outputs is None:
                 raise AppError(500, "MISSING_UPSTREAM", f"Missing upstream result from {src_nid}.")
-            latest_outputs = revs[-1]["outputs"]
             val = latest_outputs.get(src_port)
             if isinstance(val, dict) and "$artifact" in val:
                 entry = artifacts.get(val["$artifact"])
@@ -972,7 +1060,7 @@ class TaskRunner:
                     resolved[port_id] = entry["path"]
             elif val is not None:
                 json_file = node_dir / f"{port_id}.json"
-                json_file.write_text(json.dumps(val, ensure_ascii=False, indent=2), encoding="utf-8")
+                json_file.write_text(json.dumps(val, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
                 resolved[port_id] = str(json_file)
         return resolved
 
@@ -1144,9 +1232,9 @@ class TaskRunner:
                         source_path = Path(thumbnail["path"])
                         source_schema = str(thumbnail.get("schemaId") or "image/jpeg/v1")
                 if not cover_title:
-                    results = self.db.get_node_results(task_id, src_nid)
-                    if results:
-                        title = results[-1]["outputs"].get("metadata", {}).get("title")
+                    dl_outputs = self.db.get_latest_node_outputs(task_id, (src_nid,)).get(src_nid)
+                    if dl_outputs:
+                        title = dl_outputs.get("metadata", {}).get("title")
                         if title:
                             context.append(title)
             try:
@@ -1200,11 +1288,20 @@ class TaskRunner:
         mix_node = next((n for n in graph["nodes"] if n["type"] == "youdub.mix"), None)
         synth_node = next((n for n in graph["nodes"] if n["type"] == "youdub.synthesize"), None)
         artifact_index = self._load_artifact_index(task_id)
+        resolved_provider = dict(provider)
+        if operation in _GPU_OPERATIONS and resolved_provider.get("device") in (None, "", "auto"):
+            allow_mps = operation != "speech.transcribe/v1"
+            avail = [d["id"] for d in self.resources.detect_compute_devices() if d.get("available")]
+            chosen = next((d for d in avail if d.startswith("cuda:")), None)
+            if chosen is None and allow_mps and "mps" in avail:
+                chosen = "mps"
+            resolved_provider["device"] = chosen or "cpu"
+
         spec: dict[str, Any] = {
             "operation": operation,
             "workDir": str(work_dir),
             "config": cfg,
-            "provider": provider,
+            "provider": resolved_provider,
             "inputFiles": in_files,
             "hasDubbing": has_dubbing,
             "hasSubtitles": has_subtitles,
@@ -1221,7 +1318,10 @@ class TaskRunner:
             if adj_keys:
                 spec["mixAdjustedPaths"] = [artifact_index[k]["path"] for k in adj_keys]
 
-        async with self._gpu_lock:
+        if operation in _GPU_OPERATIONS:
+            async with self._gpu_lock:
+                result = await self._run_stage_subprocess(task_id, node_id, spec)
+        else:
             result = await self._run_stage_subprocess(task_id, node_id, spec)
 
         outputs = dict(result.get("outputs") or {})
@@ -1242,6 +1342,12 @@ class TaskRunner:
         return outputs
 
     async def _execute_task(self, task_id: str) -> None:
+        in_flight: dict[asyncio.Task[tuple[str, dict[str, Any]]], str] = {}
+        failed_nid: str | None = None
+        cancel_event = self._cancel_events.setdefault(task_id, asyncio.Event())
+        wake_event = self._wake_events.setdefault(task_id, asyncio.Event())
+        if task_id in self._cancel_flags:
+            cancel_event.set()
         try:
             task = self.db.update_task(task_id, status="running", message="Starting workflow...")
             self.events.publish("task.updated", {"taskId": task_id, "status": "running"})
@@ -1251,68 +1357,139 @@ class TaskRunner:
             node_types = self._node_types()
             _, _, topo = validate_workflow_document(graph, node_types, runtime_inputs)
 
-            for node_id in topo:
+            deps: dict[str, set[str]] = {nid: set() for nid in topo}
+            for edge in graph.get("edges") or []:
+                src_nid = (edge.get("source") or {}).get("nodeId")
+                tgt_nid = (edge.get("target") or {}).get("nodeId")
+                if src_nid and src_nid != "$inputs" and tgt_nid in deps:
+                    deps[tgt_nid].add(src_nid)
+
+            async def _run_node(nid: str) -> tuple[str, dict[str, Any]]:
                 self._check_not_cancelled(task_id)
-                current = self.db.get_task(task_id)
-                step = next(s for s in current["steps"] if s["id"] == node_id)
-                if step["status"] == "completed":
-                    continue
-                if step["status"] == "awaiting_review":
-                    self.db.update_task(task_id, status="paused", message="Awaiting human review")
-                    self.events.publish("task.updated", {"taskId": task_id, "status": "paused"})
-                    return
-
-                self._update_step_status(task_id, node_id, status="running", progress=None, message=f"Running {node_id}...")
-                self.append_log(task_id, f"Starting step: {node_id} ({node_map[node_id]['type']})")
-
-                node = node_map[node_id]
-                outputs = await self._execute_node(task_id, graph, node, runtime_inputs, node_types)
+                self._update_step_status(task_id, nid, status="running", progress=None, message=f"Running {nid}...")
+                self.append_log(task_id, f"Starting step: {nid} ({node_map[nid]['type']})")
+                outputs = await self._execute_node(task_id, graph, node_map[nid], runtime_inputs, node_types)
                 self._check_not_cancelled(task_id)
+                return nid, outputs
 
-                auto_continue = bool(node.get("autoContinue", True))
-                self.db.add_node_result(
-                    task_id,
-                    node_id,
-                    source="computed",
-                    outputs=outputs,
-                    approved=auto_continue,
-                )
+            while True:
+                self._check_not_cancelled(task_id)
+                # Refresh authoritative step statuses from SQLite so concurrent approvals unblock downstream steps.
+                current_steps = self.db.get_task(task_id)["steps"]
+                step_states: dict[str, str] = {s["id"]: s["status"] for s in current_steps}
+                active_nids = set(in_flight.values())
+                for nid in active_nids:
+                    step_states[nid] = "running"
 
-                if not auto_continue:
-                    self._update_step_status(
+                for nid in topo:
+                    if step_states.get(nid) == "pending" and all(step_states.get(dep) == "completed" for dep in deps[nid]):
+                        step_states[nid] = "running"
+                        t = asyncio.create_task(_run_node(nid))
+                        in_flight[t] = nid
+
+                if not in_flight:
+                    if any(status == "awaiting_review" for status in step_states.values()):
+                        self.db.update_task(task_id, status="paused", message="Awaiting human review")
+                        self.events.publish("task.updated", {"taskId": task_id, "status": "paused"})
+                        return
+                    break
+
+                wake_event.clear()
+                cancel_wait = asyncio.create_task(cancel_event.wait())
+                wake_wait = asyncio.create_task(wake_event.wait())
+                wait_set: set[asyncio.Task[Any]] = {*in_flight.keys(), cancel_wait, wake_wait}
+                try:
+                    done, _ = await asyncio.wait(wait_set, return_when=asyncio.FIRST_COMPLETED)
+                finally:
+                    for waiter in (cancel_wait, wake_wait):
+                        if not waiter.done():
+                            waiter.cancel()
+                        try:
+                            await waiter
+                        except asyncio.CancelledError:
+                            pass
+
+                if cancel_wait in done or task_id in self._cancel_flags:
+                    raise TaskCancelledError("Task cancelled by user.")
+
+                # Persist all succeeded nodes in this batch before propagating any sibling failure.
+                succeeded_nodes: list[tuple[str, dict[str, Any]]] = []
+                first_failure: tuple[str, BaseException] | None = None
+                for finished in done:
+                    if finished not in in_flight:
+                        continue
+                    nid = in_flight.pop(finished)
+                    try:
+                        _, outputs = finished.result()
+                    except BaseException as exc:
+                        if first_failure is None:
+                            first_failure = (nid, exc)
+                        continue
+                    succeeded_nodes.append((nid, outputs))
+
+                for nid, outputs in succeeded_nodes:
+                    self._check_not_cancelled(task_id)
+                    node = node_map[nid]
+                    auto_continue = bool(node.get("autoContinue", True))
+                    self.db.add_node_result(
                         task_id,
-                        node_id,
-                        status="awaiting_review",
-                        progress=1.0,
-                        message="Awaiting review",
+                        nid,
+                        source="computed",
+                        outputs=outputs,
+                        approved=auto_continue,
                     )
-                    self.db.update_task(task_id, status="paused", message="Awaiting human review")
-                    self.append_log(task_id, f"Paused at step '{node_id}' for human review.")
-                    self.events.publish("task.updated", {"taskId": task_id, "status": "paused"})
-                    return
+                    if not auto_continue:
+                        self._update_step_status(
+                            task_id,
+                            nid,
+                            status="awaiting_review",
+                            progress=1.0,
+                            message="Awaiting review",
+                        )
+                        self.append_log(task_id, f"Paused at step '{nid}' for human review.")
+                    else:
+                        self._update_step_status(task_id, nid, status="completed", progress=1.0, message="Done")
+                        self.append_log(task_id, f"Completed step: {nid}")
 
-                self._update_step_status(task_id, node_id, status="completed", progress=1.0, message="Done")
-                self.append_log(task_id, f"Completed step: {node_id}")
+                if first_failure is not None:
+                    failed_nid, exc = first_failure
+                    raise exc
 
             final_outputs = self._build_final_task_outputs(task_id, graph)
             self.db.update_task(task_id, status="succeeded", outputs=final_outputs, message="Completed")
             self.append_log(task_id, "Workflow finished successfully.")
             self.events.publish("task.updated", {"taskId": task_id, "status": "succeeded"})
         except TaskCancelledError:
+            for sibling in list(in_flight):
+                sibling.cancel()
+            if in_flight:
+                await asyncio.gather(*in_flight, return_exceptions=True)
             task = self.db.get_task(task_id)
             steps = [
-                {**s, "status": "cancelled" if s["status"] in {"running", "waiting", "pending"} else s["status"]}
+                {
+                    **s,
+                    "status": "cancelled"
+                    if s["status"] in {"running", "waiting", "pending", "awaiting_review"}
+                    else s["status"],
+                }
                 for s in task["steps"]
             ]
             self.db.update_task(task_id, status="cancelled", steps=steps, message="Cancelled")
             self.append_log(task_id, "Task cancelled.")
             self.events.publish("task.updated", {"taskId": task_id, "status": "cancelled"})
         except Exception as exc:
+            for sibling in list(in_flight):
+                sibling.cancel()
+            if in_flight:
+                await asyncio.gather(*in_flight, return_exceptions=True)
             err_msg = exc.message if isinstance(exc, AppError) else str(exc)
             err_code = exc.code if isinstance(exc, AppError) else "TASK_FAILED"
             task = self.db.get_task(task_id)
             steps = [
-                {**s, "status": "failed", "error": {"code": err_code, "message": err_msg}} if s["status"] in {"running", "waiting"} else s
+                {**s, "status": "failed", "error": {"code": err_code, "message": err_msg}}
+                if (failed_nid is not None and s["id"] == failed_nid)
+                or (failed_nid is None and s["status"] in {"running", "waiting"})
+                else ({**s, "status": "pending", "message": None, "progress": None} if s["status"] == "running" else s)
                 for s in task["steps"]
             ]
             self.db.update_task(
@@ -1326,4 +1503,6 @@ class TaskRunner:
             self.events.publish("task.updated", {"taskId": task_id, "status": "failed"})
         finally:
             self._cancel_flags.discard(task_id)
+            self._cancel_events.pop(task_id, None)
+            self._wake_events.pop(task_id, None)
             self._active_runs.pop(task_id, None)

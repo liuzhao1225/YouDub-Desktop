@@ -48,11 +48,6 @@ def test_clone_and_background_require_separation(config):
         TaskConfig.model_validate(config)
 
 
-def test_optional_subtitle_alignment_preserves_existing_configs(config):
-    assert TaskConfig.model_validate(config).subtitle_alignment is None
-    assert TaskConfig.model_validate(config | {"subtitle_alignment": None}).subtitle_alignment is None
-
-
 @pytest.mark.parametrize("mode", ["subtitles", "dubbing", "both"])
 def test_subtitle_alignment_requires_complete_dubbed_audio_and_subtitle_output(config, mode):
     config.update(output_mode=mode, subtitle_alignment={

@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, expect, it } from 'vitest'
 import type { SetupState } from '@/components/setup-screen'
 import { feedbackIssue, redactDiagnostics, setupIssue, setupReport } from './setup-diagnostics'

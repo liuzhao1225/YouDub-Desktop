@@ -67,7 +67,7 @@ function hasRepeatedCompactPhrase(text: string): boolean {
       let repeats = 1
       while (
         i + (repeats + 1) * unit <= compact.length &&
-        compact.slice(i + repeats * unit, i + (repeats + 1) * unit) === phrase
+        compact.startsWith(phrase, i + repeats * unit)
       ) {
         repeats += 1
       }

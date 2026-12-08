@@ -14,6 +14,7 @@ import stat
 import subprocess
 import sys
 import tarfile
+import threading
 import time
 import urllib.parse
 import zipfile
@@ -171,10 +172,14 @@ class ResourceManager:
         self._state = PreparationState()
         self._prep_task: asyncio.Task[None] | None = None
         self._pending_targets: list[str] = []
+        self._probe_lock = threading.RLock()
         self._ffmpeg_cache: tuple[str, tuple[str | None, str | None]] | None = None
         self._pkg_cache: tuple[str, dict[str, str | None]] | None = None
         self._venv_verify_cache: tuple[str, bool] | None = None
         self._device_cache: tuple[str, list[dict[str, Any]]] | None = None
+        self._hardware_plan_cache: dict[str, Any] | None = None
+        self._accel_status_cache: tuple[str | None, dict[str, Any]] | None = None
+        self._models_disk_cache: tuple[float, Path, int] | None = None
         self._yt_dlp_version_cache: tuple[str, str | None] | None = None
         self._yt_dlp_latest_cache: tuple[float, str | None] | None = None
         self._failed_hosts: dict[str, float] = {}
@@ -297,11 +302,15 @@ class ResourceManager:
         return {}
 
     def invalidate_probe_cache(self) -> None:
-        self._pkg_cache = None
-        self._venv_verify_cache = None
-        self._device_cache = None
-        self._ffmpeg_cache = None
-        self._yt_dlp_version_cache = None
+        with self._probe_lock:
+            self._pkg_cache = None
+            self._venv_verify_cache = None
+            self._device_cache = None
+            self._hardware_plan_cache = None
+            self._accel_status_cache = None
+            self._models_disk_cache = None
+            self._ffmpeg_cache = None
+            self._yt_dlp_version_cache = None
 
     def detect_compute_devices(self) -> list[dict[str, Any]]:
         """Probe available compute devices inside compute_python() rather than the server process."""
@@ -387,36 +396,48 @@ class ResourceManager:
         return False
 
     def compute_accelerator_status(self) -> dict[str, Any]:
-        py = self.compute_python()
-        plan = installation_plan(hardware())
-        installed = self._probe_python_env(py) if py else {}
-        torch_ver = installed.get("torch")
-        audio_ver = installed.get("torchaudio")
-        devices = self.detect_compute_devices()
-        selected = next((d for d in devices if d.get("available")), devices[-1])
-        failures = [d["unavailable_reason"] for d in devices if not d.get("available") and d.get("unavailable_reason")]
-        ready = bool(py) and self._torch_matches_plan(installed, plan, devices)
-        if not torch_ver:
-            detail = plan.get("detail") or f"Backend: {plan.get('backend', 'cpu')}"
-        elif not ready:
-            expected_label = str(plan.get("variant") or plan.get("backend") or "cpu").upper()
-            actual_ver = f"torch={torch_ver}, torchaudio={audio_ver or 'missing'}"
-            codec_info = f", torchcodec={installed.get('torchcodec')}" if installed.get("torchcodec") else ""
-            detail = (
-                f"检测到当前环境 ({actual_ver}{codec_info}) 与硬件方案不匹配"
-                f"（需要 {expected_label} {plan.get('version', '')}，当前仅 {selected['backend'].upper()}）；请点击安装以修复"
-            )
-        elif selected["backend"] == "cpu" and failures:
-            detail = "CPU：未启用 GPU 加速；" + "；".join(failures)
-        else:
-            detail = f"Backend: {selected['backend']}"
-        return {
-            "devices": devices,
-            "backend": selected["backend"],
-            "detail": detail,
-            "plan": plan,
-            "installed": ready,
-        }
+        with self._probe_lock:
+            py = self.compute_python()
+            if self._accel_status_cache is not None and self._accel_status_cache[0] == py:
+                return self._accel_status_cache[1]
+            if self._hardware_plan_cache is None:
+                self._hardware_plan_cache = installation_plan(hardware())
+            plan = self._hardware_plan_cache
+            installed = self._probe_python_env(py) if py else {}
+            torch_ver = installed.get("torch")
+            audio_ver = installed.get("torchaudio")
+            devices = self.detect_compute_devices()
+            selected = next((d for d in devices if d.get("available")), devices[-1])
+            failures = [d["unavailable_reason"] for d in devices if not d.get("available") and d.get("unavailable_reason")]
+            ready = bool(py) and self._torch_matches_plan(installed, plan, devices)
+            if not torch_ver:
+                detail = plan.get("detail") or f"Backend: {plan.get('backend', 'cpu')}"
+            elif not ready:
+                expected_label = str(plan.get("variant") or plan.get("backend") or "cpu").upper()
+                actual_ver = f"torch={torch_ver}, torchaudio={audio_ver or 'missing'}"
+                codec_info = f", torchcodec={installed.get('torchcodec')}" if installed.get("torchcodec") else ""
+                detail = (
+                    f"检测到当前环境 ({actual_ver}{codec_info}) 与硬件方案不匹配"
+                    f"（需要 {expected_label} {plan.get('version', '')}，当前仅 {selected['backend'].upper()}）；请点击安装以修复"
+                )
+            elif selected["backend"] == "cpu" and failures:
+                detail = "CPU：未启用 GPU 加速；" + "；".join(failures)
+            else:
+                detail = f"Backend: {selected['backend']}"
+            result = {
+                "devices": devices,
+                "backend": selected["backend"],
+                "detail": detail,
+                "plan": plan,
+                "installed": ready,
+            }
+            # Only cache when underlying probes succeeded (never pin transient probe timeouts/errors).
+            probe_failed = any(d.get("id") == "accelerator" and d.get("unavailable_reason") for d in devices)
+            pkg_ok = (not py) or _is_same_python_env(py) or (self._pkg_cache is not None and self._pkg_cache[0].startswith(f"{py}|"))
+            dev_ok = (not py) or (self._device_cache is not None and self._device_cache[0].startswith(f"{py}|"))
+            if not probe_failed and pkg_ok and dev_ok:
+                self._accel_status_cache = (py, result)
+            return result
 
     def _verify_executable(self, binary: str, args: list[str]) -> bool:
         try:
@@ -515,24 +536,24 @@ class ResourceManager:
             "https://pypi.tuna.tsinghua.edu.cn/pypi/yt-dlp/json",
         )
         latest: str | None = None
-        for url in urls:
-            try:
-                async with httpx.AsyncClient(
-                    proxy=proxy,
-                    follow_redirects=True,
-                    timeout=httpx.Timeout(4.0),
-                    trust_env=False,
-                    transport=self._transport,
-                ) as client:
+        async with httpx.AsyncClient(
+            proxy=proxy,
+            follow_redirects=True,
+            timeout=httpx.Timeout(4.0),
+            trust_env=False,
+            transport=self._transport,
+        ) as client:
+            for url in urls:
+                try:
                     resp = await client.get(url)
-                if resp.status_code == 200:
-                    data = resp.json()
-                    cand = data.get("info", {}).get("version") if isinstance(data, dict) else None
-                    if isinstance(cand, str) and cand.strip():
-                        latest = cand.strip()
-                        break
-            except Exception:
-                continue
+                    if resp.status_code == 200:
+                        data = resp.json()
+                        cand = data.get("info", {}).get("version") if isinstance(data, dict) else None
+                        if isinstance(cand, str) and cand.strip():
+                            latest = cand.strip()
+                            break
+                except Exception:
+                    continue
 
         if latest is not None:
             self._yt_dlp_latest_cache = (time.monotonic(), latest)
@@ -726,10 +747,13 @@ class ResourceManager:
     # Model directory & file resolution (reusing existing disk weights)
     # ------------------------------------------------------------------
 
+    def _model_entry(self, base_id: str) -> dict[str, Any] | None:
+        return next((m for m in self._models_manifest if m["id"] == base_id), None)
+
     def _model_spec(self, download_id: str) -> tuple[dict[str, Any], str, list[dict[str, Any]]]:
         """Resolve a model id ('whisper', 'whisper:small', 'voxcpm', 'demucs', 'qwen')."""
         base_id, _, variant = download_id.partition(":")
-        spec = next((m for m in self._models_manifest if m["id"] == base_id), None)
+        spec = self._model_entry(base_id)
         if spec is None:
             raise AppError(404, "RESOURCE_NOT_FOUND", f"Unknown model resource: {download_id}")
         variants = spec.get("variants")
@@ -742,7 +766,7 @@ class ResourceManager:
         return spec, str(spec.get("variant") or ""), spec.get("files", [])
 
     def model_dir(self, base_id: str) -> Path | None:
-        spec = next((m for m in self._models_manifest if m["id"] == base_id), None)
+        spec = self._model_entry(base_id)
         if spec is None:
             return None
         env_key = spec.get("env", "")
@@ -782,7 +806,7 @@ class ResourceManager:
         return all((root / f["path"]).is_file() and (root / f["path"]).stat().st_size > 0 for f in files)
 
     def installed_whisper_variants(self) -> list[str]:
-        spec = next((m for m in self._models_manifest if m["id"] == "whisper"), None)
+        spec = self._model_entry("whisper")
         if not spec or not isinstance(spec.get("variants"), dict):
             return []
         return [v for v in spec["variants"] if self.is_model_ready("whisper", v)]
@@ -799,8 +823,12 @@ class ResourceManager:
         total = 0
         for item in files:
             path = root / item["path"]
-            if path.is_file():
-                total += path.stat().st_size
+            try:
+                st = path.stat()
+                if stat.S_ISREG(st.st_mode):
+                    total += st.st_size
+            except OSError:
+                continue
         return total
 
     def total_models_disk_bytes(self) -> int:
@@ -808,12 +836,30 @@ class ResourceManager:
         if data is None:
             return 0
         models_root = data / "models"
+        now = time.monotonic()
+        cached = self._models_disk_cache
+        if cached is not None and cached[1] == models_root and (now - cached[0]) < 2.0:
+            return cached[2]
         if not models_root.is_dir():
+            self._models_disk_cache = (now, models_root, 0)
             return 0
         total = 0
-        for path in models_root.rglob("*"):
-            if path.is_file() and not path.name.endswith(".part"):
-                total += path.stat().st_size
+        stack = [str(models_root)]
+        while stack:
+            current = stack.pop()
+            try:
+                with os.scandir(current) as it:
+                    for entry in it:
+                        try:
+                            if entry.is_dir(follow_symlinks=False):
+                                stack.append(entry.path)
+                            elif entry.is_file(follow_symlinks=False) and not entry.name.endswith(".part"):
+                                total += entry.stat(follow_symlinks=False).st_size
+                        except OSError:
+                            continue
+            except OSError:
+                continue
+        self._models_disk_cache = (now, models_root, total)
         return total
 
     def _storage_summary(self) -> dict[str, Any]:
@@ -915,7 +961,9 @@ class ResourceManager:
         ]
 
     def _model_status_dict(self, base_id: str, variant: str | None = None) -> dict[str, Any]:
-        spec = next(m for m in self._models_manifest if m["id"] == base_id)
+        spec = self._model_entry(base_id)
+        if spec is None:
+            raise KeyError(base_id)
         chosen_variant = variant or str(spec.get("variant") or "")
         download_key = f"{base_id}:{chosen_variant}" if base_id == "whisper" else base_id
         _, _, files = self._model_spec(download_key)
@@ -961,7 +1009,7 @@ class ResourceManager:
         return result
 
     def _whisper_variants_payload(self) -> list[dict[str, Any]]:
-        spec = next(m for m in self._models_manifest if m["id"] == "whisper")
+        spec = self._model_entry("whisper") or {}
         variants = spec.get("variants") or {}
         installed = set(self.installed_whisper_variants())
         out: list[dict[str, Any]] = []
@@ -1137,7 +1185,7 @@ class ResourceManager:
                 "providerId": provider_id,
                 **({"model": chosen_model} if chosen_model else {}),
                 "resourceId": download_id if not weights_ready else base_id,
-                "name": next(m["name"] for m in self._models_manifest if m["id"] == base_id),
+                "name": (self._model_entry(base_id) or {})["name"],
                 "downloadId": download_id,
                 "ready": ready,
                 "automatic": True,
@@ -1783,10 +1831,15 @@ class ResourceManager:
             candidates = self._pypi_source_candidates(variant)
             probed_ok: list[tuple[str, str | None]] = []
             if len(candidates) > 1:
-                for index_url, wheels_url in candidates:
+                async def _check_candidate(index_url: str, wheels_url: str | None) -> bool:
                     idx_ok = await self._probe_http_source(f"{index_url.rstrip('/')}/packaging/")
-                    whl_ok = True if (not idx_ok or not wheels_url) else await self._probe_http_source(wheels_url)
-                    if idx_ok and whl_ok:
+                    if not idx_ok:
+                        return False
+                    return True if not wheels_url else await self._probe_http_source(wheels_url)
+
+                results = await asyncio.gather(*(_check_candidate(i, w) for i, w in candidates))
+                for (index_url, wheels_url), ok in zip(candidates, results, strict=True):
+                    if ok:
                         probed_ok.append((index_url, wheels_url))
                     elif state is not None:
                         _append_state_log(state, f"软件源连通性测试未通过，跳过：{index_url}")
@@ -1878,7 +1931,7 @@ class ResourceManager:
                 dest = target_dir / file_spec["path"]
                 if dest.is_file() and dest.stat().st_size > 0:
                     expected_sha = str(file_spec.get("sha256") or "")
-                    if not expected_sha or _sha256_file(dest) == expected_sha:
+                    if not expected_sha or await asyncio.to_thread(_sha256_file, dest) == expected_sha:
                         cumulative_done += dest.stat().st_size
                         state.received = cumulative_done
                         continue
@@ -1889,6 +1942,7 @@ class ResourceManager:
                     base_received=cumulative_done,
                 )
                 cumulative_done += dest.stat().st_size
+            self._models_disk_cache = None
             state.status = "ready"
             state.phase = None
             state.speed = 0.0
@@ -1953,11 +2007,14 @@ class ResourceManager:
 
                             last_tick = time.monotonic()
                             bytes_since_tick = 0
+                            stream_hash = hashlib.sha256() if (expected_sha and offset == 0) else None
                             with part_path.open(mode) as handle:
                                 async for chunk in resp.aiter_bytes(chunk_size=128 * 1024):
                                     if state.pause_requested:
                                         raise _DownloadPaused()
                                     handle.write(chunk)
+                                    if stream_hash is not None:
+                                        stream_hash.update(chunk)
                                     offset += len(chunk)
                                     bytes_since_tick += len(chunk)
                                     now = time.monotonic()
@@ -1973,13 +2030,18 @@ class ResourceManager:
                     if expected_sha:
                         state.phase = "verifying"
                         self._emit_updated(force=True)
-                        actual = _sha256_file(part_path)
+                        actual = (
+                            stream_hash.hexdigest()
+                            if stream_hash is not None
+                            else await asyncio.to_thread(_sha256_file, part_path)
+                        )
                         if actual != expected_sha:
                             part_path.unlink(missing_ok=True)
                             raise RuntimeError(
                                 f"SHA256 mismatch for {dest.name}: expected {expected_sha[:12]}, got {actual[:12]}"
                             )
                     os.replace(part_path, dest)
+                    self._models_disk_cache = None
                     return
                 except _DownloadPaused:
                     raise

@@ -103,13 +103,34 @@ export function TaskLog({
   useEffect(() => {
     if (!active) return
     if (activeEvents) {
-      return activeEvents.onTaskLog(taskId, (chunk) => {
+      // The first chunk renders at once; chunks arriving before the next frame are merged into a single update.
+      let buffered = ''
+      let frame: number | null = null
+      const flush = () => {
+        if (!buffered) return
+        const chunk = buffered
+        buffered = ''
         setLogState((prev) =>
           prev && prev.taskId === taskId
             ? { ...prev, text: prev.text + chunk }
             : { taskId, text: chunk, truncated: false, loadedFull: false, error: '' },
         )
+      }
+      const unsubscribe = activeEvents.onTaskLog(taskId, (chunk) => {
+        buffered += chunk
+        if (frame !== null) return
+        flush()
+        if (typeof requestAnimationFrame !== 'function') return
+        frame = requestAnimationFrame(() => {
+          frame = null
+          flush()
+        })
       })
+      return () => {
+        unsubscribe()
+        if (frame !== null) cancelAnimationFrame(frame)
+        flush()
+      }
     }
     const timer = window.setInterval(() => {
       void loadLog(loadedFull)

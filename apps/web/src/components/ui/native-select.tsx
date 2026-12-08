@@ -1,5 +1,5 @@
 import { useState, type ComponentProps, type ReactNode } from 'react'
-import { IconChevronDown } from '@tabler/icons-react'
+import { ChevronDown as IconChevronDown } from '@/lib/icons'
 import { Button, Checkbox, Menu } from './harness-primitives'
 import { childrenItems, layoutClasses } from './menu-options'
 import { cn } from '@/lib/utils'

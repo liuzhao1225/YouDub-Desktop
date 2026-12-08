@@ -4,7 +4,7 @@ import { NativeSelect } from '@/components/ui/native-select'
 import { type Bindings } from '../sdk'
 import { useObservableSource } from '../view-hooks'
 import type { StudioDraftStore } from '@/runtime/studio-draft'
-import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from 'react'
+import { Suspense, lazy, useCallback, useEffect, useId, useRef, useState, type ReactNode } from 'react'
 import { ArrowLeft, Copy, Download, GitBranch, Loader2, Pencil, Play, Plus, Redo2, Save, Search, FileInput, FileOutput, Trash2, Undo2, Upload, X } from '@/lib/icons'
 import { Link, text, type Diagnostic, type JsonObject, type NodeTypeDefinition, type RouteProps, type WorkflowDocument, type WorkflowDocumentRecord, type WorkflowDescription } from '../sdk'
 import { useI18n, useText } from '@/lib/i18n'
@@ -14,7 +14,7 @@ import { Page, PageHeader, pageLayoutStyles, useWindowHeader } from '@/component
 import { Input } from '@/components/ui/input'
 import { InlineAlert } from '@/components/inline-alert'
 import { Disclosure } from '@/components/ui/disclosure'
-import { WorkflowCanvas } from './workflow-canvas'
+const WorkflowCanvas = lazy(() => import('./workflow-canvas').then((m) => ({ default: m.WorkflowCanvas })))
 import { GraphPorts, NodeSettings } from './workflow-settings'
 import { INPUTS_ID, OUTPUTS_ID, blankWorkflow, copyWorkflowLabels, nodeDefinition, parseWorkflow, serializeWorkflowEdits, workflowDrafts, workflowViews, workflowTemplateTitle } from './workflow-utils'
 import { useUnsavedChanges } from './workflow-guard'
@@ -220,7 +220,9 @@ function Editor({ query, initial, types, nodeId, request, navigate, blockNavigat
         <div className="ml-auto flex gap-1">{initial.origin === 'user' && revision > 0 && <Button size="icon-sm" variant="ghost" aria-label={tx("workflows.save.as")} disabled={editingLocked} onClick={() => void save(true).catch(() => undefined)}><Copy /></Button>}<Button size="icon-sm" variant="ghost" disabled={editingLocked} aria-label={tx("workflows.export.workflow")} onClick={exportFile}><Download /></Button></div>
       </div>
       <div className="workflow-editor-layout flex-1">
-        <WorkflowCanvas document={document} types={types} selected={selected} disabled={editingLocked} fitOnLoad={fitOnLoad} addNodeRef={addAtCenter} onReady={() => { canvasViewed.current = true; const draft = workflowDrafts.get(initial.id); if (draft) draft.canvasViewed = true; workflowViews.set(initial.id, { revision, viewport: current.current.presentation.viewport, canvasViewed: true }) }} onSelect={(id) => { if (!runLock.current) { setSelected(id); setPanel(id === INPUTS_ID ? 'inputs' : id === OUTPUTS_ID ? 'outputs' : null) } }} onChange={change} onCheckpoint={() => { if (!runLock.current) { const nextUndo = [...history.current.undo.slice(-99), current.current]; history.current = { undo: nextUndo, redo: [] }; setUndo(nextUndo); setRedo([]) } }} onOpen={openNode} />
+        <Suspense fallback={null}>
+          <WorkflowCanvas document={document} types={types} selected={selected} disabled={editingLocked} fitOnLoad={fitOnLoad} addNodeRef={addAtCenter} onReady={() => { canvasViewed.current = true; const draft = workflowDrafts.get(initial.id); if (draft) draft.canvasViewed = true; workflowViews.set(initial.id, { revision, viewport: current.current.presentation.viewport, canvasViewed: true }) }} onSelect={(id) => { if (!runLock.current) { setSelected(id); setPanel(id === INPUTS_ID ? 'inputs' : id === OUTPUTS_ID ? 'outputs' : null) } }} onChange={change} onCheckpoint={() => { if (!runLock.current) { const nextUndo = [...history.current.undo.slice(-99), current.current]; history.current = { undo: nextUndo, redo: [] }; setUndo(nextUndo); setRedo([]) } }} onOpen={openNode} />
+        </Suspense>
         {(panel || active) && <aside id={panelId} className="workflow-inspector" onKeyDown={event => { if (panel && event.key === 'Escape' && !event.defaultPrevented && !editingLocked) { event.preventDefault(); event.stopPropagation(); closePanel() } }}>
           {active && !panel ? <NodeSettings useSlot={useSlot} document={document} node={active} types={types} readOnly={editingLocked} onChange={change} onClose={() => setSelected(undefined)} onOpen={() => openNode(active.id)} /> : <>
             <div className="flex items-center justify-between border-b border-border p-4"><h2 className="font-semibold">{panel === 'nodes' ? tx("workflows.nodes") : panel === 'run' ? tx("workflows.run.workflow") : panel === 'inputs' ? tx("workflow.canvas.inputs") : tx("workflow.canvas.outputs")}</h2><Button size="icon-sm" variant="ghost" disabled={editingLocked} aria-label={tx("workflows.close.panel")} onClick={closePanel}><X /></Button></div>

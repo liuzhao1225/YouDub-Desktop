@@ -47,35 +47,24 @@ it('keeps uninspected resource readiness explicit when the initial check fails',
   expect((screen.getByRole('textbox', { name: '诊断日志内容' }) as HTMLTextAreaElement).value).toContain('Python path unavailable')
 })
 
-it('renders yt-dlp update action with error feedback and Whisper model variants', async () => {
+it('downloads the recommended Whisper variant by default', async () => {
   const richInventory: ResourceInventory = {
     ...inventory,
-    ytDlp: { version: '2025.03.01', installed: true },
     whisperVariants: [
       { id: 'large-v3-turbo', downloadId: 'whisper:large-v3-turbo', recommended: true, status: 'pending', installed: false, received: 0, total: 1600 },
       { id: 'tiny', downloadId: 'whisper:tiny', recommended: false, status: 'ready', installed: true, received: 75000, total: 75000 },
     ],
   }
-  const request = vi.fn(async (path: string, init?: RequestInit) => {
+  const request = vi.fn(async (path: string) => {
     if (path === '/api/resources') return richInventory
-    if (path === '/api/resources/check') return inspection
-    if (path === '/api/resources/yt-dlp/update' && init?.method === 'POST') {
-      throw new Error('Network timeout updating yt-dlp')
-    }
-    if (path === '/api/resources/prepare' && init?.method === 'POST') return inspection
     return inspection
   })
 
   render(<LanguageProvider><SettingsResources title="资源" request={request as never} /></LanguageProvider>)
-  expect(await screen.findByText('yt-dlp 2025.03.01')).toBeInTheDocument()
-  expect(screen.queryByRole('heading', { name: 'Whisper 语音识别模型变体' })).not.toBeInTheDocument()
-  const variantSelect = screen.getByLabelText('Whisper 模型变体')
+  const variantSelect = await screen.findByLabelText('Whisper 模型变体')
   expect(variantSelect).toHaveTextContent('large-v3-turbo (推荐)')
 
   const user = userEvent.setup()
-  await user.click(screen.getByRole('button', { name: '更新 yt-dlp' }))
-  expect(await screen.findByRole('alert')).toHaveTextContent('Network timeout updating yt-dlp')
-
   await user.click(screen.getByRole('button', { name: '下载 Whisper' }))
   await waitFor(() =>
     expect(request).toHaveBeenCalledWith(
@@ -87,12 +76,9 @@ it('renders yt-dlp update action with error feedback and Whisper model variants'
     ),
   )
 
-  await user.click(variantSelect)
-  await user.click(await screen.findByRole('menuitem', { name: 'tiny · 可用' }))
-  expect(screen.getByRole('button', { name: '移除模型权重 Whisper tiny' })).toBeInTheDocument()
 })
 
-it('shows clickable 待更新 badge when newer yt-dlp is detected and distinguishes actual update vs already latest', async () => {
+it('shows a clickable 待更新 badge for newer yt-dlp and distinguishes updated, already-latest, and failed updates', async () => {
   const richInventory: ResourceInventory = {
     ...inventory,
     ytDlp: { version: '2026.10.26', installed: true },
@@ -112,6 +98,7 @@ it('shows clickable 待更新 badge when newer yt-dlp is detected and distinguis
     }
     if (path === '/api/resources/yt-dlp/update' && init?.method === 'POST') {
       postCount += 1
+      if (postCount === 3) throw new Error('Network timeout updating yt-dlp')
       if (postCount === 1) {
         return { ok: true, version: '2026.12.01', previousVersion: '2026.10.26', updated: true }
       }
@@ -135,9 +122,12 @@ it('shows clickable 待更新 badge when newer yt-dlp is detected and distinguis
   expect(quietUpdateBtn).toHaveTextContent('更新 yt-dlp')
   await user.click(quietUpdateBtn)
   expect(await screen.findByText('yt-dlp 已是最新版本 (2026.12.01)')).toBeInTheDocument()
+
+  await user.click(screen.getByRole('button', { name: '更新 yt-dlp' }))
+  expect(await screen.findByRole('alert')).toHaveTextContent('Network timeout updating yt-dlp')
 })
 
-it('supports preset batch prepare, active variant pause, 2-step delete, yt-dlp success notice, and hides noise disclosures', async () => {
+it('supports preset batch prepare, active variant pause, and 2-step delete, and hides noise disclosures', async () => {
   const richInventory: ResourceInventory = {
     version: '0.1.1',
     platform: 'darwin',
@@ -214,9 +204,6 @@ it('supports preset batch prepare, active variant pause, 2-step delete, yt-dlp s
   const request = vi.fn(async (path: string, init?: RequestInit) => {
     if (path === '/api/resources') return richInventory
     if (path === '/api/resources/check') return richInspection
-    if (path === '/api/resources/yt-dlp/update' && init?.method === 'POST') {
-      return { ok: true, version: '2026.11.20' }
-    }
     if (path === '/api/resources/prepare' && init?.method === 'POST') return richInspection
     if (path === '/api/resources/action' && init?.method === 'POST') return richInventory
     return richInspection
@@ -238,11 +225,6 @@ it('supports preset batch prepare, active variant pause, 2-step delete, yt-dlp s
   await user.click(screen.getByRole('button', { name: '配置翻译服务…' }))
   expect(onOpenSettings).toHaveBeenCalledWith('llm')
 
-  await user.click(screen.getByRole('button', { name: '存储与代理' }))
-  expect(onOpenSettings).toHaveBeenCalledWith('general')
-
-  await user.click(screen.getByRole('button', { name: '更新 yt-dlp' }))
-  expect(await screen.findByText('yt-dlp 已更新至 2026.11.20')).toBeInTheDocument()
 
   // Note: tiny Whisper variant is already ready, so subtitle workflow only needs ffmpeg!
   await user.click(screen.getByRole('button', { name: '一键准备字幕资源' }))
@@ -256,9 +238,7 @@ it('supports preset batch prepare, active variant pause, 2-step delete, yt-dlp s
     ),
   )
 
-  // Switch inline variant back and pause active large-v3-turbo Whisper download
-  await user.click(screen.getByLabelText('Whisper 模型变体'))
-  await user.click(await screen.findByRole('menuitem', { name: 'large-v3-turbo (推荐)' }))
+  // The recommended large-v3-turbo variant is active: pause its download
   const pauseButtons = screen.getAllByRole('button', { name: /暂停/ })
   await user.click(pauseButtons[pauseButtons.length - 1]!)
   await waitFor(() =>

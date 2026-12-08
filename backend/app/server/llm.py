@@ -229,6 +229,108 @@ def _extract_json_object(raw: str) -> dict[str, Any]:
     return parsed
 
 
+async def _complete_chat_with_client(
+    client: httpx.AsyncClient,
+    provider: LLMProviderConfig,
+    api_key: str,
+    *,
+    system: str,
+    messages: list[dict[str, str]],
+    chosen_model: str,
+    json_mode: bool = False,
+    max_tokens: int | None = None,
+) -> str:
+    if provider.protocol == "openai":
+        base = _normalize_openai_base(provider.base_url)
+        headers = {"Content-Type": "application/json"}
+        if api_key.strip():
+            headers["Authorization"] = f"Bearer {api_key.strip()}"
+        openai_messages = [{"role": "system", "content": system}, *messages] if system else list(messages)
+        body: dict[str, Any] = {
+            "model": chosen_model,
+            "messages": openai_messages,
+            "temperature": 0.2,
+        }
+        if max_tokens:
+            body["max_tokens"] = max_tokens
+        if json_mode:
+            body["response_format"] = {"type": "json_object"}
+        response = await client.post(f"{base}/chat/completions", headers=headers, json=body)
+        if response.status_code == 400 and json_mode:
+            body.pop("response_format", None)
+            response = await client.post(f"{base}/chat/completions", headers=headers, json=body)
+        if response.status_code >= 400:
+            raise AppError(502, "LLM_REQUEST_FAILED", _extract_error_message(response))
+        data = response.json()
+        try:
+            content = data["choices"][0]["message"]["content"]
+        except (KeyError, IndexError, TypeError) as exc:
+            raise AppError(502, "INVALID_PROVIDER_RESULT", "OpenAI-compatible response lacked message content.") from exc
+        return str(content)
+
+    if provider.protocol == "anthropic":
+        base = _normalize_anthropic_base(provider.base_url)
+        headers = {
+            "Content-Type": "application/json",
+            "x-api-key": api_key.strip(),
+            "anthropic-version": "2023-06-01",
+        }
+        body = {
+            "model": chosen_model,
+            "max_tokens": max_tokens or 2048,
+            "messages": messages,
+        }
+        if system:
+            body["system"] = system
+        response = await client.post(f"{base}/v1/messages", headers=headers, json=body)
+        if response.status_code >= 400:
+            raise AppError(502, "LLM_REQUEST_FAILED", _extract_error_message(response))
+        data = response.json()
+        blocks = data.get("content")
+        if not isinstance(blocks, list) or not blocks:
+            raise AppError(502, "INVALID_PROVIDER_RESULT", "Anthropic response contained no content blocks.")
+        text_parts = [str(block.get("text", "")) for block in blocks if isinstance(block, dict) and block.get("type") == "text"]
+        return "".join(text_parts)
+
+    if provider.protocol == "gemini":
+        base = _normalize_gemini_base(provider.base_url)
+        headers = {
+            "Content-Type": "application/json",
+            "x-goog-api-key": api_key.strip(),
+        }
+        contents = [
+            {
+                "role": "model" if msg["role"] == "assistant" else "user",
+                "parts": [{"text": msg["content"]}],
+            }
+            for msg in messages
+        ]
+        generation_config: dict[str, Any] = {"temperature": 0.2}
+        if max_tokens:
+            generation_config["maxOutputTokens"] = max_tokens
+        if json_mode:
+            generation_config["responseMimeType"] = "application/json"
+        body = {"contents": contents, "generationConfig": generation_config}
+        if system:
+            body["systemInstruction"] = {"parts": [{"text": system}]}
+        model_path = chosen_model.removeprefix("models/")
+        response = await client.post(
+            f"{base}/v1beta/models/{model_path}:generateContent",
+            headers=headers,
+            json=body,
+        )
+        if response.status_code >= 400:
+            raise AppError(502, "LLM_REQUEST_FAILED", _extract_error_message(response))
+        data = response.json()
+        try:
+            parts = data["candidates"][0]["content"]["parts"]
+            return "".join(str(part.get("text", "")) for part in parts if isinstance(part, dict))
+        except (KeyError, IndexError, TypeError) as exc:
+            raise AppError(502, "INVALID_PROVIDER_RESULT", "Gemini response contained no candidate text.") from exc
+
+    raise AppError(422, "UNSUPPORTED_PROTOCOL", f"Unsupported protocol: {provider.protocol}")
+
+
 async def complete_chat(
     provider: LLMProviderConfig,
     api_key: str,
@@ -241,6 +343,7 @@ async def complete_chat(
     proxy_url: str = "",
     timeout: float = _COMPLETION_TIMEOUT,
     transport: httpx.AsyncBaseTransport | None = None,
+    client: httpx.AsyncClient | None = None,
 ) -> str:
     """Execute one chat completion across OpenAI, Anthropic, or Gemini protocols."""
     chosen_model = (model or provider.default_model).strip()
@@ -250,96 +353,28 @@ async def complete_chat(
     if requires_key and not api_key.strip():
         raise AppError(422, "PROVIDER_NOT_CONFIGURED", f"API key is missing for provider {provider.name}.")
 
-    async with _build_client(provider.base_url, proxy_url=proxy_url, timeout=timeout, transport=transport) as client:
-        if provider.protocol == "openai":
-            base = _normalize_openai_base(provider.base_url)
-            headers = {"Content-Type": "application/json"}
-            if api_key.strip():
-                headers["Authorization"] = f"Bearer {api_key.strip()}"
-            openai_messages = [{"role": "system", "content": system}, *messages] if system else list(messages)
-            body: dict[str, Any] = {
-                "model": chosen_model,
-                "messages": openai_messages,
-                "temperature": 0.2,
-            }
-            if max_tokens:
-                body["max_tokens"] = max_tokens
-            if json_mode:
-                body["response_format"] = {"type": "json_object"}
-            response = await client.post(f"{base}/chat/completions", headers=headers, json=body)
-            if response.status_code == 400 and json_mode:
-                body.pop("response_format", None)
-                response = await client.post(f"{base}/chat/completions", headers=headers, json=body)
-            if response.status_code >= 400:
-                raise AppError(502, "LLM_REQUEST_FAILED", _extract_error_message(response))
-            data = response.json()
-            try:
-                content = data["choices"][0]["message"]["content"]
-            except (KeyError, IndexError, TypeError) as exc:
-                raise AppError(502, "INVALID_PROVIDER_RESULT", "OpenAI-compatible response lacked message content.") from exc
-            return str(content)
-
-        if provider.protocol == "anthropic":
-            base = _normalize_anthropic_base(provider.base_url)
-            headers = {
-                "Content-Type": "application/json",
-                "x-api-key": api_key.strip(),
-                "anthropic-version": "2023-06-01",
-            }
-            body = {
-                "model": chosen_model,
-                "max_tokens": max_tokens or 2048,
-                "messages": messages,
-            }
-            if system:
-                body["system"] = system
-            response = await client.post(f"{base}/v1/messages", headers=headers, json=body)
-            if response.status_code >= 400:
-                raise AppError(502, "LLM_REQUEST_FAILED", _extract_error_message(response))
-            data = response.json()
-            blocks = data.get("content")
-            if not isinstance(blocks, list) or not blocks:
-                raise AppError(502, "INVALID_PROVIDER_RESULT", "Anthropic response contained no content blocks.")
-            text_parts = [str(block.get("text", "")) for block in blocks if isinstance(block, dict) and block.get("type") == "text"]
-            return "".join(text_parts)
-
-        if provider.protocol == "gemini":
-            base = _normalize_gemini_base(provider.base_url)
-            headers = {
-                "Content-Type": "application/json",
-                "x-goog-api-key": api_key.strip(),
-            }
-            contents = [
-                {
-                    "role": "model" if msg["role"] == "assistant" else "user",
-                    "parts": [{"text": msg["content"]}],
-                }
-                for msg in messages
-            ]
-            generation_config: dict[str, Any] = {"temperature": 0.2}
-            if max_tokens:
-                generation_config["maxOutputTokens"] = max_tokens
-            if json_mode:
-                generation_config["responseMimeType"] = "application/json"
-            body = {"contents": contents, "generationConfig": generation_config}
-            if system:
-                body["systemInstruction"] = {"parts": [{"text": system}]}
-            model_path = chosen_model.removeprefix("models/")
-            response = await client.post(
-                f"{base}/v1beta/models/{model_path}:generateContent",
-                headers=headers,
-                json=body,
-            )
-            if response.status_code >= 400:
-                raise AppError(502, "LLM_REQUEST_FAILED", _extract_error_message(response))
-            data = response.json()
-            try:
-                parts = data["candidates"][0]["content"]["parts"]
-                return "".join(str(part.get("text", "")) for part in parts if isinstance(part, dict))
-            except (KeyError, IndexError, TypeError) as exc:
-                raise AppError(502, "INVALID_PROVIDER_RESULT", "Gemini response contained no candidate text.") from exc
-
-    raise AppError(422, "UNSUPPORTED_PROTOCOL", f"Unsupported protocol: {provider.protocol}")
+    if client is not None:
+        return await _complete_chat_with_client(
+            client,
+            provider,
+            api_key,
+            system=system,
+            messages=messages,
+            chosen_model=chosen_model,
+            json_mode=json_mode,
+            max_tokens=max_tokens,
+        )
+    async with _build_client(provider.base_url, proxy_url=proxy_url, timeout=timeout, transport=transport) as managed:
+        return await _complete_chat_with_client(
+            managed,
+            provider,
+            api_key,
+            system=system,
+            messages=messages,
+            chosen_model=chosen_model,
+            json_mode=json_mode,
+            max_tokens=max_tokens,
+        )
 
 
 async def discover_models(
@@ -487,80 +522,82 @@ async def translate_transcript(
     total = len(segments)
     max_history_messages = 60  # 30 prior sentence pairs kept in rolling context window
 
-    for index, segment in enumerate(segments, start=1):
-        if check_cancel is not None:
-            check_cancel()
-        seg_id = str(segment["id"])
-        src_text = str(segment["text"])
-        user_payload = json.dumps({effective_source: src_text}, ensure_ascii=False)
-        cp_file = checkpoint_dir / f"{index:06d}.json"
+    async with _build_client(provider.base_url, proxy_url=proxy_url, timeout=timeout, transport=transport) as client:
+        for index, segment in enumerate(segments, start=1):
+            if check_cancel is not None:
+                check_cancel()
+            seg_id = str(segment["id"])
+            src_text = str(segment["text"])
+            user_payload = json.dumps({effective_source: src_text}, ensure_ascii=False)
+            cp_file = checkpoint_dir / f"{index:06d}.json"
 
-        translated_text: str | None = None
-        if cp_file.is_file():
-            try:
-                cp = json.loads(cp_file.read_text(encoding="utf-8"))
-                if cp.get("segment_id") == seg_id and isinstance(cp.get("text"), str) and cp["text"].strip():
-                    translated_text = cp["text"]
-            except (OSError, ValueError):
-                translated_text = None
-
-        if translated_text is None:
-            last_error: Exception | None = None
-            for attempt in range(1, 4):
-                if check_cancel is not None:
-                    check_cancel()
+            translated_text: str | None = None
+            if cp_file.is_file():
                 try:
-                    window = history[-max_history_messages:]
-                    raw_reply = await complete_chat(
-                        provider,
-                        api_key,
-                        system=system_prompt,
-                        messages=[*window, {"role": "user", "content": user_payload}],
-                        model=chosen_model,
-                        json_mode=True,
-                        max_tokens=max_completion_tokens,
-                        timeout=timeout,
-                        proxy_url=proxy_url,
-                        transport=transport,
-                    )
-                    parsed = _extract_json_object(raw_reply)
-                    candidate = parsed.get(target_language)
-                    if candidate is None and len(parsed) == 1:
-                        candidate = next(iter(parsed.values()))
-                    if not isinstance(candidate, str) or not candidate.strip():
-                        raise ValueError(f"Missing translated string for {target_language!r}: {raw_reply[:200]}")
-                    translated_text = candidate.strip()
-                    break
-                except Exception as exc:
-                    last_error = exc
-                    if attempt < 3:
-                        await asyncio.sleep(0.25 * attempt)
+                    cp = json.loads(cp_file.read_text(encoding="utf-8"))
+                    if cp.get("segment_id") == seg_id and isinstance(cp.get("text"), str) and cp["text"].strip():
+                        translated_text = cp["text"]
+                except (OSError, ValueError):
+                    translated_text = None
+
             if translated_text is None:
-                detail = (
-                    f"{type(last_error).__name__}: {last_error}"
-                    if str(last_error)
-                    else type(last_error).__name__
+                last_error: Exception | None = None
+                for attempt in range(1, 4):
+                    if check_cancel is not None:
+                        check_cancel()
+                    try:
+                        window = history[-max_history_messages:]
+                        raw_reply = await complete_chat(
+                            provider,
+                            api_key,
+                            system=system_prompt,
+                            messages=[*window, {"role": "user", "content": user_payload}],
+                            model=chosen_model,
+                            json_mode=True,
+                            max_tokens=max_completion_tokens,
+                            timeout=timeout,
+                            proxy_url=proxy_url,
+                            transport=transport,
+                            client=client,
+                        )
+                        parsed = _extract_json_object(raw_reply)
+                        candidate = parsed.get(target_language)
+                        if candidate is None and len(parsed) == 1:
+                            candidate = next(iter(parsed.values()))
+                        if not isinstance(candidate, str) or not candidate.strip():
+                            raise ValueError(f"Missing translated string for {target_language!r}: {raw_reply[:200]}")
+                        translated_text = candidate.strip()
+                        break
+                    except Exception as exc:
+                        last_error = exc
+                        if attempt < 3:
+                            await asyncio.sleep(0.25 * attempt)
+                if translated_text is None:
+                    detail = (
+                        f"{type(last_error).__name__}: {last_error}"
+                        if str(last_error)
+                        else type(last_error).__name__
+                    )
+                    raise AppError(
+                        502,
+                        "TRANSLATION_FAILED",
+                        f"Failed translating segment {seg_id} after 3 attempts: {detail}",
+                    ) from last_error
+
+                cp_tmp = checkpoint_dir / f".{index:06d}.tmp"
+                cp_tmp.write_text(
+                    json.dumps({"segment_id": seg_id, "text": translated_text}, ensure_ascii=False),
+                    encoding="utf-8",
                 )
-                raise AppError(
-                    502,
-                    "TRANSLATION_FAILED",
-                    f"Failed translating segment {seg_id} after 3 attempts: {detail}",
-                ) from last_error
+                os.replace(cp_tmp, cp_file)
 
-            cp_tmp = checkpoint_dir / f".{index:06d}.tmp"
-            cp_tmp.write_text(
-                json.dumps({"segment_id": seg_id, "text": translated_text}, ensure_ascii=False),
-                encoding="utf-8",
-            )
-            os.replace(cp_tmp, cp_file)
-
-        history.append({"role": "user", "content": user_payload})
-        history.append({"role": "assistant", "content": json.dumps({target_language: translated_text}, ensure_ascii=False)})
-        translated_segments.append({"segment_id": seg_id, "text": translated_text})
-        if on_progress is not None:
-            on_progress(index / total, f"Translated {index}/{total}")
-        if on_log is not None:
-            on_log(f"[translate] ({index}/{total}) {seg_id}: {translated_text}")
+            history.append({"role": "user", "content": user_payload})
+            history.append({"role": "assistant", "content": json.dumps({target_language: translated_text}, ensure_ascii=False)})
+            translated_segments.append({"segment_id": seg_id, "text": translated_text})
+            if on_progress is not None:
+                on_progress(index / total, f"Translated {index}/{total}")
+            if on_log is not None:
+                on_log(f"[translate] ({index}/{total}) {seg_id}: {translated_text}")
 
     return {
         "source_language": effective_source,

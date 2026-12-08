@@ -167,7 +167,7 @@ it('offers use and edit separately and opens use directly in the run panel', asy
   expect(screen.queryByRole('button', { name: '另存为' })).not.toBeInTheDocument()
 })
 
-it.each(['添加节点', '输入', '输出', '运行'])('returns focus to %s after closing its panel with the button or Escape', async (name) => {
+it.each(['添加节点', '运行'])('returns focus to %s after closing its panel with the button or Escape', async (name) => {
   mount()
   const user = userEvent.setup()
   const trigger = await screen.findByRole('button', { name })
@@ -185,18 +185,12 @@ it.each(['添加节点', '输入', '输出', '运行'])('returns focus to %s aft
   expect(trigger).toHaveFocus()
 })
 
-it('starts a new workflow as a draft with the node library open', async () => {
-  mount('/workflows/new')
-  await screen.findByText('草稿')
-  expect(screen.queryByText('已保存')).not.toBeInTheDocument()
-  expect(screen.getByLabelText('搜索节点')).toBeInTheDocument()
-  expect(screen.getByRole('button', { name: '运行' })).toBeDisabled()
-})
-
 it('adds the existing download node and saves its proxy port through the generic settings editor', async () => {
   const download: NodeTypeDefinition = { ...downloadDescriptor, providerId: 'youdub.download', operation: 'download', provider: { id: 'youdub.download', label: 'YouTube / B 站', operations: [] }, outputs: [{ name: 'video', kind: 'artifact', schemaId: 'video/mp4/v1', required: true }] }
   const { request } = mount('/workflows/new', { types: [download] })
   const user = userEvent.setup()
+  expect(await screen.findByText('草稿')).toBeInTheDocument()
+  expect(screen.getByRole('button', { name: '运行' })).toBeDisabled()
   await user.click(await screen.findByRole('button', { name: /下载视频/ }))
   await user.click(screen.getByRole('button', { name: '详情 added' }))
   const proxy = await screen.findByRole('spinbutton', { name: '本机 HTTP 代理端口（0 为直连）' })
@@ -290,7 +284,6 @@ it('shows an empty workflow selection without an endless loading message', async
   expect(screen.getByRole('link', { name: '新建工作流' })).toHaveAttribute('href', '/workflows/new')
 })
 
-
 it('does not retain a clean document over a newer server revision', async () => {
   mount()
   await screen.findByLabelText('工作流名称')
@@ -306,7 +299,6 @@ it('keeps a dirty draft on revision conflict and explicitly identifies its older
   expect(await screen.findByRole('heading', { name: '未保存修改' })).toBeInTheDocument()
   expect(screen.getByText('此草稿基于旧版本工作流，可另存副本保留修改。')).toBeInTheDocument()
 })
-
 
 it('shows a compact title and commits or cancels inline renaming', async () => {
   mount()

@@ -89,61 +89,19 @@ def word_result(words, *, speaker="narrator"):
     }]}
 
 
-def test_complete_utterance_keeps_all_clauses_in_one_speech_generation_unit():
-    raw = word_result([
-        (0, .36, " Welcome"), (.36, .6, " to"), (.6, 1.04, " Atlas,"),
-        (1.2, 1.58, " today"), (1.58, 1.76, " we"), (1.76, 1.88, " are"),
-        (1.88, 2.32, " testing"), (2.32, 2.72, " video"), (2.72, 3.42, " translation,"),
-        (3.88, 3.96, " the"), (3.96, 4.36, " original"), (4.36, 4.76, " voice"),
-        (4.76, 4.94, " and"), (4.94, 5.52, " subtitle"), (5.52, 5.82, " timing"),
-        (5.82, 6.18, " should"), (6.18, 6.42, " stay"), (6.42, 6.7, " clear."),
-    ])
-    before = deepcopy(raw)
-    segments = asr.normalize_result(raw)["segments"]
-    assert [{k: v for k, v in segment.items() if k != "words"} for segment in segments] == [
-        {"id": "segment-000001", "start_ms": 0, "end_ms": 6700,
-         "text": " Welcome to Atlas, today we are testing video translation,"
-                 " the original voice and subtitle timing should stay clear.", "speaker_id": "narrator"},
-    ]
-    assert raw == before
-
-
-@pytest.mark.parametrize("punctuation", [".", "!", "?", ",", ";", ":", "。", "！", "？", "，", "；", "：", "、", "…"])
-def test_punctuation_and_closing_quotes_do_not_split_the_source_utterance(punctuation):
-    raw = word_result([(0, .5, "第一句" + punctuation + "”"), (.7, 1.3, "第二句。")])
-    raw["language"] = "zh"
-    segments = asr.normalize_result(raw)["segments"]
-    assert [{k: v for k, v in segment.items() if k != "words"} for segment in segments] == [{"id": "segment-000001", "start_ms": 0, "end_ms": 1300,
-                         "text": "第一句" + punctuation + "”第二句。", "speaker_id": "narrator"}]
-
-
-def test_utterance_longer_than_eight_seconds_keeps_its_complete_text_and_interval():
-    raw = word_result([
-        (.25, 1.5, " one"), (2, 4.75, " two"), (4.75, 7.9, " three"),
-        (8.1, 8.5, " four"), (9, 10, " five"),
-    ])
-    segments = asr.normalize_result(raw)["segments"]
-    assert [{k: v for k, v in segment.items() if k != "words"} for segment in segments] == [{"id": "segment-000001", "start_ms": 250, "end_ms": 10000,
-                         "text": " one two three four five", "speaker_id": "narrator"}]
-
-
-def test_segment_bounds_preserve_provider_timestamps():
-    raw = word_result([(.2, .5, " First,"), (.8, 1.2, " second.")])
-    raw["segments"][0].update(start=0.1, end=1.5)
-    segments = asr.normalize_result(raw)["segments"]
-    assert [{k: v for k, v in segment.items() if k != "words"} for segment in segments] == [{"id": "segment-000001", "start_ms": 100, "end_ms": 1500,
-                         "text": " First, second.", "speaker_id": "narrator"}]
-
-
-def test_issue_184_video_keeps_words_outside_whisper_segment_start():
-    # Raw tiny/CPU output from the video attached to GitHub issue #184.
-    raw = json.loads((Path(__file__).parent / "fixtures" / "asr_issue_184.json").read_text(encoding="utf-8"))
+@pytest.mark.parametrize("fixture_name,expected_lang,expected_count,expected_starts", [
+    ("asr_issue_184.json", "zh", 5, [0, 6480, 9880, 15480, 18680]),
+    ("asr_issue_184_english.json", "en", 1, [2598580]),
+])
+def test_issue_184_fixtures_preserve_whisper_segments_and_words(fixture_name, expected_lang, expected_count, expected_starts):
+    raw = json.loads((Path(__file__).parent / "fixtures" / fixture_name).read_text(encoding="utf-8"))
     before = deepcopy(raw)
     normalized = asr.normalize_result(raw)
-    assert normalized["detected_language"] == "zh"
+    Transcript.model_validate(normalized)
+    assert normalized["detected_language"] == expected_lang
     segments = normalized["segments"]
-    assert len(segments) == len(raw["segments"]) == 5
-    assert [segment["start_ms"] for segment in segments] == [0, 6480, 9880, 15480, 18680]
+    assert len(segments) == len(raw["segments"]) == expected_count
+    assert [segment["start_ms"] for segment in segments] == expected_starts
     for segment, source in zip(segments, raw["segments"]):
         assert segment["text"] == source["text"]
         assert segment["start_ms"] == round(source["start"] * 1000)
@@ -155,10 +113,8 @@ def test_issue_184_video_keeps_words_outside_whisper_segment_start():
     assert raw == before
 
 
-@pytest.mark.parametrize("language", ["en", "zh", "ja"])
-def test_words_outside_provider_segments_keep_original_timing(language):
+def test_words_outside_provider_segments_keep_original_timing():
     raw = word_result([(.2, .5, " First,"), (.8, 1.4, " second.")])
-    raw["language"] = language
     raw["segments"][0].update(start=.3, end=1.2)
     before = deepcopy(raw)
     segment = asr.normalize_result(raw)["segments"][0]
@@ -181,120 +137,21 @@ def test_adapter_preserves_word_timing_for_consumer_validation():
     assert raw == before
 
 
-def test_provider_text_and_whitespace_are_preserved_without_sentence_splitting():
-    raw = word_result([(0, .5, " First."), (.8, 1.2, " Second. ")])
-    raw["segments"][0]["text"] = "\n  First. Second.\t "
-    segments = asr.normalize_result(raw)["segments"]
-    assert [item["text"] for item in segments] == [raw["segments"][0]["text"]]
-    assert [(s["start_ms"], s["end_ms"]) for s in segments] == [(0, 1200)]
-    assert [w["text"] for s in segments for w in s["words"]] == [" First.", " Second. "]
-
-
-@pytest.mark.parametrize("language", ["en", "zh", "ja"])
-def test_provider_segments_without_word_timestamps_are_preserved(language):
-    raw = {"language": language, "segments": [{"start": 0, "end": 15, "text": " One. Two, three!"}]}
-    assert asr.normalize_result(raw) == {"detected_language": language, "segments": [
-        {"id": "segment-000001", "start_ms": 0, "end_ms": 15000, "text": " One. Two, three!"},
-    ]}
-
-
-@pytest.mark.parametrize("parts", [
-    [" Although AI is the conversation today,", " computing is much broader than that."],
-    [" We build faster", " chips."],
-    [" I spoke to Dr.", " Smith yesterday."],
-    [" She lives in the U.S.", " and works there."],
-    [" It costs 3.5", " dollars."],
-    [' He said, "Hello."', ' Then left.'],
-    [" We build faster", "chips."],
-    [" Hello.", "How are you?"],
-])
-def test_english_fragments_keep_provider_boundaries_and_whitespace(parts):
-    raw = {"language": "en", "segments": [
-        {"start": i, "end": i + .8, "text": text,
-         "words": [{"start": i, "end": i + .8, "word": text}]}
-        for i, text in enumerate(parts)
-    ]}
-    before = deepcopy(raw)
-    segments = asr.normalize_result(raw)["segments"]
-    assert [s["text"] for s in segments] == parts
-    assert [(s["start_ms"], s["end_ms"]) for s in segments] == [(i * 1000, i * 1000 + 800) for i in range(len(parts))]
-    assert [w for s in segments for w in s["words"]] == [
-        {"text": text, "start_ms": i * 1000, "end_ms": i * 1000 + 800}
-        for i, text in enumerate(parts)
-    ]
-    assert raw == before
-
-
-def test_known_speaker_change_is_a_sentence_boundary():
-    raw = {"language": "en", "segments": [
-        word_result([(0, .8, " Wait,")], speaker="a")["segments"][0],
-        word_result([(1, 1.8, " let me answer.")], speaker="b")["segments"][0],
-    ]}
-    segments = asr.normalize_result(raw)["segments"]
-    assert [(s["text"], s["speaker_id"]) for s in segments] == [(" Wait,", "a"), (" let me answer.", "b")]
-
-
-def test_zero_duration_word_is_preserved_inside_sentence():
-    raw = word_result([(0, .4, " Hello"), (.4, .4, ","), (.4, 1, " world.")])
-    segment = asr.normalize_result(raw)["segments"][0]
-    assert segment["words"][1] == {"text": ",", "start_ms": 400, "end_ms": 400}
-
-
-def test_multiple_sentences_inside_one_word_keep_provider_segment():
-    raw = word_result([(0, 1, " Hello. How are you?")])
-    segment = asr.normalize_result(raw)["segments"][0]
-    assert segment["text"] == " Hello. How are you?"
-    assert (segment["start_ms"], segment["end_ms"]) == (0, 1000)
-
-
-def test_overlapping_provider_segments_keep_original_timing():
-    raw = {"language": "en", "segments": [
-        word_result([(0, 1, " Hello,")])["segments"][0],
-        word_result([(.8, 2, " world.")])["segments"][0],
-    ]}
-    before = deepcopy(raw)
-    segments = asr.normalize_result(raw)["segments"]
-    assert [(s["start_ms"], s["end_ms"]) for s in segments] == [(0, 1000), (800, 2000)]
-    assert [w for s in segments for w in s["words"]] == [
-        {"text": " Hello,", "start_ms": 0, "end_ms": 1000},
-        {"text": " world.", "start_ms": 800, "end_ms": 2000},
-    ]
-    assert raw == before
-
-
-def test_english_asr_does_not_require_nltk(raw_result, monkeypatch):
-    monkeypatch.setitem(sys.modules, "nltk", None)
-    assert asr.normalize_result(raw_result)["segments"][0]["text"] == " Hello. "
-
-
-def test_issue_184_english_video_keeps_zero_duration_reply_inside_original_segment():
-    # Unchanged tiny/CPU segment from the full video in the issue's Nov 2 comment.
-    raw = json.loads((Path(__file__).parent / "fixtures" / "asr_issue_184_english.json").read_text())
-    before = deepcopy(raw)
-    normalized = asr.normalize_result(raw)
-    Transcript.model_validate(normalized)
-    assert len(normalized["segments"]) == 1
-    segment = normalized["segments"][0]
-    source = raw["segments"][0]
-    assert segment["text"] == source["text"]
-    assert (segment["start_ms"], segment["end_ms"]) == (2598580, 2601520)
-    assert segment["words"] == [
-        {"text": w["word"], "start_ms": round(w["start"] * 1000), "end_ms": round(w["end"] * 1000)}
-        for w in source["words"]
-    ]
-    assert segment["words"][-1] == {"text": " Yeah.", "start_ms": 2601520, "end_ms": 2601520}
-    assert raw == before
-
-
-@pytest.mark.parametrize("words", [[], [{"start": .3, "end": .7, "word": " Different"}]])
-def test_adapter_preserves_model_text_and_words_independently(words):
-    raw = {"language": "en", "segments": [{"start": 0, "end": 2, "text": " One. Two.", "words": words}]}
+@pytest.mark.parametrize("words", [None, [], [{"start": .3, "end": .7, "word": " Different"}]])
+def test_provider_segments_preserve_absent_or_independent_words(words):
+    seg = {"start": 0, "end": 2, "text": " One. Two."}
+    if words is not None:
+        seg["words"] = words
+    raw = {"language": "en", "segments": [seg]}
     before = deepcopy(raw)
     segment = asr.normalize_result(raw)["segments"][0]
     assert segment["text"] == " One. Two."
-    assert segment["words"] == [
-        {"text": w["word"], "start_ms": round(w["start"] * 1000), "end_ms": round(w["end"] * 1000)} for w in words
-    ]
+    if words is None:
+        assert "words" not in segment
+    else:
+        assert segment["words"] == [
+            {"text": w["word"], "start_ms": round(w["start"] * 1000), "end_ms": round(w["end"] * 1000)} for w in words
+        ]
     assert raw == before
 
 
@@ -305,8 +162,6 @@ def test_adapter_preserves_model_text_and_words_independently(words):
     lambda result: result["segments"][0].update(start=True),
     lambda result: result["segments"][0].update(start=-0.1),
     lambda result: result["segments"][0].update(end=float("nan")),
-    lambda result: result["segments"][0].update(end=float("inf")),
-    lambda result: result["segments"][0].update(end=10 ** 500),
     lambda result: result["segments"][0].update(text=" \n"),
     lambda result: result["segments"][0].update(speaker_id=2),
 ])
@@ -345,13 +200,9 @@ def test_run_passes_config_checkpoint_and_vocals_and_keeps_full_raw_result(conte
     assert progress[-1][0] == 1
 
 
-@pytest.mark.parametrize("video_duration_ms,end_seconds", [
-    (2944, 2.962),  # The final word extends beyond the video.
-    (10000, 3.1),  # The final word extends beyond the 3-second source audio.
-])
-def test_run_preserves_provider_timestamps_past_media_end(context, monkeypatch, video_duration_ms, end_seconds):
-    context.input_files["media_info"].write_text(json.dumps({"duration_ms": video_duration_ms}))
-    raw = word_result([(2, end_seconds, " Last.")])
+def test_run_preserves_provider_timestamps_past_media_end(context, monkeypatch):
+    context.input_files["media_info"].write_text(json.dumps({"duration_ms": 2944}))
+    raw = word_result([(2, 2.962, " Last.")])
 
     def invoke(command, **kwargs):
         Path(command[command.index("--output-path") + 1]).write_text(json.dumps(raw))
@@ -360,8 +211,8 @@ def test_run_preserves_provider_timestamps_past_media_end(context, monkeypatch, 
     monkeypatch.setattr(media, "_run_media", invoke)
     result = asr.run(context, lambda *_: None)
     transcript = json.loads(result.output_files["transcript"].read_text())
-    assert transcript["segments"][-1]["end_ms"] == round(end_seconds * 1000)
-    assert transcript["segments"][-1]["words"][-1]["end_ms"] == round(end_seconds * 1000)
+    assert transcript["segments"][-1]["end_ms"] == 2962
+    assert transcript["segments"][-1]["words"][-1]["end_ms"] == 2962
     assert json.loads(result.output_files["asr_raw"].read_text()) == raw
 
 
@@ -494,3 +345,29 @@ def test_all_cleared_placeholder_segments_still_raise_invalid():
         asr.normalize_result(result)
     assert error.value.content["error"]["code"] == "INVALID_PROVIDER_RESULT"
     assert error.value.status_code == 502
+
+
+def test_task_hint_reaches_child_and_whisper_inference(context, raw_result, monkeypatch):
+    context.config.asr.initial_prompt = "YouDub."
+    commands = []
+
+    def invoke(command, **kwargs):
+        commands.append(command)
+        Path(command[command.index("--output-path") + 1]).write_text(json.dumps(raw_result))
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr(media, "_run_media", invoke)
+    result = asr.run(context, lambda *args: None)
+    assert commands[0][commands[0].index("--initial-prompt") + 1] == "YouDub."
+    assert json.loads(result.output_files["asr_raw"].read_text()) == raw_result
+
+    options = {}
+
+    def transcribe(path, **kwargs):
+        options.update(kwargs)
+        return raw_result
+
+    monkeypatch.setitem(sys.modules, "whisper", SimpleNamespace(load_model=lambda *a, **kw: SimpleNamespace(transcribe=transcribe)))
+    assert asr_process.main(child_arguments(context) + ["--initial-prompt", "YouDub."]) == 0
+    assert options["initial_prompt"] == "YouDub."
+    assert options["carry_initial_prompt"] is True

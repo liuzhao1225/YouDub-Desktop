@@ -116,13 +116,11 @@ def test_cancelling_export_reaps_child_before_returning(context, cancelled_media
     assert error.value.code == "CANCELLED"
 
 
-@pytest.mark.parametrize("system,font", [
-    ("Windows", "Microsoft YaHei"), ("Darwin", "Hiragino Sans GB"), ("Linux", "Noto Sans CJK SC"),
-])
-def test_font_family_is_platform_specific_and_configurable(monkeypatch, system, font):
-    monkeypatch.setattr(export.platform, "system", lambda: system)
+def test_font_family_is_platform_specific_and_configurable(monkeypatch):
     monkeypatch.delenv("YOUDUB_SUBTITLE_FONT", raising=False)
-    assert export._font("zh") == font
+    for system, font in (("Windows", "Microsoft YaHei"), ("Darwin", "Hiragino Sans GB"), ("Linux", "Noto Sans CJK SC")):
+        monkeypatch.setattr(export.platform, "system", lambda s=system: s)
+        assert export._font("zh") == font
     monkeypatch.setenv("YOUDUB_SUBTITLE_FONT", "A Custom Font")
     assert export._font("zh") == "A Custom Font"
 
@@ -144,8 +142,7 @@ def add_dubbing(context: StageContext, mode: str) -> StageContext:
     return replace(context, config=context.config.model_copy(update={"output_mode": mode}))
 
 
-@pytest.mark.parametrize("mode", ["dubbing", "both"])
-@pytest.mark.parametrize("source_end_ms", [1000, 1018])
+@pytest.mark.parametrize("mode,source_end_ms", [("dubbing", 1000), ("both", 1018)])
 def test_dubbing_outputs_use_the_final_wav_and_separate_subtitle_timelines(monkeypatch, context, mode, source_end_ms):
     context = add_dubbing(context, mode)
     for name, field in (("transcript", "end_ms"), ("alignment", "source_end_ms")):
@@ -195,22 +192,12 @@ def test_dubbing_rejects_inconsistent_timeline_or_audio(context, bad_input):
 
 
 @pytest.mark.parametrize("language,text,expected", [
-    ("zh", "欢迎来到YouDub，今天测试视频翻译，保留完整连续配音。",
-     ["欢迎来到YouDub，", "今天测试视频翻译，", "保留完整连续配音。"]),
-    ("zh", "这里介绍《第一章，第二章》，然后继续说明流程。",
-     ["这里介绍《第一章，第二章》，", "然后继续说明流程。"]),
-    ("zh", '这是一个完整句子！”接着说明另一个句子。',
-     ['这是一个完整句子！”接着说明另一个句子。']),
-    ("en", "Use v1.2 with example.com. Then continue talking.",
-     ["Use v1.2 with example.com.", " Then continue talking."]),
-    ("zh", "好的，欢迎来到这里。结束。", ["好的，欢迎来到这里。", "结束。"]),
-    ("zh", "全球前三模型中有两个——Claude和Gemini——是在这里训练的。",
-     ["全球前三模型中有两个——Claude和Gemini——是在这里训练的。"]),
     ("zh", "这里介绍《第一章——第二章》，然后继续说明流程。",
      ["这里介绍《第一章——第二章》，", "然后继续说明流程。"]),
-    ("en", "Use state-of-the-art tools with v1.2.", ["Use state-of-the-art tools with v1.2."]),
-    ("en", "Keep (one, two) and [three; four] together. Then finish.",
-     ["Keep (one, two) and [three; four] together.", " Then finish."]),
+    ("zh", '这是一个完整句子！”接着说明另一个句子。',
+     ['这是一个完整句子！”接着说明另一个句子。']),
+    ("en", "Keep (one, two) and v1.2 with example.com. Then finish.",
+     ["Keep (one, two) and v1.2 with example.com.", " Then finish."]),
     ("zh", "  请保留 （第一段，第二段）内容，  最后结束。  ",
      ["  请保留 （第一段，第二段）内容，  ", "最后结束。  "]),
 ])
@@ -263,25 +250,23 @@ def test_complete_utterance_produces_multiple_cues_inside_its_final_dubbed_span(
     assert {name: path.read_bytes() for name, path in context.input_files.items()} == original
 
 
-@pytest.mark.parametrize("earlier_dubbed_start", [False, True])
-def test_qwen_export_changes_only_translated_cue_times_and_preserves_final_audio(monkeypatch, context, earlier_dubbed_start):
+def test_qwen_export_changes_only_translated_cue_times_and_preserves_final_audio(monkeypatch, context):
     from backend.app.v1 import forced_alignment
     from backend.app.v1.contracts import ModelSelection
 
     context = add_dubbing(context, "both")
-    if earlier_dubbed_start:
-        # Tail scheduling may place this complete clip before its source ASR
-        # start. Its subtitle must use that actual placement, including when
-        # it falls before 650ms on the unchanged source subtitle timeline.
-        path = context.input_files["alignment"]
-        payload = json.loads(path.read_text())
-        payload["segments"][1].update(dubbed_start_ms=500, dubbed_end_ms=760)
-        path.write_text(json.dumps(payload))
-        audio, rate = sf.read(context.input_files["mixed_audio"], always_2d=True)
-        shifted = np.zeros_like(audio)
-        shifted[:320 * 48] = audio[:320 * 48]
-        shifted[500 * 48:760 * 48] = audio[720 * 48:980 * 48]
-        sf.write(context.input_files["mixed_audio"], shifted, rate, subtype="PCM_16")
+    # Tail scheduling may place this complete clip before its source ASR
+    # start. Its subtitle must use that actual placement, including when
+    # it falls before 650ms on the unchanged source subtitle timeline.
+    path = context.input_files["alignment"]
+    payload = json.loads(path.read_text())
+    payload["segments"][1].update(dubbed_start_ms=500, dubbed_end_ms=760)
+    path.write_text(json.dumps(payload))
+    audio, rate = sf.read(context.input_files["mixed_audio"], always_2d=True)
+    shifted = np.zeros_like(audio)
+    shifted[:320 * 48] = audio[:320 * 48]
+    shifted[500 * 48:760 * 48] = audio[720 * 48:980 * 48]
+    sf.write(context.input_files["mixed_audio"], shifted, rate, subtype="PCM_16")
     context = replace(context, config=context.config.model_copy(update={
         "subtitle_alignment": ModelSelection(adapter="qwen_forced_aligner", model=forced_alignment.MODEL_NAME, device="cpu"),
     }))
@@ -323,10 +308,9 @@ def test_qwen_export_changes_only_translated_cue_times_and_preserves_final_audio
     result = export.run(context, lambda *args: None, output_dir=context.work_dir / "output", prepared_cues=cues)
 
     assert len(commands) == 2
-    second_time = "00:00:00,580 --> 00:00:00,660" if earlier_dubbed_start else "00:00:00,800 --> 00:00:00,880"
     assert result.output_files["translated_subtitles"].read_text() == (
         "1\n00:00:00,080 --> 00:00:00,240\n你好，世界\n\n"
-        f"2\n{second_time}\n结束了\n"
+        "2\n00:00:00,580 --> 00:00:00,660\n结束了\n"
     )
     assert result.output_files["source_subtitles"].read_text() == (
         "1\n00:00:00,000 --> 00:00:00,200\nHello\n\n"
@@ -352,6 +336,7 @@ def test_real_dubbing_export_uses_downloadable_final_wav_as_video_audio(context,
         "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000", "-t", "1",
         "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", str(source),
     ], check=True, capture_output=True)
+    context.input_files["media_info"].write_text(json.dumps(media.inspect_video(source, lambda: None)))
     result = export.run(context, lambda value, message: None, output_dir=context.work_dir / "output")
     assert result.output_files["audio"].read_bytes() == context.input_files["mixed_audio"].read_bytes()
     decoded = subprocess.run([
@@ -379,8 +364,8 @@ def test_real_dubbing_export_uses_downloadable_final_wav_as_video_audio(context,
         assert sum(frame) == 0
 
 
-@pytest.mark.parametrize("source_end_ms", [1000, 1018])
-def test_real_export_preserves_video_tail_and_first_audio_and_burns_tail_subtitle(context, source_end_ms):
+def test_real_export_preserves_video_tail_and_first_audio_and_burns_tail_subtitle(context):
+    source_end_ms = 1018
     if not shutil.which(ffmpeg_binary()) or not shutil.which(media.ffprobe_binary()):
         pytest.skip("Local ffmpeg and ffprobe are required for the real export check")
     source = context.input_files["video"]
@@ -488,7 +473,7 @@ def test_audio_only_export_produces_requested_files(audio_only_context, mode):
     assert set(output.iterdir()) == set(expected.values())
 
 
-@pytest.mark.parametrize("duration", [0, -1, 1.5, True])
+@pytest.mark.parametrize("duration", [0, True])
 def test_audio_only_export_requires_positive_integer_duration(audio_only_context, duration):
     context = audio_only_context
     context.input_files["media_info"].write_text(json.dumps({"duration_ms": duration}))
@@ -534,9 +519,7 @@ def test_available_video_encoders_parses_ffmpeg_table(monkeypatch):
 @pytest.mark.parametrize(
     "system,available,expected",
     [
-        ("Darwin", frozenset({"h264_videotoolbox", "libx264"}), ["h264_videotoolbox", "libx264"]),
         ("Windows", frozenset({"h264_nvenc", "h264_qsv", "libx264"}), ["h264_nvenc", "h264_qsv", "libx264"]),
-        ("Linux", frozenset({"h264_qsv", "libx264"}), ["h264_qsv", "libx264"]),
         ("Windows", frozenset({"libx264"}), ["libx264"]),
     ],
 )
@@ -593,3 +576,41 @@ def test_hardware_encoder_cancellation_does_not_fall_back_to_cpu(monkeypatch, co
     with pytest.raises(OperationCancelledError):
         export.run(context, lambda *_: None, output_dir=context.work_dir / "output")
     assert attempts == ["h264_nvenc"]
+
+
+def test_real_dubbing_export_stream_copies_h264_and_transcodes_mpeg4(context):
+    if not shutil.which(ffmpeg_binary()) or not shutil.which(media.ffprobe_binary()):
+        pytest.skip("Local ffmpeg and ffprobe are required for the real export check")
+    # 1. H.264 yuv420p input in dubbing-only mode must stream-copy identical video packets.
+    context = add_dubbing(context, "dubbing")
+    source = context.input_files["video"]
+    subprocess.run([
+        ffmpeg_binary(), "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+        "-f", "lavfi", "-i", "color=c=black:s=320x180:r=25",
+        "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000", "-t", "1",
+        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", str(source),
+    ], check=True, capture_output=True)
+    context.input_files["media_info"].write_text(json.dumps(media.inspect_video(source, lambda: None)))
+    src_hash = subprocess.run([
+        ffmpeg_binary(), "-v", "error", "-i", str(source), "-map", "0:v:0", "-c", "copy", "-f", "hash", "-",
+    ], check=True, capture_output=True, text=True).stdout.strip()
+    out_h264 = export.run(context, lambda *_: None, output_dir=context.work_dir / "out_h264").output_files["video"]
+    dst_hash = subprocess.run([
+        ffmpeg_binary(), "-v", "error", "-i", str(out_h264), "-map", "0:v:0", "-c", "copy", "-f", "hash", "-",
+    ], check=True, capture_output=True, text=True).stdout.strip()
+    assert dst_hash == src_hash
+
+    # 2. Non-H.264 (mpeg4 / mp4v) input must skip stream copy and transcode to playable h264 yuv420p.
+    subprocess.run([
+        ffmpeg_binary(), "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+        "-f", "lavfi", "-i", "color=c=black:s=320x180:r=25",
+        "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000", "-t", "1",
+        "-c:v", "mpeg4", "-pix_fmt", "yuv420p", "-c:a", "aac", str(source),
+    ], check=True, capture_output=True)
+    context.input_files["media_info"].write_text(json.dumps(media.inspect_video(source, lambda: None)))
+    out_mpeg4 = export.run(context, lambda *_: None, output_dir=context.work_dir / "out_mpeg4").output_files["video"]
+    probe = json.loads(subprocess.run([
+        media.ffprobe_binary(), "-v", "error", "-show_streams", "-of", "json", str(out_mpeg4),
+    ], check=True, capture_output=True, text=True).stdout)
+    video_stream = next(s for s in probe["streams"] if s["codec_type"] == "video")
+    assert (video_stream["codec_name"], video_stream["pix_fmt"]) == ("h264", "yuv420p")

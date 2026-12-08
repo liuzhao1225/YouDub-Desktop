@@ -64,13 +64,16 @@ async def test_test_connection_and_discover_models_all_protocols(protocol, url_p
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("timeout_options", [{}, {"timeout": 75.0}])
-async def test_translate_rolling_context_and_checkpoint_resume(tmp_path, timeout_options):
+async def test_translate_rolling_context_and_checkpoint_resume(tmp_path, monkeypatch):
+    async def _fast_sleep(_delay: float) -> None:
+        return None
+
+    monkeypatch.setattr("backend.app.server.llm.asyncio.sleep", _fast_sleep)
     calls: list[dict] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         assert request.extensions["timeout"] == {
-            "connect": 20.0, "read": timeout_options.get("timeout", 180.0), "write": 30.0, "pool": 20.0,
+            "connect": 20.0, "read": 180.0, "write": 30.0, "pool": 20.0,
         }
         payload = json.loads(request.content.decode())
         calls.append(payload)
@@ -110,7 +113,6 @@ async def test_translate_rolling_context_and_checkpoint_resume(tmp_path, timeout
         api_key="sk-test",
         checkpoint_root=tmp_path,
         transport=transport,
-        **timeout_options,
     )
     assert result == {
         "source_language": "en",

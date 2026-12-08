@@ -7,13 +7,17 @@ import sqlite3
 import threading
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Iterable, Iterator
 
 from ..paths import now_iso
 from .errors import AppError
 
 ACTIVE_TASK_STATUSES = ("queued", "running", "waiting", "cancelling")
 _ACTIVE_TASK_PLACEHOLDERS = ", ".join("?" for _ in ACTIVE_TASK_STATUSES)
+
+
+def _dumps(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS workflow_documents (
@@ -51,6 +55,7 @@ CREATE TABLE IF NOT EXISTS tasks (
 
 CREATE INDEX IF NOT EXISTS idx_tasks_created_at ON tasks(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status);
+CREATE INDEX IF NOT EXISTS idx_tasks_status_created_at ON tasks(status, created_at DESC);
 
 CREATE TABLE IF NOT EXISTS task_node_results (
     task_id TEXT NOT NULL,
@@ -113,6 +118,9 @@ class Database:
             conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("PRAGMA synchronous=NORMAL")
             conn.execute("PRAGMA foreign_keys=ON")
+            conn.execute("PRAGMA temp_store=MEMORY")
+            conn.execute("PRAGMA cache_size=-16000")
+            conn.execute("PRAGMA mmap_size=67108864")
             conn.executescript(SCHEMA_SQL)
             conn.commit()
             self._conn = conn
@@ -135,6 +143,11 @@ class Database:
         return self._conn
 
     @contextmanager
+    def _read(self) -> Iterator[sqlite3.Connection]:
+        with self._lock:
+            yield self._require_conn()
+
+    @contextmanager
     def transaction(self) -> Iterator[sqlite3.Connection]:
         with self._lock:
             conn = self._require_conn()
@@ -150,7 +163,7 @@ class Database:
     # ------------------------------------------------------------------
 
     def list_workflow_documents(self, *, limit: int = 100, offset: int = 0) -> dict[str, Any]:
-        with self.transaction() as conn:
+        with self._read() as conn:
             rows = conn.execute(
                 "SELECT id, revision, origin, document_json, created_at, updated_at "
                 "FROM workflow_documents ORDER BY CASE origin WHEN 'builtin' THEN 0 ELSE 1 END, updated_at DESC "
@@ -172,7 +185,7 @@ class Database:
         return {"items": items, "hasMore": has_more, "limit": limit, "offset": offset}
 
     def get_workflow_document(self, doc_id: str) -> dict[str, Any]:
-        with self.transaction() as conn:
+        with self._read() as conn:
             row = conn.execute(
                 "SELECT id, revision, origin, document_json, created_at, updated_at "
                 "FROM workflow_documents WHERE id = ?",
@@ -200,7 +213,7 @@ class Database:
         doc_id = str(document["id"])
         title = str(document.get("title") or "")
         now = now_iso()
-        serialized = json.dumps(document, ensure_ascii=False)
+        serialized = _dumps(document)
         with self.transaction() as conn:
             existing = conn.execute(
                 "SELECT revision, origin, created_at FROM workflow_documents WHERE id = ?",
@@ -246,8 +259,17 @@ class Database:
     def seed_builtin_template(self, document: dict[str, Any]) -> None:
         doc_id = str(document["id"])
         title = str(document.get("title") or "")
+        serialized = _dumps(document)
+        with self._read() as conn:
+            existing = conn.execute(
+                "SELECT origin, title, document_json FROM workflow_documents WHERE id = ?", (doc_id,)
+            ).fetchone()
+            if existing is not None and (
+                existing["origin"] != "builtin"
+                or (existing["title"] == title and existing["document_json"] == serialized)
+            ):
+                return
         now = now_iso()
-        serialized = json.dumps(document, ensure_ascii=False)
         with self.transaction() as conn:
             existing = conn.execute(
                 "SELECT origin FROM workflow_documents WHERE id = ?", (doc_id,)
@@ -295,41 +317,112 @@ class Database:
             return ["rerun", "delete"]
         return []
 
-    def _row_to_task(self, row: sqlite3.Row, *, include_detail: bool = True) -> dict[str, Any]:
-        task_id = row["id"]
-        status = row["status"]
-        base: dict[str, Any] = {
+    def _assemble_task(
+        self,
+        *,
+        task_id: str,
+        attempt: int,
+        revision: int,
+        status: str,
+        source_name: str,
+        created_at: str,
+        updated_at: str,
+        workflow_id: str,
+        workflow_version: str,
+        steps: list[dict[str, Any]],
+        outputs: list[dict[str, Any]],
+        message: str | None,
+        error: dict[str, Any] | None,
+        cover_path: str | None,
+        document_id: str | None,
+        document_revision: int | None,
+        document_title: str | None,
+        config: dict[str, Any] | None = None,
+        graph_snapshot: dict[str, Any] | None = None,
+        runtime_inputs: dict[str, Any] | None = None,
+        include_detail: bool = True,
+    ) -> dict[str, Any]:
+        result: dict[str, Any] = {
             "id": task_id,
-            "attempt": row["attempt"],
-            "revision": row["revision"],
+            "attempt": attempt,
+            "revision": revision,
             "status": status,
-            "sourceName": row["source_name"],
-            "createdAt": row["created_at"],
-            "updatedAt": row["updated_at"],
-            "workflowId": row["workflow_id"],
-            "workflowVersion": row["workflow_version"],
-            "steps": json.loads(row["steps_json"]),
-            "outputs": json.loads(row["outputs_json"]),
+            "sourceName": source_name,
+            "createdAt": created_at,
+            "updatedAt": updated_at,
+            "workflowId": workflow_id,
+            "workflowVersion": workflow_version,
+            "steps": steps,
+            "outputs": outputs,
             "allowedActions": self._allowed_actions(status),
-            "message": row["message"],
-            "error": json.loads(row["error_json"]) if row["error_json"] else None,
+            "message": message,
+            "error": error,
         }
-        if row["cover_path"]:
-            base["cover"] = {"url": f"/api/tasks/{task_id}/cover?v={row['revision']}"}
-        if row["document_id"]:
-            base["workflowSource"] = {
-                "documentId": row["document_id"],
-                "documentRevision": row["document_revision"],
-                "title": row["document_title"] or "",
+        if cover_path:
+            result["cover"] = {"url": f"/api/tasks/{task_id}/cover?v={revision}"}
+        if document_id:
+            result["workflowSource"] = {
+                "documentId": document_id,
+                "documentRevision": document_revision,
+                "title": document_title or "",
             }
         if include_detail:
-            base["config"] = json.loads(row["config_json"])
-            base["graphSnapshot"] = json.loads(row["graph_json"])
-            base["nodeRuntimeInputs"] = json.loads(row["runtime_inputs_json"])
-        return base
+            result["config"] = config if config is not None else {}
+            result["graphSnapshot"] = graph_snapshot if graph_snapshot is not None else {}
+            result["nodeRuntimeInputs"] = runtime_inputs if runtime_inputs is not None else {}
+        return result
+
+    def _row_to_task(self, row: sqlite3.Row, *, include_detail: bool = True) -> dict[str, Any]:
+        return self._assemble_task(
+            task_id=row["id"],
+            attempt=row["attempt"],
+            revision=row["revision"],
+            status=row["status"],
+            source_name=row["source_name"],
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+            workflow_id=row["workflow_id"],
+            workflow_version=row["workflow_version"],
+            steps=json.loads(row["steps_json"]),
+            outputs=json.loads(row["outputs_json"]),
+            message=row["message"],
+            error=json.loads(row["error_json"]) if row["error_json"] else None,
+            cover_path=row["cover_path"],
+            document_id=row["document_id"],
+            document_revision=row["document_revision"],
+            document_title=row["document_title"],
+            config=json.loads(row["config_json"]) if include_detail else None,
+            graph_snapshot=json.loads(row["graph_json"]) if include_detail else None,
+            runtime_inputs=json.loads(row["runtime_inputs_json"]) if include_detail else None,
+            include_detail=include_detail,
+        )
+
+    _TASK_SUMMARY_COLS = (
+        "id, attempt, revision, status, source_name, workflow_id, workflow_version, "
+        "document_id, document_revision, document_title, steps_json, outputs_json, "
+        "cover_path, message, error_json, created_at, updated_at"
+    )
 
     def create_task(self, task: dict[str, Any]) -> dict[str, Any]:
         now = task.get("createdAt") or now_iso()
+        task_id = task["id"]
+        attempt = task.get("attempt", 1)
+        revision = task.get("revision", 1)
+        status = task.get("status", "queued")
+        source_name = task["sourceName"]
+        workflow_id = task["workflowId"]
+        workflow_version = task["workflowVersion"]
+        document_id = task.get("documentId")
+        document_revision = task.get("documentRevision")
+        document_title = task.get("documentTitle")
+        config = task.get("config", {})
+        graph_snapshot = task["graphSnapshot"]
+        runtime_inputs = task.get("nodeRuntimeInputs", {})
+        steps = task.get("steps", [])
+        outputs = task.get("outputs", [])
+        cover_path = task.get("coverPath")
+        message = task.get("message")
+        error = task.get("error")
         with self.transaction() as conn:
             conn.execute(
                 "INSERT INTO tasks ("
@@ -339,33 +432,72 @@ class Database:
                 "created_at, updated_at"
                 ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
-                    task["id"],
-                    task.get("attempt", 1),
-                    task.get("revision", 1),
-                    task.get("status", "queued"),
-                    task["sourceName"],
-                    task["workflowId"],
-                    task["workflowVersion"],
-                    task.get("documentId"),
-                    task.get("documentRevision"),
-                    task.get("documentTitle"),
-                    json.dumps(task.get("config", {}), ensure_ascii=False),
-                    json.dumps(task["graphSnapshot"], ensure_ascii=False),
-                    json.dumps(task.get("nodeRuntimeInputs", {}), ensure_ascii=False),
-                    json.dumps(task.get("steps", []), ensure_ascii=False),
-                    json.dumps(task.get("outputs", []), ensure_ascii=False),
-                    task.get("coverPath"),
-                    task.get("message"),
-                    json.dumps(task["error"], ensure_ascii=False) if task.get("error") else None,
+                    task_id,
+                    attempt,
+                    revision,
+                    status,
+                    source_name,
+                    workflow_id,
+                    workflow_version,
+                    document_id,
+                    document_revision,
+                    document_title,
+                    _dumps(config),
+                    _dumps(graph_snapshot),
+                    _dumps(runtime_inputs),
+                    _dumps(steps),
+                    _dumps(outputs),
+                    cover_path,
+                    message,
+                    _dumps(error) if error else None,
                     now,
                     now,
                 ),
             )
-            row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task["id"],)).fetchone()
-        return self._row_to_task(row, include_detail=True)
+        return self._assemble_task(
+            task_id=task_id,
+            attempt=attempt,
+            revision=revision,
+            status=status,
+            source_name=source_name,
+            created_at=now,
+            updated_at=now,
+            workflow_id=workflow_id,
+            workflow_version=workflow_version,
+            steps=steps,
+            outputs=outputs,
+            message=message,
+            error=error or None,
+            cover_path=cover_path,
+            document_id=document_id,
+            document_revision=document_revision,
+            document_title=document_title,
+            config=config,
+            graph_snapshot=graph_snapshot,
+            runtime_inputs=runtime_inputs,
+        )
+
+    def task_exists(self, task_id: str) -> bool:
+        with self._read() as conn:
+            row = conn.execute("SELECT 1 FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        return row is not None
+
+    def get_task_cover_path(self, task_id: str) -> str | None:
+        with self._read() as conn:
+            row = conn.execute("SELECT cover_path FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        if row is None:
+            raise AppError(404, "TASK_NOT_FOUND", f"Task {task_id!r} does not exist.")
+        return row["cover_path"]
+
+    def get_task_outputs(self, task_id: str) -> list[dict[str, Any]]:
+        with self._read() as conn:
+            row = conn.execute("SELECT outputs_json FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        if row is None:
+            raise AppError(404, "TASK_NOT_FOUND", f"Task {task_id!r} does not exist.")
+        return json.loads(row["outputs_json"])
 
     def get_task(self, task_id: str) -> dict[str, Any]:
-        with self.transaction() as conn:
+        with self._read() as conn:
             row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
         if row is None:
             raise AppError(404, "TASK_NOT_FOUND", f"Task {task_id!r} does not exist.")
@@ -384,14 +516,53 @@ class Database:
             where = "WHERE status = ?"
             params.append(status)
         params.extend([limit + 1, offset])
-        with self.transaction() as conn:
+        with self._read() as conn:
             rows = conn.execute(
-                f"SELECT * FROM tasks {where} ORDER BY created_at DESC LIMIT ? OFFSET ?",
+                f"SELECT {self._TASK_SUMMARY_COLS} FROM tasks {where} ORDER BY created_at DESC LIMIT ? OFFSET ?",
                 params,
             ).fetchall()
         has_more = len(rows) > limit
         items = [self._row_to_task(row, include_detail=False) for row in rows[:limit]]
         return {"items": items, "hasMore": has_more, "limit": limit, "offset": offset}
+
+    def update_step_fields(
+        self,
+        task_id: str,
+        node_id: str,
+        *,
+        status: str | None = None,
+        progress: float | None = ...,  # type: ignore[assignment]
+        message: str | None = ...,  # type: ignore[assignment]
+        error: str | None = ...,  # type: ignore[assignment]
+    ) -> tuple[str, int] | None:
+        """Fast path for updating one step's progress/status without reading or parsing graph/config JSON."""
+        now = now_iso()
+        with self.transaction() as conn:
+            row = conn.execute(
+                "SELECT revision, status, steps_json, message FROM tasks WHERE id = ?",
+                (task_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            steps = json.loads(row["steps_json"])
+            for step in steps:
+                if step["id"] == node_id:
+                    if status is not None:
+                        step["status"] = status
+                    if progress is not ...:
+                        step["progress"] = progress
+                    if message is not ...:
+                        step["message"] = message
+                    if error is not ...:
+                        step["error"] = {"message": error} if error else None
+                    break
+            next_revision = int(row["revision"]) + (1 if status is not ... else 0)
+            next_message = row["message"] if (message is ... or not message) else message
+            conn.execute(
+                "UPDATE tasks SET revision = ?, steps_json = ?, message = ?, updated_at = ? WHERE id = ?",
+                (next_revision, _dumps(steps), next_message, now, task_id),
+            )
+            return str(row["status"]), next_revision
 
     def update_task(
         self,
@@ -417,30 +588,60 @@ class Database:
                 raise AppError(409, "CONFLICT", "Task attempt does not match.")
             if expected_revision is not None and row["revision"] != expected_revision:
                 raise AppError(409, "CONFLICT", "Task revision does not match.")
+            next_attempt = attempt if attempt is not None else row["attempt"]
             next_revision = int(row["revision"]) + 1
+            next_status = status if status is not None else row["status"]
+            next_source_name = source_name if source_name is not None else row["source_name"]
+            next_steps_json = _dumps(steps) if steps is not None else row["steps_json"]
+            next_outputs_json = _dumps(outputs) if outputs is not None else row["outputs_json"]
+            next_cover_path = cover_path if cover_path is not None else row["cover_path"]
+            next_message = row["message"] if message is ... else message
+            next_error_json = (
+                row["error_json"]
+                if error is ...
+                else (_dumps(error) if error is not None else None)
+            )
             conn.execute(
                 "UPDATE tasks SET "
                 "attempt = ?, revision = ?, status = ?, source_name = ?, steps_json = ?, outputs_json = ?, "
                 "cover_path = ?, message = ?, error_json = ?, updated_at = ? "
                 "WHERE id = ?",
                 (
-                    attempt if attempt is not None else row["attempt"],
+                    next_attempt,
                     next_revision,
-                    status if status is not None else row["status"],
-                    source_name if source_name is not None else row["source_name"],
-                    json.dumps(steps, ensure_ascii=False) if steps is not None else row["steps_json"],
-                    json.dumps(outputs, ensure_ascii=False) if outputs is not None else row["outputs_json"],
-                    cover_path if cover_path is not None else row["cover_path"],
-                    row["message"] if message is ... else message,
-                    row["error_json"]
-                    if error is ...
-                    else (json.dumps(error, ensure_ascii=False) if error is not None else None),
+                    next_status,
+                    next_source_name,
+                    next_steps_json,
+                    next_outputs_json,
+                    next_cover_path,
+                    next_message,
+                    next_error_json,
                     now,
                     task_id,
                 ),
             )
-            updated = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
-        return self._row_to_task(updated, include_detail=True)
+        return self._assemble_task(
+            task_id=task_id,
+            attempt=next_attempt,
+            revision=next_revision,
+            status=next_status,
+            source_name=next_source_name,
+            created_at=row["created_at"],
+            updated_at=now,
+            workflow_id=row["workflow_id"],
+            workflow_version=row["workflow_version"],
+            steps=steps if steps is not None else json.loads(row["steps_json"]),
+            outputs=outputs if outputs is not None else json.loads(row["outputs_json"]),
+            message=next_message,
+            error=(json.loads(row["error_json"]) if row["error_json"] else None) if error is ... else error,
+            cover_path=next_cover_path,
+            document_id=row["document_id"],
+            document_revision=row["document_revision"],
+            document_title=row["document_title"],
+            config=json.loads(row["config_json"]),
+            graph_snapshot=json.loads(row["graph_json"]),
+            runtime_inputs=json.loads(row["runtime_inputs_json"]),
+        )
 
     def delete_task(self, task_id: str, *, expected_attempt: int | None = None) -> None:
         with self.transaction() as conn:
@@ -465,7 +666,7 @@ class Database:
         approved: bool = False,
     ) -> dict[str, Any]:
         now = now_iso()
-        serialized = json.dumps(outputs, ensure_ascii=False)
+        serialized = _dumps(outputs)
         with self.transaction() as conn:
             max_row = conn.execute(
                 "SELECT COALESCE(MAX(revision), 0) AS max_rev FROM task_node_results "
@@ -527,7 +728,7 @@ class Database:
                 )
 
     def get_node_results(self, task_id: str, node_id: str) -> list[dict[str, Any]]:
-        with self.transaction() as conn:
+        with self._read() as conn:
             rows = conn.execute(
                 "SELECT revision, parent_revision, source, action_id, outputs_json, approved, created_at "
                 "FROM task_node_results WHERE task_id = ? AND node_id = ? ORDER BY revision ASC",
@@ -546,8 +747,34 @@ class Database:
             for row in rows
         ]
 
+    def get_latest_node_revisions(self, task_id: str) -> dict[str, int]:
+        with self._read() as conn:
+            rows = conn.execute(
+                "SELECT node_id, MAX(revision) AS max_rev FROM task_node_results "
+                "WHERE task_id = ? GROUP BY node_id",
+                (task_id,),
+            ).fetchall()
+        return {str(row["node_id"]): int(row["max_rev"]) for row in rows}
+
+    def get_latest_node_outputs(self, task_id: str, node_ids: Iterable[str]) -> dict[str, dict[str, Any]]:
+        unique_ids = list(dict.fromkeys(node_ids))
+        if not unique_ids:
+            return {}
+        placeholders = ", ".join("?" for _ in unique_ids)
+        with self._read() as conn:
+            rows = conn.execute(
+                "SELECT r.node_id, r.outputs_json "
+                "FROM task_node_results r "
+                "INNER JOIN ("
+                f"  SELECT node_id, MAX(revision) AS max_rev FROM task_node_results "
+                f"  WHERE task_id = ? AND node_id IN ({placeholders}) GROUP BY node_id"
+                ") latest ON r.task_id = ? AND r.node_id = latest.node_id AND r.revision = latest.max_rev",
+                (task_id, *unique_ids, task_id),
+            ).fetchall()
+        return {str(row["node_id"]): json.loads(row["outputs_json"]) for row in rows}
+
     def get_action(self, task_id: str, action_id: str) -> dict[str, Any] | None:
-        with self.transaction() as conn:
+        with self._read() as conn:
             row = conn.execute(
                 "SELECT action_id, task_id, node_id, created_at FROM task_actions "
                 "WHERE task_id = ? AND action_id = ?",
@@ -576,8 +803,8 @@ class Database:
                     "error_json = ?, updated_at = ? WHERE id = ?",
                     (
                         int(row["revision"]) + 1,
-                        json.dumps(steps, ensure_ascii=False),
-                        json.dumps({"code": "INTERRUPTED", "message": "Interrupted by application restart; click Continue to resume."}),
+                        _dumps(steps),
+                        _dumps({"code": "INTERRUPTED", "message": "Interrupted by application restart; click Continue to resume."}),
                         now,
                         row["id"],
                     ),

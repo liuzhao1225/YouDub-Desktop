@@ -1,5 +1,6 @@
+// @vitest-environment node
 import { afterEach, expect, it, vi } from 'vitest'
-import { ResourcesController, WorkflowResourceChecks, changesResources } from './workflow-resources'
+import { ResourcesController, WorkflowResourceChecks, changesResources, resourceKey } from './workflow-resources'
 import type { WorkflowDocument } from '../contracts'
 import type { ResourceInventory, ResourcePreparation } from '@/runtime/setup-contracts'
 
@@ -97,6 +98,20 @@ it('invalidates resource changes while leaving language settings and task mutati
   expect(changesResources('/api/resources/check', 'POST', '{}')).toBe(false)
   expect(changesResources('/api/resources/prepare', 'POST', '{}')).toBe(true)
   expect(changesResources('/api/tasks', 'POST', new FormData())).toBe(false)
+  expect(changesResources('/api/image/providers/volcengine', 'PUT')).toBe(true)
+  expect(changesResources('/api/llm/providers/openai-1', 'DELETE')).toBe(true)
+})
+
+it('keys resource checks by requirement: input image schemas collapse, video differs, and alignment follows its target language', () => {
+  const withInput = (schemaId: string, acceptedMimeTypes: string[]) => ({ ...document(), inputs: [{ id: 'source', label: '来源', kind: 'artifact' as const, required: true, schemaId, acceptedMimeTypes }] })
+  const generic = withInput('file/v1', ['*/*'])
+  const image = withInput('image/file/v1', ['image/*'])
+  const png = withInput('image/png/v1', ['image/*'])
+  const video = withInput('video/mp4/v1', ['video/*'])
+  expect(resourceKey(image)).toBe(resourceKey(png))
+  expect(resourceKey(video)).toBe(resourceKey(generic))
+  const align = (targetLanguage: string): WorkflowDocument => ({ ...document(), nodes: [{ id: 'align', type: 'youdub.align', typeVersion: '1', provider: { id: 'qwen_forced_aligner' }, config: { targetLanguage }, autoContinue: true }] })
+  expect(resourceKey(align('ja'))).not.toBe(resourceKey(align('zh')))
 })
 
 it('checks selections on mount without preparing, prepares only the selected resource and stops reads on disposal', async () => {

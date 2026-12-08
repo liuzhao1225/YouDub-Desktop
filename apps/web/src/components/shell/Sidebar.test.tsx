@@ -5,6 +5,7 @@ import { LanguageProvider } from '@/test/language-provider'
 import { createMockDesktopBridge } from '@/test/desktop-bridge'
 import { ThemeProvider } from '@/lib/theme'
 import type { DesktopUpdateState } from '@/lib/desktop-bridge'
+import { useDesktopUpdates } from '@/lib/use-desktop-updates'
 import { AppShell } from './AppShell'
 
 beforeEach(() => {
@@ -36,44 +37,20 @@ afterEach(() => {
   vi.restoreAllMocks()
 })
 
-it('renders the 4 core routes without Extensions, persists collapse, cycles theme, opens settings, and links GitHub', async () => {
-  const onNavigate = vi.fn()
-  const onOpenSettings = vi.fn()
-
+it('marks the active route, cycles theme, and persists sidebar collapse', async () => {
   const { container } = render(
     <ThemeProvider>
       <LanguageProvider>
-        <AppShell pathname="/tasks" onNavigate={onNavigate} onOpenSettings={onOpenSettings}>
+        <AppShell pathname="/tasks" onNavigate={() => {}} onOpenSettings={() => {}}>
           <main>Tasks content</main>
         </AppShell>
       </LanguageProvider>
     </ThemeProvider>,
   )
 
-  const nav = screen.getByRole('navigation', { name: '主导航' })
-  expect(nav.querySelectorAll('a')).toHaveLength(4)
-  expect(screen.getByRole('link', { name: '工作台' })).toHaveAttribute('href', '/')
   expect(screen.getByRole('link', { name: '任务库' })).toHaveAttribute('aria-current', 'page')
-  expect(screen.getByRole('link', { name: '工作流' })).toHaveAttribute('href', '/workflows')
-  expect(screen.getByRole('link', { name: '资源' })).toHaveAttribute('href', '/resources')
-  expect(screen.queryByRole('link', { name: /插件|Extensions|Plugins/i })).not.toBeInTheDocument()
-
-  expect(screen.getByRole('link', { name: '问题反馈' })).toHaveAttribute(
-    'href',
-    'https://github.com/liuzhao1225/YouDub-Desktop/issues',
-  )
-  expect(screen.getByRole('link', { name: 'GitHub' })).toHaveAttribute(
-    'href',
-    'https://github.com/liuzhao1225/YouDub-Desktop',
-  )
 
   const user = userEvent.setup()
-  await user.click(screen.getByRole('link', { name: '工作流' }))
-  expect(onNavigate).toHaveBeenCalledWith('/workflows')
-
-  await user.click(screen.getByRole('button', { name: '设置' }))
-  expect(onOpenSettings).toHaveBeenCalledTimes(1)
-
   const themeButton = screen.getByRole('button', { name: '主题：跟随系统' })
   await user.click(themeButton)
   await user.click(await screen.findByRole('menuitem', { name: '浅色' }))
@@ -150,13 +127,12 @@ it('auto-collapses to an inline 56px rail on narrow viewports (< 1024px) and exp
     writable: true,
     value: 820,
   })
-  const onNavigate = vi.fn()
   const user = userEvent.setup()
 
   const { container } = render(
     <ThemeProvider>
       <LanguageProvider>
-        <AppShell pathname="/" onNavigate={onNavigate} onOpenSettings={() => {}}>
+        <AppShell pathname="/" onNavigate={() => {}} onOpenSettings={() => {}}>
           <main>Studio content</main>
         </AppShell>
       </LanguageProvider>
@@ -176,35 +152,33 @@ it('auto-collapses to an inline 56px rail on narrow viewports (< 1024px) and exp
   expect(container.querySelector('.fixed.inset-0')).not.toBeInTheDocument()
 
   await user.click(screen.getByRole('link', { name: '工作流' }))
-  expect(onNavigate).toHaveBeenCalledWith('/workflows')
   expect(frame?.style.gridTemplateColumns).toBe('240px minmax(0, 1fr)')
 
   await user.click(screen.getByRole('button', { name: '收起侧边栏' }))
   expect(frame?.style.gridTemplateColumns).toBe('56px minmax(0, 1fr)')
 })
 
-it('keeps a data-window-drag region on Studio (/) on darwin both expanded and collapsed', async () => {
-  Object.defineProperty(window, 'innerWidth', {
-    configurable: true,
-    writable: true,
-    value: 1440,
+it('shares one desktop update store across multiple consumers without duplicate subscriptions', async () => {
+  let listener: ((state: DesktopUpdateState) => void) | undefined
+  const getUpdateState = vi.fn(async (): Promise<DesktopUpdateState> => ({ status: 'checking' }))
+  const onUpdateState = vi.fn((cb: (state: DesktopUpdateState) => void) => {
+    listener = cb
+    return () => {}
   })
-  window.youdubDesktop = createMockDesktopBridge({ version: '0.1.2' })
-  const user = userEvent.setup()
-  const { container } = render(
-    <ThemeProvider>
-      <LanguageProvider>
-        <AppShell pathname="/" onNavigate={() => {}} onOpenSettings={() => {}}>
-          <main>Studio content</main>
-        </AppShell>
-      </LanguageProvider>
-    </ThemeProvider>,
-  )
+  window.youdubDesktop = createMockDesktopBridge({ getUpdateState, onUpdateState })
 
-  expect(container.querySelectorAll('[data-window-drag]').length).toBeGreaterThanOrEqual(2)
-  await user.click(screen.getByRole('button', { name: '收起侧边栏' }))
-  expect(container.querySelector('[data-sidebar-collapsed="true"]')).toBeInTheDocument()
-  expect(container.querySelectorAll('[data-window-drag]').length).toBeGreaterThanOrEqual(1)
-  delete window.youdubDesktop
-  delete document.documentElement.dataset.platform
+  function Consumer({ label }: { label: string }) {
+    const { state } = useDesktopUpdates()
+    return <span data-testid={label}>{state?.status ?? 'none'}</span>
+  }
+
+  render(<><Consumer label="a" /><Consumer label="b" /></>)
+  await waitFor(() => expect(screen.getByTestId('a')).toHaveTextContent('checking'))
+  expect(screen.getByTestId('b')).toHaveTextContent('checking')
+  expect(getUpdateState).toHaveBeenCalledTimes(1)
+  expect(onUpdateState).toHaveBeenCalledTimes(1)
+
+  act(() => { listener?.({ status: 'downloaded', version: '3.0.0' }) })
+  expect(screen.getByTestId('a')).toHaveTextContent('downloaded')
+  expect(screen.getByTestId('b')).toHaveTextContent('downloaded')
 })

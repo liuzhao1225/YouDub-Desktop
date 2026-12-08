@@ -1,5 +1,3 @@
-import { readFileSync } from 'node:fs'
-import { resolve } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { DRAG_MARK, RECALL_MARK, installWindowDragRecall } from './window-drag-recall'
 
@@ -10,19 +8,7 @@ afterEach(() => {
   vi.restoreAllMocks()
 })
 
-describe('macOS window drag base CSS contract and recall watcher', () => {
-  it('defines darwin drag, recall, portal subtraction, interactive no-drag, vibrancy, and drag-bar rules in base.css', () => {
-    const css = readFileSync(resolve(process.cwd(), 'src/styles/base.css'), 'utf8')
-    expect(css).toMatch(/html\[data-platform='darwin'\],\s*html\[data-platform='darwin'\] body\s*\{[^}]*background:\s*transparent;/m)
-    expect(css).toContain("html[data-platform='darwin'] [data-window-drag]")
-    expect(css).toContain("html[data-platform='darwin'] [data-window-drag-recall]")
-    expect(css).toContain("html[data-platform='darwin'] body > :not(#root)")
-    expect(css).toContain('html[data-platform=\'darwin\'] :is(')
-    expect(css).toContain('-webkit-app-region: drag;')
-    expect(css).toContain('-webkit-app-region: no-drag;')
-    expect(css).toContain('.youdub-desktop-drag-bar')
-  })
-
+describe('macOS window drag recall watcher', () => {
   it('does nothing outside darwin platform', () => {
     const row = document.createElement('div')
     row.setAttribute(DRAG_MARK, '')

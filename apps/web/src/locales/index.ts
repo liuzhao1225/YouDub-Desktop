@@ -14,11 +14,12 @@ export interface LanguagePack {
 
 // One catalog for settings, business copy and Harness language registration.
 export const languagePacks: readonly LanguagePack[] = [zh, en, ja]
+const messagesByLanguage = new Map(languagePacks.map((pack) => [pack.id, pack.messages]))
 export type UiLanguage = string
 export const LANGUAGE_OPTIONS = languagePacks.map(({ id, label, short }) => ({ value: id, label, short }))
 export type Text = (key: MessageKey, params?: MessageParams) => string
 export function translateMessage(language: string, key: MessageKey, params?: MessageParams): string {
-  const dictionary = languagePacks.find(pack => pack.id === language)?.messages ?? en.messages
+  const dictionary = messagesByLanguage.get(language) ?? en.messages
   const template = dictionary[key]
   return params ? template.replace(/\{(\w+)\}/g, (match, name) => name in params ? String(params[name]) : match) : template
 }

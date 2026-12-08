@@ -6,7 +6,9 @@ import json
 import os
 import sys
 from collections.abc import Callable
+from contextlib import ExitStack
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from .audio_segments import SpeechClip, SpeechClips
 from .audio import audio_info
@@ -55,28 +57,55 @@ def prepare_reference_audio(context: StageContext, transcript: Transcript, progr
     reference_dir.mkdir(parents=True, exist_ok=True)
     prepared = {}
     progress(0.0, "Preparing source utterance references")
-    for index, reference in enumerate(references, start=1):
-        context.check_cancel()
-        start_ms = reference.start_ms
-        duration_ms = reference.end_ms - start_ms
-        path = reference_dir / f"{index:06d}.wav"
+    context.check_cancel()
+    import soundfile as sf
+
+    rate = 16000
+    with ExitStack() as stack:
+        source = vocals
+        if source_info.samplerate != rate or source_info.channels != 1:
+            temp = stack.enter_context(TemporaryDirectory(dir=output_dir))
+            source = Path(temp) / "reference.wav"
+            try:
+                result = _run_media(
+                    [ffmpeg_binary(), "-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-xerror",
+                     "-i", str(vocals.resolve()), "-map", "0:a:0", "-vn", "-ac", "1", "-ar", str(rate),
+                     "-c:a", "pcm_s16le", str(source.resolve())], check_cancel=context.check_cancel,
+                )
+            except FileNotFoundError as exc:
+                raise ApiError(503, "RUNTIME_UNAVAILABLE", "ffmpeg is unavailable.", stage="tts") from exc
+            if result.returncode != 0:
+                raise ApiError(422, "INVALID_MEDIA", "The source utterance reference could not be extracted.", stage="tts")
+
+        # One open PCM stream also bounds memory for long or sparsely annotated recordings.
         try:
-            result = _run_media(
-                [ffmpeg_binary(), "-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-xerror",
-                 "-ss", f"{start_ms / 1000:.3f}", "-i", str(vocals.resolve()),
-                 "-t", f"{duration_ms / 1000:.3f}", "-map", "0:a:0", "-vn", "-ac", "1",
-                 "-ar", "16000", "-c:a", "pcm_s16le", str(path.resolve())],
-                check_cancel=context.check_cancel,
-            )
-        except FileNotFoundError as exc:
-            raise ApiError(503, "RUNTIME_UNAVAILABLE", "ffmpeg is unavailable.", stage="tts") from exc
-        if result.returncode != 0:
-            raise ApiError(422, "INVALID_MEDIA", "The source utterance reference could not be extracted.", stage="tts")
-        info = audio_info(path, stage=context.stage)
-        if round(info.frames * 1000 / info.samplerate) != duration_ms:
-            raise ApiError(422, "INVALID_MEDIA", "The source reference does not cover the selected utterance interval.", stage="tts")
-        prepared[reference.id] = {"path": path, "text": reference.text}
-        progress(index / len(references), f"Prepared source reference {index}/{len(references)}")
+            pcm = stack.enter_context(sf.SoundFile(source))
+        except (sf.LibsndfileError, OSError) as exc:
+            raise ApiError(422, "INVALID_MEDIA", "The source utterance reference could not be extracted.", stage="tts") from exc
+        for index, reference in enumerate(references, start=1):
+            context.check_cancel()
+            duration_ms = reference.end_ms - reference.start_ms
+            start = round(reference.start_ms * rate / 1000)
+            count = round(duration_ms * rate / 1000)
+            path = reference_dir / f"{index:06d}.wav"
+            try:
+                pcm.seek(start)
+                if pcm.subtype in {"FLOAT", "DOUBLE"}:
+                    import numpy as np
+
+                    # libsndfile reads float WAVs as unscaled integers when asked for int16.
+                    samples = pcm.read(count, dtype="float64")
+                    samples = np.clip(np.rint(samples * 32768), -32768, 32767).astype("int16")
+                else:
+                    samples = pcm.read(count, dtype="int16")
+                if len(samples) == 0 or round(len(samples) * 1000 / rate) != duration_ms:
+                    raise ApiError(422, "INVALID_MEDIA", "The source reference does not cover the selected utterance interval.",
+                                   stage="tts")
+                sf.write(path, samples, rate, subtype="PCM_16")
+            except (sf.LibsndfileError, OSError) as exc:
+                raise ApiError(422, "INVALID_MEDIA", "The source utterance reference could not be extracted.", stage="tts") from exc
+            prepared[reference.id] = {"path": path, "text": reference.text}
+            progress(index / len(references), f"Prepared source reference {index}/{len(references)}")
     return prepared
 
 

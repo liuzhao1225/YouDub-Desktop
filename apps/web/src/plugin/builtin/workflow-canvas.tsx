@@ -3,7 +3,7 @@ import { Progress } from '@/components/ui/progress'
 import { Input } from '@/components/ui/input'
 import { NativeSelect, Choice } from '@/components/ui/native-select'
 import { Button } from '@/components/ui/button'
-import { useEffect, useMemo, useRef, useState, type RefObject } from 'react'
+import { memo, useEffect, useMemo, useRef, useState, type RefObject } from 'react'
 import { Background, Controls, Handle, Position, ReactFlow, type Connection, type Node, type NodeProps, type ReactFlowInstance } from '@xyflow/react'
 import { ExternalLink, FileInput, FileOutput, Workflow, X } from '@/lib/icons'
 import { text, type GraphNode, type NodeTypeDefinition, type TaskStep, type WorkflowDocument } from '../sdk'
@@ -25,7 +25,7 @@ type CardData = {
 type FlowNode = Node<CardData, 'workflow'>
 const NODE_COLUMN_SPACING = 320
 
-function NodeCard({ data, selected }: NodeProps<FlowNode>) {
+const NodeCard = memo(function NodeCard({ data, selected }: NodeProps<FlowNode>) {
   const tx = useText(), { language } = useI18n()
   const node = data.node
   return <div className={cn('workflow-node', selected && 'workflow-node-selected', data.status?.status === 'awaiting_review' && 'workflow-node-review', data.missing && 'workflow-node-missing')}>
@@ -67,10 +67,11 @@ function NodeCard({ data, selected }: NodeProps<FlowNode>) {
     {data.status?.error && <p className="px-4 pb-3 text-xs text-status-danger-fg">{data.status.error.message}</p>}
     {data.status?.status === 'running' && data.status.progress != null && <Progress value={data.status.progress} label={data.label} />}
   </div>
-}
+})
 const nodeTypes = { workflow: NodeCard }
+const NO_STEPS: TaskStep[] = []
 
-export function WorkflowCanvas({ document, types, readOnly = false, disabled = false, fitOnLoad = false, steps = [], selected, addNodeRef, onReady, onSelect, onChange, onCheckpoint, onOpen }: {
+export function WorkflowCanvas({ document, types, readOnly = false, disabled = false, fitOnLoad = false, steps = NO_STEPS, selected, addNodeRef, onReady, onSelect, onChange, onCheckpoint, onOpen }: {
   document: WorkflowDocument; types: NodeTypeDefinition[]; readOnly?: boolean; steps?: TaskStep[]
   disabled?: boolean; fitOnLoad?: boolean; addNodeRef?: RefObject<((type: NodeTypeDefinition) => void) | null>; onReady?(): void
   selected?: string; onSelect?(id?: string): void; onChange?(document: WorkflowDocument, checkpoint?: boolean): void; onCheckpoint?(): void; onOpen(id: string): void
@@ -84,16 +85,26 @@ export function WorkflowCanvas({ document, types, readOnly = false, disabled = f
   // data after an edit without these values resets visibility and port bounds.
   const [measurements, setMeasurements] = useState<Record<string, { width: number; height: number }>>({})
   const nodes: FlowNode[] = useMemo(() => {
+    const stepsById = new Map<string, TaskStep>()
+    for (const step of steps) if (!stepsById.has(step.id)) stepsById.set(step.id, step)
+    const connectedTargetPorts = new Set<string>()
+    const incomingByNode = new Map<string, WorkflowDocument['edges']>(), outgoingByNode = new Map<string, WorkflowDocument['edges']>()
+    for (const edge of document.edges) {
+      connectedTargetPorts.add(`${edge.target.nodeId}\0${edge.target.portId}`)
+      const incoming = incomingByNode.get(edge.target.nodeId), outgoing = outgoingByNode.get(edge.source.nodeId)
+      if (incoming) incoming.push(edge); else incomingByNode.set(edge.target.nodeId, [edge])
+      if (outgoing) outgoing.push(edge); else outgoingByNode.set(edge.source.nodeId, [edge])
+    }
     const execution = document.nodes.map((node, index) => {
-      const definition = nodeDefinition(node, types), status = steps.find((step) => step.id === node.id)
+      const definition = nodeDefinition(node, types), status = stepsById.get(node.id)
       return {
         id: node.id, type: 'workflow' as const, dragHandle: '.workflow-node-drag', selected: node.id === selected,
         position: viewPositions[node.id] ?? document.presentation.positions[node.id] ?? { x: (index + 1) * NODE_COLUMN_SPACING, y: 60 },
         data: {
           label: node.label || text(definition?.label, language) || text(status?.label, language) || node.type, node, definition,
           status, readOnly, disabled, missing: !definition,
-          inputs: definition?.inputs.map((port) => ({ id: port.id, label: text(port.label, language), required: port.required, connected: document.edges.some((edge) => edge.target.nodeId === node.id && edge.target.portId === port.id) })) ?? document.edges.filter((edge) => edge.target.nodeId === node.id).map((edge) => ({ id: edge.target.portId, label: edge.target.portId, required: false, connected: true })),
-          outputs: definition?.outputs.map((port) => ({ id: port.name, label: text(port.label, language) || port.name })) ?? [...new Set(document.edges.filter((edge) => edge.source.nodeId === node.id).map((edge) => edge.source.portId))].map((id) => ({ id, label: id })),
+          inputs: definition?.inputs.map((port) => ({ id: port.id, label: text(port.label, language), required: port.required, connected: connectedTargetPorts.has(`${node.id}\0${port.id}`) })) ?? (incomingByNode.get(node.id) ?? []).map((edge) => ({ id: edge.target.portId, label: edge.target.portId, required: false, connected: true })),
+          outputs: definition?.outputs.map((port) => ({ id: port.name, label: text(port.label, language) || port.name })) ?? [...new Set((outgoingByNode.get(node.id) ?? []).map((edge) => edge.source.portId))].map((id) => ({ id, label: id })),
           change: (next: GraphNode) => onChange?.({ ...document, nodes: document.nodes.map((item) => item.id === next.id ? next : item) }),
           open: () => onOpen(node.id),
         },
@@ -122,10 +133,10 @@ export function WorkflowCanvas({ document, types, readOnly = false, disabled = f
     }
     return () => { addNodeRef.current = null }
   }, [addNodeRef, flow, readOnly, disabled, document, nodes, onChange, onSelect])
-  const edges = [
+  const edges = useMemo(() => [
     ...document.edges.map((edge) => ({ id: edge.id, source: edge.source.nodeId, sourceHandle: edge.source.portId, target: edge.target.nodeId, targetHandle: edge.target.portId, selected: selectedEdge === edge.id })),
     ...document.outputs.map((port) => ({ id: `output:${port.id}`, source: port.source.nodeId, sourceHandle: port.source.portId, target: OUTPUTS_ID, targetHandle: port.id, selected: selectedEdge === `output:${port.id}` })),
-  ]
+  ], [document.edges, document.outputs, selectedEdge])
   function valid(connection: Connection | { source: string; target: string; sourceHandle?: string | null; targetHandle?: string | null }) {
     return !readOnly && !disabled && !!connection.sourceHandle && !!connection.targetHandle && canConnect(document, types, { nodeId: connection.source, portId: connection.sourceHandle }, { nodeId: connection.target, portId: connection.targetHandle })
   }

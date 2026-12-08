@@ -6,7 +6,6 @@
 | --- | --- |
 | [apps/web/src/components/brand/brand-mark.tsx](../../apps/web/src/components/brand/brand-mark.tsx) | BrandMark |
 | [apps/web/src/components/inline-alert.tsx](../../apps/web/src/components/inline-alert.tsx) | InlineAlert |
-| [apps/web/src/components/localize-task-config.tsx](../../apps/web/src/components/localize-task-config.tsx) | TaskOptions, TaskConfigForm |
 | [apps/web/src/components/page-layout.tsx](../../apps/web/src/components/page-layout.tsx) | PageContainer, Page, PageHeader, PageTitle |
 | [apps/web/src/components/resource-row.tsx](../../apps/web/src/components/resource-row.tsx) | ResourceRow |
 | [apps/web/src/components/section-card.tsx](../../apps/web/src/components/section-card.tsx) | SectionCard |
