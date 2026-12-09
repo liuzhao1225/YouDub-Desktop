@@ -1160,3 +1160,245 @@ def test_upload_cover_extraction_cancel_retry_and_delete_races(monkeypatch, tmp_
             assert art_after.status_code == 200 and art_after.content == dl_cover_b
 
     asyncio.run(_run())
+
+
+def test_import_translation_node_validation_and_end_to_end_review(tmp_path):
+    app, client = _make_client(tmp_path)
+    with client:
+        client.post("/api/setup", json={"action": "configure", "path": str(tmp_path / "data")})
+
+        catalog = {n["type"]: n for n in client.get("/api/node-types").json()["items"]}
+        node_def = catalog["youdub.importTranslation"]
+        assert node_def["providerId"] == "youdub.media"
+        assert node_def["operation"] == "subtitles.importTranslation/v1"
+        assert [(p["id"], p["required"]) for p in node_def["inputs"]] == [
+            ("subtitles", True),
+            ("transcript", True),
+        ]
+        assert [(p["name"], p["schemaId"]) for p in node_def["outputs"]] == [
+            ("translation", "youdub.translation/v1"),
+        ]
+        assert node_def["corrections"] == {
+            "outputPorts": ["translation"],
+            "schemaIds": ["youdub.translation/v1"],
+        }
+        assert node_def["ui"] == {"quickFields": ["targetLanguage"]}
+
+        # Replacing LLM translation in the dubbing template with importSubtitles + importTranslation
+        # validates cleanly and requires no LLM provider.
+        dubbing = client.get("/api/workflow-documents/youdub.dubbing").json()["document"]
+        dubbing["inputs"].extend([
+            {
+                "id": "source-srt",
+                "label": "原文字幕",
+                "required": True,
+                "kind": "artifact",
+                "schemaId": "application/x-subrip/v1",
+                "acceptedMimeTypes": ["application/x-subrip", "text/plain"],
+            },
+            {
+                "id": "translated-srt",
+                "label": "译文字幕",
+                "required": True,
+                "kind": "artifact",
+                "schemaId": "application/x-subrip/v1",
+                "acceptedMimeTypes": ["application/x-subrip", "text/plain"],
+            },
+        ])
+        dubbing["nodes"] = [
+            {
+                "id": "recognize",
+                "type": "youdub.importSubtitles",
+                "typeVersion": "1.0.0",
+                "provider": {"id": "youdub.media"},
+                "config": {"sourceLanguage": "en"},
+                "autoContinue": True,
+            }
+            if n["id"] == "recognize"
+            else {
+                "id": "translate",
+                "type": "youdub.importTranslation",
+                "typeVersion": "1.0.0",
+                "provider": {"id": "youdub.media"},
+                "config": {"targetLanguage": "zh"},
+                "autoContinue": False,
+            }
+            if n["id"] == "translate"
+            else n
+            for n in dubbing["nodes"]
+        ]
+        dubbing["edges"] = [
+            e for e in dubbing["edges"]
+            if e["target"]["nodeId"] != "recognize"
+        ]
+        dubbing["edges"].extend([
+            {"id": "src-srt-edge", "source": {"nodeId": "$inputs", "portId": "source-srt"}, "target": {"nodeId": "recognize", "portId": "subtitles"}},
+            {"id": "tgt-srt-edge", "source": {"nodeId": "$inputs", "portId": "translated-srt"}, "target": {"nodeId": "translate", "portId": "subtitles"}},
+        ])
+        validation = client.post("/api/workflow-documents/validate", json={"document": dubbing}).json()
+        assert validation == {"valid": True, "diagnostics": []}
+
+        selections = app.state.resources.selections_for_document(dubbing)
+        assert not any(sel.get("providerKind") == "llm" for sel in selections)
+
+        # Missing transcript edge on importTranslation fails validation cleanly.
+        broken = {
+            **dubbing,
+            "edges": [
+                e for e in dubbing["edges"]
+                if not (e["target"]["nodeId"] == "translate" and e["target"]["portId"] == "transcript")
+            ],
+        }
+        broken_val = client.post("/api/workflow-documents/validate", json={"document": broken}).json()
+        assert broken_val["valid"] is False
+        assert any(
+            d["code"] == "MISSING_REQUIRED_INPUT" and d.get("nodeId") == "translate" and d.get("portId") == "transcript"
+            for d in broken_val["diagnostics"]
+        )
+
+        # End-to-end execution of paired SRT import + human-in-the-loop correction.
+        pair_doc = {
+            "format": "youdub.workflow",
+            "formatVersion": 1,
+            "id": "paired-srt-import",
+            "title": "Paired SRT Import",
+            "inputs": [
+                {
+                    "id": "source-srt",
+                    "label": "原文字幕",
+                    "required": True,
+                    "kind": "artifact",
+                    "schemaId": "application/x-subrip/v1",
+                    "acceptedMimeTypes": ["application/x-subrip", "text/plain"],
+                },
+                {
+                    "id": "translated-srt",
+                    "label": "译文字幕",
+                    "required": True,
+                    "kind": "artifact",
+                    "schemaId": "application/x-subrip/v1",
+                    "acceptedMimeTypes": ["application/x-subrip", "text/plain"],
+                },
+            ],
+            "nodes": [
+                {
+                    "id": "import_src",
+                    "type": "youdub.importSubtitles",
+                    "typeVersion": "1.0.0",
+                    "provider": {"id": "youdub.media"},
+                    "config": {"sourceLanguage": "en"},
+                    "autoContinue": True,
+                },
+                {
+                    "id": "import_tgt",
+                    "type": "youdub.importTranslation",
+                    "typeVersion": "1.0.0",
+                    "provider": {"id": "youdub.media"},
+                    "config": {"targetLanguage": "zh"},
+                    "autoContinue": False,
+                },
+            ],
+            "edges": [
+                {"id": "e1", "source": {"nodeId": "$inputs", "portId": "source-srt"}, "target": {"nodeId": "import_src", "portId": "subtitles"}},
+                {"id": "e2", "source": {"nodeId": "$inputs", "portId": "translated-srt"}, "target": {"nodeId": "import_tgt", "portId": "subtitles"}},
+                {"id": "e3", "source": {"nodeId": "import_src", "portId": "transcript"}, "target": {"nodeId": "import_tgt", "portId": "transcript"}},
+            ],
+            "outputs": [],
+            "presentation": {"positions": {}, "viewport": {"x": 0, "y": 0, "zoom": 1}},
+        }
+
+        en_srt = (
+            "1\n00:00:00,000 --> 00:00:01,500\nHello world.\n\n"
+            "2\n00:00:01,800 --> 00:00:03,200\nGood morning.\n"
+        )
+        zh_srt = (
+            "1\n00:00:00,000 --> 00:00:01,500\n你好，世界。\n\n"
+            "2\n00:00:01,800 --> 00:00:03,200\n早上好。\n"
+        )
+
+        create_resp = client.post(
+            "/api/tasks",
+            data={"request": json.dumps({"id": "srt-pair-ok", "graphDocument": pair_doc})},
+            files={
+                "input.source-srt": ("en.srt", en_srt.encode("utf-8"), "application/x-subrip"),
+                "input.translated-srt": ("zh.srt", zh_srt.encode("utf-8"), "application/x-subrip"),
+            },
+        )
+        assert create_resp.status_code == 200
+
+        deadline = time.time() + 10
+        task = None
+        while time.time() < deadline:
+            task = client.get("/api/tasks/srt-pair-ok").json()
+            if task["status"] in {"paused", "succeeded", "failed"}:
+                break
+            time.sleep(0.05)
+        assert task is not None and task["status"] == "paused"
+
+        detail = client.get("/api/tasks/srt-pair-ok/nodes/import_tgt").json()
+        assert detail["step"]["status"] == "awaiting_review"
+        assert detail["inputs"]["transcript"]["detected_language"] == "en"
+        translation = detail["step"]["outputs"]["translation"]
+        assert translation == {
+            "source_language": "en",
+            "target_language": "zh",
+            "segments": [
+                {"segment_id": "segment-000001", "text": "你好，世界。"},
+                {"segment_id": "segment-000002", "text": "早上好。"},
+            ],
+        }
+
+        # Apply a human correction and approve to finish the task.
+        patched = {
+            **translation,
+            "segments": [
+                {"segment_id": "segment-000001", "text": "你好，世界！"},
+                {"segment_id": "segment-000002", "text": "早上好。"},
+            ],
+        }
+        corr_resp = client.post(
+            "/api/tasks/srt-pair-ok/nodes/import_tgt/corrections",
+            json={
+                "actionId": "corr-1",
+                "expectedAttempt": detail["attempt"],
+                "expectedTaskRevision": detail["taskRevision"],
+                "expectedOutputRevision": detail["outputRevision"],
+                "patch": {"translation": patched},
+                "continue": True,
+            },
+        )
+        assert corr_resp.status_code == 200
+
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            task = client.get("/api/tasks/srt-pair-ok").json()
+            if task["status"] in {"succeeded", "failed"}:
+                break
+            time.sleep(0.05)
+        assert task["status"] == "succeeded"
+
+        final_detail = client.get("/api/tasks/srt-pair-ok/nodes/import_tgt").json()
+        assert final_detail["step"]["outputs"]["translation"]["segments"][0]["text"] == "你好，世界！"
+
+        # Mismatched cue count fails fast with INVALID_SUBTITLES.
+        bad_zh_srt = "1\n00:00:00,000 --> 00:00:01,500\n只有一句。\n"
+        bad_resp = client.post(
+            "/api/tasks",
+            data={"request": json.dumps({"id": "srt-pair-mismatch", "graphDocument": pair_doc})},
+            files={
+                "input.source-srt": ("en.srt", en_srt.encode("utf-8"), "application/x-subrip"),
+                "input.translated-srt": ("zh.srt", bad_zh_srt.encode("utf-8"), "application/x-subrip"),
+            },
+        )
+        assert bad_resp.status_code == 200
+        deadline = time.time() + 10
+        bad_task = None
+        while time.time() < deadline:
+            bad_task = client.get("/api/tasks/srt-pair-mismatch").json()
+            if bad_task["status"] in {"succeeded", "failed"}:
+                break
+            time.sleep(0.05)
+        assert bad_task is not None and bad_task["status"] == "failed"
+        tgt_step = next(s for s in bad_task["steps"] if s["id"] == "import_tgt")
+        assert tgt_step["status"] == "failed"
+        assert tgt_step["error"]["code"] == "INVALID_SUBTITLES"

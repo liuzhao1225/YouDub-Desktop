@@ -7,7 +7,9 @@ from bisect import bisect_left
 from typing import Any
 
 import sentencex
+from pydantic import ValidationError
 
+from ..v1.segments import Transcript, Translation
 from .errors import AppError
 
 _MAX_DURATION_MS = 25_000
@@ -256,3 +258,41 @@ def parse_srt_transcript(content: str, *, language: str = "en") -> dict[str, Any
     if not segments:
         raise AppError(422, "INVALID_SUBTITLES", "The uploaded SRT file contains no valid subtitle cues.")
     return {"detected_language": language, "segments": segments}
+
+
+def parse_srt_translation(
+    content: str,
+    transcript: dict[str, Any],
+    *,
+    target_language: str = "zh",
+) -> dict[str, Any]:
+    """Parse a translated SRT file into a canonical Translation JSON object matched to transcript."""
+    clean_target_language = str(target_language or "").strip()
+    if not clean_target_language:
+        raise AppError(422, "INVALID_SUBTITLES", "Target language must not be blank.")
+    try:
+        parsed_transcript = Transcript.model_validate(transcript)
+    except ValidationError as exc:
+        raise AppError(422, "INVALID_SUBTITLES", f"Invalid upstream transcript: {exc}") from exc
+    imported = parse_srt_transcript(content, language=clean_target_language)
+    cues = imported["segments"]
+    source_segments = parsed_transcript.segments
+    if len(cues) != len(source_segments):
+        raise AppError(
+            422,
+            "INVALID_SUBTITLES",
+            f"Translated SRT has {len(cues)} cues, which does not match the {len(source_segments)} transcript segments.",
+        )
+    result = {
+        "source_language": parsed_transcript.detected_language,
+        "target_language": clean_target_language,
+        "segments": [
+            {"segment_id": src.id, "text": cue["text"]}
+            for src, cue in zip(source_segments, cues, strict=True)
+        ],
+    }
+    try:
+        Translation.model_validate(result).match(parsed_transcript)
+    except (ValidationError, ValueError) as exc:
+        raise AppError(422, "INVALID_SUBTITLES", f"Invalid translated subtitles: {exc}") from exc
+    return result

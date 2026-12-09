@@ -30,7 +30,7 @@ from .llm import translate_transcript
 from .resources import ResourceManager
 from .settings import LLMProviderConfig, SettingsStore
 from .video_download import download_audio, download_video
-from .whisper_resegment import parse_srt_transcript
+from .whisper_resegment import parse_srt_transcript, parse_srt_translation
 from .workflows import build_node_types, validate_workflow_document
 
 _DEFAULT_DOWNLOAD_VIDEO = download_video
@@ -1213,6 +1213,16 @@ class TaskRunner:
                 language=str(cfg.get("sourceLanguage") or "en"),
             )
             return {"transcript": transcript}
+
+        if ntype == "youdub.importTranslation":
+            srt_path = Path(in_files["subtitles"])
+            transcript = json.loads(Path(in_files["transcript"]).read_text(encoding="utf-8"))
+            translation = parse_srt_translation(
+                srt_path.read_text(encoding="utf-8", errors="replace"),
+                transcript,
+                target_language=str(cfg.get("targetLanguage") or "zh"),
+            )
+            return {"translation": translation}
 
         if ntype == "youdub.translate":
             pid = str(provider.get("id") or "openai")

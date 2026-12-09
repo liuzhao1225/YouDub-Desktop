@@ -239,6 +239,67 @@ def build_node_types(settings: SettingsStore, resources: ResourceManager) -> lis
             "corrections": {"outputPorts": ["transcript"], "schemaIds": ["youdub.transcript/v1"]},
         },
         {
+            "type": "youdub.importTranslation",
+            "version": "1.0.0",
+            "label": _lt("Import Translated Subtitles", zh="导入译文字幕", ja="翻訳字幕インポート"),
+            "category": "translation",
+            "providerId": "youdub.media",
+            "operation": "subtitles.importTranslation/v1",
+            "provider": {
+                "id": "youdub.media",
+                "label": _lt("FFmpeg Media", zh="本地媒体处理", ja="FFmpeg メディア"),
+                "operations": [{"id": "subtitles.importTranslation/v1"}],
+                "execution": "local",
+                "ready": True,
+                "available": True,
+                "models": [],
+            },
+            "inputs": [
+                {
+                    "id": "subtitles",
+                    "label": _lt("Translated subtitles (.srt)", zh="译文字幕 (.srt)", ja="翻訳字幕 (.srt)"),
+                    "kind": "artifact",
+                    "acceptedSchemaIds": ["application/x-subrip/v1", "file/v1"],
+                    "required": True,
+                },
+                {
+                    "id": "transcript",
+                    "label": _lt("Transcript", zh="识别文稿", ja="文字起こし"),
+                    "kind": "json",
+                    "acceptedSchemaIds": ["youdub.transcript/v1"],
+                    "required": True,
+                },
+            ],
+            "outputs": [
+                {
+                    "name": "translation",
+                    "label": _lt("Translation", zh="译文文稿", ja="翻訳文"),
+                    "kind": "json",
+                    "schemaId": "youdub.translation/v1",
+                    "required": True,
+                }
+            ],
+            "configSchema": {
+                "type": "object",
+                "properties": {
+                    "targetLanguage": {
+                        "type": "string",
+                        "default": "zh",
+                        "x-title": _lt("Target language", zh="译文语言", ja="翻訳先言語"),
+                        "x-short-title": _lt("Target", zh="译文语言", ja="翻訳先"),
+                        "x-options": [
+                            {"value": "zh", "label": _LANG_ZH},
+                            {"value": "en", "label": _LANG_EN},
+                            {"value": "ja", "label": _LANG_JA},
+                        ],
+                    }
+                },
+            },
+            "defaults": {"targetLanguage": "zh"},
+            "corrections": {"outputPorts": ["translation"], "schemaIds": ["youdub.translation/v1"]},
+            "ui": {"quickFields": ["targetLanguage"]},
+        },
+        {
             "type": "youdub.prepare",
             "version": "1.0.0",
             "label": _lt("Prepare Media", zh="解析视频媒体", ja="メディア準備"),

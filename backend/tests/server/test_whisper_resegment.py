@@ -7,9 +7,10 @@ from pathlib import Path
 
 import pytest
 
-from backend.app.server.whisper_resegment import parse_srt_transcript, resegment_whisper
+from backend.app.server.errors import AppError
+from backend.app.server.whisper_resegment import parse_srt_transcript, parse_srt_translation, resegment_whisper
 from backend.app.v1 import asr
-from backend.app.v1.segments import Transcript
+from backend.app.v1.segments import Transcript, Translation
 
 
 def test_resegment_whisper_splits_english_into_sentences_and_preserves_word_contract():
@@ -211,3 +212,56 @@ def test_parse_srt_transcript():
     assert len(validated.segments) == 2
     assert validated.segments[0].start_ms == 500
     assert validated.segments[1].end_ms == 4500
+
+
+def test_parse_srt_translation_matches_transcript_ids_and_languages():
+    transcript = {
+        "detected_language": "en",
+        "segments": [
+            {"id": "seg-custom-1", "start_ms": 500, "end_ms": 2000, "text": "Hello world"},
+            {"id": "seg-custom-2", "start_ms": 2250, "end_ms": 4500, "text": "Second line"},
+        ],
+    }
+    zh_srt = (
+        "\ufeff1\n"
+        "00:00:00,500 --> 00:00:02,000\n"
+        "你好世界\n\n"
+        "2\n"
+        "00:00:02,250 --> 00:00:04,500\n"
+        "第二行\n"
+    )
+    translation = parse_srt_translation(zh_srt, transcript, target_language="zh")
+    validated = Translation.model_validate(translation)
+    matched = validated.match(Transcript.model_validate(transcript))
+    assert validated.source_language == "en"
+    assert validated.target_language == "zh"
+    assert matched == {"seg-custom-1": "你好世界", "seg-custom-2": "第二行"}
+
+
+def test_parse_srt_translation_rejects_mismatched_cue_count():
+    transcript = {
+        "detected_language": "en",
+        "segments": [
+            {"id": "segment-000001", "start_ms": 0, "end_ms": 1000, "text": "One"},
+            {"id": "segment-000002", "start_ms": 1000, "end_ms": 2000, "text": "Two"},
+        ],
+    }
+    zh_srt = "1\n00:00:00,000 --> 00:00:01,000\n第一句\n"
+    with pytest.raises(AppError) as exc_info:
+        parse_srt_translation(zh_srt, transcript, target_language="zh")
+    assert exc_info.value.status_code == 422
+    assert exc_info.value.code == "INVALID_SUBTITLES"
+    assert "1 cues" in exc_info.value.message
+    assert "2 transcript segments" in exc_info.value.message
+
+
+def test_parse_srt_translation_rejects_blank_target_language():
+    transcript = {
+        "detected_language": "en",
+        "segments": [{"id": "segment-000001", "start_ms": 0, "end_ms": 1000, "text": "One"}],
+    }
+    zh_srt = "1\n00:00:00,000 --> 00:00:01,000\n第一句\n"
+    with pytest.raises(AppError) as exc_info:
+        parse_srt_translation(zh_srt, transcript, target_language="   ")
+    assert exc_info.value.status_code == 422
+    assert exc_info.value.code == "INVALID_SUBTITLES"
