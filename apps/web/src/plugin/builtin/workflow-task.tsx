@@ -7,7 +7,7 @@ import { Textarea } from '@/components/ui/textarea'
 import { assetUrl } from '@/lib/asset-url'
 import { NativeSelect } from '@/components/ui/native-select'
 import type { Bindings } from '../sdk'
-import { useEffect, useId, useLayoutEffect, useRef, useState, type ComponentProps } from 'react'
+import { useEffect, useId, useLayoutEffect, useRef, useState, type ComponentProps, type SyntheticEvent } from 'react'
 import { cn } from '@/lib/utils'
 import { ArrowLeft, Check, Copy, Download, GitBranch, ImageIcon, Loader2, RotateCw, Save, Search } from '@/lib/icons'
 import { Link, text, type GraphNode, type JsonObject, type JsonSchema, type NodeDetailProps, type NodeTypeDefinition, type PanelProps, type RouteProps, type TaskNodeDetail, type TaskView, type WorkflowDocumentRecord } from '../sdk'
@@ -29,8 +29,12 @@ import { nodeDefinition, copyWorkflowLabels } from './workflow-utils'
 import { useUnsavedChanges } from './workflow-guard'
 import {
   canSplitSegment,
+  canSplitSegmentManually,
   detectSegmentAnomalies,
+  formatTranscriptAsSrt,
   splitTranscriptSegment,
+  splitTranscriptSegmentAt,
+  transcriptSrtFilename,
   type SegmentAnomaly,
 } from './transcript-utils'
 
@@ -251,7 +255,7 @@ function NodeDetail({ submissionStore, task, detail, types, error, refresh, requ
     {dirty && <div className="flex flex-wrap items-center justify-between gap-2"><span className="text-xs text-muted-foreground">{tx("workflow.task.unsaved.correction")}</span><Button variant="ghost" size="sm" disabled={busy || !!pending || !!newTaskId} onClick={discardDraft}>{tx("workflow.task.discard.correction.and.reload")}</Button></div>}
     {tab === 'result' && <section className="flex flex-col gap-4">
       {!Object.keys(outputs).length && <p className="text-sm text-muted-foreground">{tx("workflow.task.no.result.yet")}</p>}
-      {Custom ? <NodePluginBoundary key={definition!.ui!.detailId} fallback={generic}><Custom detail={displayedDetail} outputs={dirty ? baseline.current.outputs : outputs} draft={patch} readOnly={!editable} onDraftChange={changeDraft} />{additionalOutputs}</NodePluginBoundary> : <>{definition?.ui?.detailId ? <><InlineAlert>{tx("workflow.task.the.node.detail.plugin.is.unavailable")}</InlineAlert>{generic}</> : definition?.corrections?.outputPorts.includes('transcript') && displayed.transcript ? <TranscriptEditor value={displayed.transcript as Transcript} readOnly={!editable} onChange={(value) => changeDraft({ ...patch, transcript: value })} /> : definition?.corrections?.outputPorts.includes('translation') && displayed.translation ? <TranslationEditor value={displayed.translation as Translation} transcript={transcript} readOnly={!editable} onChange={(value) => changeDraft({ ...patch, translation: value })} /> : generic}{additionalOutputs}</>}
+      {Custom ? <NodePluginBoundary key={definition!.ui!.detailId} fallback={generic}><Custom detail={displayedDetail} outputs={dirty ? baseline.current.outputs : outputs} draft={patch} readOnly={!editable} onDraftChange={changeDraft} />{additionalOutputs}</NodePluginBoundary> : <>{definition?.ui?.detailId ? <><InlineAlert>{tx("workflow.task.the.node.detail.plugin.is.unavailable")}</InlineAlert>{generic}</> : definition?.corrections?.outputPorts.includes('transcript') && displayed.transcript ? <TranscriptEditor value={displayed.transcript as Transcript} readOnly={!editable} exportFilename={transcriptSrtFilename(detail.sourceVideo?.name, task.id)} onChange={(value) => changeDraft({ ...patch, transcript: value })} /> : definition?.corrections?.outputPorts.includes('translation') && displayed.translation ? <TranslationEditor value={displayed.translation as Translation} transcript={transcript} readOnly={!editable} onChange={(value) => changeDraft({ ...patch, translation: value })} /> : generic}{additionalOutputs}</>}
     </section>}
     {tab === 'inputs' && <ResultViewer taskId={task.id} value={detail.inputs} labels={Object.fromEntries((definition?.inputs ?? []).map(port => [port.id, text(port.label, language)]))} />}
     {tab === 'config' && <NodeConfiguration node={node} definition={definition} raw={node ?? detail.spec} />}
@@ -303,8 +307,22 @@ const ANOMALY_LABEL_KEYS = {
   short: 'workflow.task.anomaly.short',
 } as const satisfies Record<SegmentAnomaly, string>
 
-function TranscriptEditor({ value, readOnly, activeTimeMs = null, onChange, onSeek }: { value: Transcript; readOnly: boolean; activeTimeMs?: number | null; onChange(value: Transcript): void; onSeek?(seconds: number, endSeconds?: number): void }) {
+function downloadTextFile(filename: string, content: string, mimeType: string) {
+  const blob = new Blob([content], { type: mimeType })
+  const url = URL.createObjectURL(blob)
+  const link = document.createElement('a')
+  link.href = url
+  link.download = filename
+  link.style.display = 'none'
+  document.body.appendChild(link)
+  link.click()
+  link.remove()
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+}
+
+function TranscriptEditor({ value, readOnly, activeTimeMs = null, exportFilename, onChange, onSeek }: { value: Transcript; readOnly: boolean; activeTimeMs?: number | null; exportFilename?: string; onChange(value: Transcript): void; onSeek?(seconds: number, endSeconds?: number): void }) {
   const tx = useText(), [search, setSearch] = useState(''), [onlyAnomalies, setOnlyAnomalies] = useState(false)
+  const cursorOffsetsRef = useRef<Map<string, number>>(new Map())
   const annotated = value.segments.map((segment, index) => ({
     segment,
     index,
@@ -316,6 +334,7 @@ function TranscriptEditor({ value, readOnly, activeTimeMs = null, onChange, onSe
     if (showOnlyAnomalies && anomalies.length === 0) return false
     return !search || segment.text.toLowerCase().includes(search.toLowerCase())
   })
+  const hasExportableText = value.segments.some((segment) => segment.text.trim().length > 0)
   function update(index: number, patch: Partial<Transcript['segments'][number]>) {
     onChange({ ...value, segments: value.segments.map((segment, i) => i === index ? { ...segment, ...patch, words: null } : segment) })
   }
@@ -323,27 +342,62 @@ function TranscriptEditor({ value, readOnly, activeTimeMs = null, onChange, onSe
     const nextSegments = splitTranscriptSegment(value.segments, index)
     if (nextSegments) onChange({ ...value, segments: nextSegments })
   }
+  function splitManuallyAt(index: number) {
+    const segment = value.segments[index]
+    if (!segment) return
+    const key = String(segment.id)
+    const cursor = cursorOffsetsRef.current.get(key)
+    const nextSegments = splitTranscriptSegmentAt(value.segments, index, cursor)
+    if (nextSegments) {
+      cursorOffsetsRef.current.delete(key)
+      onChange({ ...value, segments: nextSegments })
+    }
+  }
+  function exportSubtitles() {
+    const srt = formatTranscriptAsSrt(value.segments)
+    if (!srt) return
+    downloadTextFile(exportFilename || 'transcript.srt', srt, 'application/x-subrip;charset=utf-8')
+  }
+  function recordCursor(segmentId: string | number, target: HTMLTextAreaElement) {
+    if (typeof target.selectionStart === 'number') {
+      cursorOffsetsRef.current.set(String(segmentId), target.selectionStart)
+    }
+  }
   return <section className="space-y-2"><div className="flex flex-wrap items-center gap-2"><div className="relative max-w-sm flex-1 min-w-48"><Input icon={<Search className="size-4" />} aria-label={tx("workflow.task.search.transcript")} placeholder={tx("workflow.task.search.transcript")} value={search} onChange={(event) => setSearch(event.target.value)} /></div>
     {anomalyCount > 0 && <Button type="button" size="sm" variant={showOnlyAnomalies ? 'secondary' : 'outline'} aria-pressed={showOnlyAnomalies} onClick={() => setOnlyAnomalies((current) => !current)}>{tx("workflow.task.anomaly.filter", { count: anomalyCount })}</Button>}
+    <Button type="button" size="sm" variant="outline" className="ml-auto" disabled={!hasExportableText} onClick={exportSubtitles}><Download className="size-4" />{tx("workflow.task.export.subtitles")}</Button>
     </div>
     {!visible.length && <p className="py-4 text-sm text-muted-foreground" role="status">{tx("workflow.task.no.matching.text")}</p>}
     {visible.length > 0 && <Surface as="div" className="divide-y divide-border overflow-hidden">
     {visible.map(({ segment, index, anomalies }) => {
       const playingHere = activeTimeMs !== null && activeTimeMs >= segment.start_ms && activeTimeMs <= segment.end_ms
       const splittable = !readOnly && canSplitSegment(segment)
+      const manuallySplittable = !readOnly && canSplitSegmentManually(segment)
       return <div key={segment.id} className={cn('grid grid-cols-[auto_minmax(0,1fr)] items-start gap-x-3 gap-y-2 p-3 transition-colors @min-[720px]/page:grid-cols-[auto_auto_minmax(0,1fr)]', playingHere && 'bg-accent/35')}>
         <span className="flex h-9 min-w-[2ch] items-center justify-end text-xs tabular-nums text-muted-foreground" title={String(segment.id)}>{index + 1}</span>
-        <div className="flex min-w-0 flex-wrap items-center gap-2">
+        <div className="flex min-w-0 flex-wrap items-center gap-1.5">
           <div className="flex h-9 items-center gap-1">
             <Input className="w-20 tabular-nums" aria-label={`${tx("workflow.task.start")} ${index + 1}`} title={tx("workflow.task.start.s")} type="number" step="0.001" min="0" readOnly={readOnly} value={segment.start_ms / 1000} onChange={(event) => update(index, { start_ms: Math.round(Number(event.target.value) * 1000) })} />
             <span aria-hidden="true" className="text-xs text-subtle-foreground">—</span>
             <Input className="w-20 tabular-nums" aria-label={`${tx("workflow.task.end")} ${index + 1}`} title={tx("workflow.task.end.s")} type="number" step="0.001" min="0" readOnly={readOnly} value={segment.end_ms / 1000} onChange={(event) => update(index, { end_ms: Math.round(Number(event.target.value) * 1000) })} />
-            <span aria-hidden="true" className="pr-2 text-xs text-subtle-foreground">s</span>
+            <span aria-hidden="true" className="pr-1 text-xs text-subtle-foreground">s</span>
           </div>
-          {onSeek && <Button size="sm" variant={playingHere ? 'secondary' : 'ghost'} aria-label={`${tx("workflow.task.locate")} ${index + 1}`} onClick={() => onSeek(segment.start_ms / 1000, segment.end_ms / 1000)}>{tx("workflow.task.locate")}</Button>}
+          {onSeek && <Button type="button" size="sm" variant={playingHere ? 'secondary' : 'ghost'} aria-label={`${tx("workflow.task.locate")} ${index + 1}`} onClick={() => onSeek(segment.start_ms / 1000, segment.end_ms / 1000)}>{tx("workflow.task.locate")}</Button>}
+          {manuallySplittable && <Button type="button" size="sm" variant="ghost" className="text-muted-foreground hover:text-foreground" aria-label={`${tx("workflow.task.split.manual")} ${index + 1}`} title={tx("workflow.task.split.manual.hint")} onMouseDown={(event) => event.preventDefault()} onClick={() => splitManuallyAt(index)}>{tx("workflow.task.split.manual")}</Button>}
         </div>
         <div className="col-start-2 min-w-0 space-y-1.5 @min-[720px]/page:col-start-auto">
-          <SegmentTextArea aria-label={`${tx("workflow.task.transcript")} ${index + 1}`} readOnly={readOnly} value={segment.text} onChange={(event) => update(index, { text: event.target.value })} />
+          <SegmentTextArea
+            aria-label={`${tx("workflow.task.transcript")} ${index + 1}`}
+            readOnly={readOnly}
+            value={segment.text}
+            onSelect={(event) => recordCursor(segment.id, event.currentTarget)}
+            onKeyUp={(event) => recordCursor(segment.id, event.currentTarget)}
+            onClick={(event) => recordCursor(segment.id, event.currentTarget)}
+            onChange={(event) => {
+              recordCursor(segment.id, event.currentTarget)
+              update(index, { text: event.target.value })
+            }}
+          />
           {(anomalies.length > 0 || splittable) && <div className="flex flex-wrap items-center gap-1.5">
             {anomalies.map((kind) => <Tag key={kind} tone="warning">{tx(ANOMALY_LABEL_KEYS[kind])}</Tag>)}
             {splittable && <Button type="button" size="sm" variant="ghost" className="h-6 px-2 text-xs text-muted-foreground hover:text-foreground" aria-label={`${tx("workflow.task.split.punctuation")} ${index + 1}`} onClick={() => splitAt(index)}>{tx("workflow.task.split.punctuation")}</Button>}
@@ -354,43 +408,108 @@ function TranscriptEditor({ value, readOnly, activeTimeMs = null, onChange, onSe
   </section>
 }
 export function TranscriptNodeDetails({ detail, outputs, draft, readOnly, onDraftChange }: NodeDetailProps) {
+  const tx = useText()
   const audio = detail.inputs.audio as { id?: string; schemaId?: string } | undefined
-  const url = audio?.id ? assetUrl(`/api/tasks/${encodeURIComponent(detail.taskId)}/artifacts/${encodeURIComponent(audio.id)}`) : ''
-  const ref = useRef<HTMLAudioElement>(null)
+  const sourceVideo = detail.sourceVideo
+  const audioUrl = audio?.id ? assetUrl(`/api/tasks/${encodeURIComponent(detail.taskId)}/artifacts/${encodeURIComponent(audio.id)}`) : ''
+  const videoUrl = sourceVideo?.id ? assetUrl(`/api/tasks/${encodeURIComponent(detail.taskId)}/artifacts/${encodeURIComponent(sourceVideo.id)}`) : ''
+  const [audioOnly, setAudioOnly] = useState(false)
+  const [videoFailed, setVideoFailed] = useState(false)
+  const videoRef = useRef<HTMLVideoElement>(null)
+  const audioRef = useRef<HTMLAudioElement>(null)
   const clipEndRef = useRef<number | null>(null)
+  const pendingSeekRef = useRef<number | null>(null)
   const programmaticPlayRef = useRef(false)
   const [activeTimeMs, setActiveTimeMs] = useState<number | null>(null)
-  useReleaseMediaOnUnmount(ref, url)
-  const value = (draft.transcript ?? outputs.transcript) as Transcript | undefined
-  return value ? <div className="space-y-3">{url && <audio
-    ref={ref}
-    controls
-    preload="metadata"
-    src={url}
-    onTimeUpdate={(event) => {
-      const el = event.currentTarget
-      setActiveTimeMs(Math.round(el.currentTime * 1000))
-      if (clipEndRef.current !== null && el.currentTime >= clipEndRef.current) {
-        el.pause()
-        clipEndRef.current = null
-      }
-    }}
-    onPlay={() => {
-      if (!programmaticPlayRef.current) clipEndRef.current = null
-      programmaticPlayRef.current = false
-    }}
-    onPause={() => {
+  const showVideo = Boolean(videoUrl) && !audioOnly && !videoFailed
+  const activeUrl = showVideo ? videoUrl : audioUrl
+  useEffect(() => { setVideoFailed(false) }, [videoUrl])
+  useReleaseMediaOnUnmount(videoRef, showVideo ? videoUrl : '')
+  useReleaseMediaOnUnmount(audioRef, !showVideo ? audioUrl : '')
+  const activeMedia = (): HTMLMediaElement | null => (showVideo ? videoRef.current : audioRef.current)
+  function switchMediaMode(nextAudioOnly: boolean) {
+    const current = activeMedia()
+    if (current && Number.isFinite(current.currentTime) && current.currentTime > 0) {
+      pendingSeekRef.current = current.currentTime
+    }
+    current?.pause?.()
+    setAudioOnly(nextAudioOnly)
+  }
+  function handleLoadedMetadata(event: SyntheticEvent<HTMLMediaElement>) {
+    if (pendingSeekRef.current !== null) {
+      event.currentTarget.currentTime = pendingSeekRef.current
+      pendingSeekRef.current = null
+    }
+  }
+  function handleTimeUpdate(event: SyntheticEvent<HTMLMediaElement>) {
+    const el = event.currentTarget
+    setActiveTimeMs(Math.round(el.currentTime * 1000))
+    if (clipEndRef.current !== null && el.currentTime >= clipEndRef.current) {
+      el.pause()
       clipEndRef.current = null
-    }}
-    className="sticky top-4 z-10 h-10 w-full"
-  />}<TranscriptEditor value={value} readOnly={readOnly} activeTimeMs={activeTimeMs} onSeek={url ? (seconds, endSeconds) => {
-    const el = ref.current
-    if (!el) return
-    el.currentTime = seconds
-    clipEndRef.current = endSeconds ?? null
-    programmaticPlayRef.current = true
-    void el.play?.()?.catch?.(() => {})
-  } : undefined} onChange={(transcript) => onDraftChange({ ...draft, transcript })} /></div> : null
+    }
+  }
+  function handlePlay() {
+    if (!programmaticPlayRef.current) clipEndRef.current = null
+    programmaticPlayRef.current = false
+  }
+  function handlePause() {
+    clipEndRef.current = null
+  }
+  const value = (draft.transcript ?? outputs.transcript) as Transcript | undefined
+  return value ? <div className="space-y-3">
+    {showVideo && <div className="sticky top-3 z-20 space-y-1.5 rounded-xl border border-border bg-background/95 p-2 shadow-sm backdrop-blur-sm">
+      <video
+        ref={videoRef}
+        aria-label={tx("workflow.task.player.video.label")}
+        controls
+        preload="metadata"
+        src={videoUrl}
+        onLoadedMetadata={handleLoadedMetadata}
+        onTimeUpdate={handleTimeUpdate}
+        onPlay={handlePlay}
+        onPause={handlePause}
+        onError={() => { if (audioUrl) setVideoFailed(true) }}
+        className="max-h-56 w-full rounded-lg bg-black"
+      />
+      {audioUrl && <div className="flex justify-end">
+        <Button type="button" size="sm" variant="ghost" className="h-6 px-2 text-xs text-muted-foreground hover:text-foreground" onClick={() => switchMediaMode(true)}>
+          {tx("workflow.task.player.audio.only")}
+        </Button>
+      </div>}
+    </div>}
+    {!showVideo && audioUrl && <div className="sticky top-3 z-20 flex items-center gap-2 rounded-xl border border-border bg-background/95 p-2 shadow-sm backdrop-blur-sm">
+      <audio
+        ref={audioRef}
+        controls
+        preload="metadata"
+        src={audioUrl}
+        onLoadedMetadata={handleLoadedMetadata}
+        onTimeUpdate={handleTimeUpdate}
+        onPlay={handlePlay}
+        onPause={handlePause}
+        className="h-10 min-w-0 flex-1"
+      />
+      {videoUrl && !videoFailed && <Button type="button" size="sm" variant="outline" className="shrink-0" onClick={() => switchMediaMode(false)}>
+        {tx("workflow.task.player.show.video")}
+      </Button>}
+    </div>}
+    <TranscriptEditor
+      value={value}
+      readOnly={readOnly}
+      activeTimeMs={activeTimeMs}
+      exportFilename={transcriptSrtFilename(sourceVideo?.name, detail.taskId)}
+      onSeek={activeUrl ? (seconds, endSeconds) => {
+        const el = activeMedia()
+        if (!el) return
+        el.currentTime = seconds
+        clipEndRef.current = endSeconds ?? null
+        programmaticPlayRef.current = true
+        void el.play?.()?.catch?.(() => {})
+      } : undefined}
+      onChange={(transcript) => onDraftChange({ ...draft, transcript })}
+    />
+  </div> : null
 }
 export function TranslationNodeDetails({ detail, outputs, draft, readOnly, onDraftChange }: NodeDetailProps) {
   const value = (draft.translation ?? outputs.translation) as Translation | undefined

@@ -443,6 +443,7 @@ class TaskRunner:
         latest = revisions[-1] if revisions else None
         approved = next((r["revision"] for r in reversed(revisions) if r.get("approved")), None)
         resolved_inputs = self._gather_node_inputs_for_detail(task_id, graph, node_id)
+        source_video = self._find_task_video_artifact(task_id, graph)
 
         step_view = {**step, **({"outputs": latest["outputs"]} if latest else {})}
         return {
@@ -459,6 +460,7 @@ class TaskRunner:
                 "autoContinue": bool(node.get("autoContinue", True)),
             },
             "inputs": resolved_inputs,
+            "sourceVideo": source_video,
             "resultRevisions": [
                 {
                     "revision": r["revision"],
@@ -473,6 +475,40 @@ class TaskRunner:
             "outputRevision": latest["revision"] if latest else 0,
             "approvedRevision": approved,
         }
+
+    def _find_task_video_artifact(self, task_id: str, graph: dict[str, Any]) -> dict[str, Any] | None:
+        artifacts = self._load_artifact_index(task_id)
+        video_exts = {".mp4", ".m4v", ".mov", ".webm", ".mkv", ".avi"}
+
+        def _is_video(entry: dict[str, Any] | None) -> bool:
+            if not isinstance(entry, dict) or not entry.get("path"):
+                return False
+            path = Path(entry["path"])
+            if not path.is_file():
+                return False
+            mime = str(entry.get("mimeType") or "").lower()
+            schema = str(entry.get("schemaId") or "").lower()
+            suffix = Path(str(entry.get("name") or path.name)).suffix.lower()
+            return mime.startswith("video/") or schema.startswith("video/") or suffix in video_exts
+
+        candidates: list[dict[str, Any] | None] = [artifacts.get("input:video")]
+        for node in graph.get("nodes") or []:
+            if node.get("type") == "youdub.download":
+                candidates.append(artifacts.get(f"{node['id']}:video"))
+        for art_id, entry in artifacts.items():
+            if art_id.startswith("input:") and art_id != "input:video":
+                candidates.append(entry)
+
+        for art in candidates:
+            if _is_video(art):
+                assert art is not None
+                return {
+                    "$artifact": art["id"],
+                    "id": art["id"],
+                    "name": art["name"],
+                    "schemaId": art["schemaId"],
+                }
+        return None
 
     def _gather_node_inputs_for_detail(self, task_id: str, graph: dict[str, Any], node_id: str) -> dict[str, Any]:
         result: dict[str, Any] = {}

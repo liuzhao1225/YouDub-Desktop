@@ -6,7 +6,14 @@ import { StudioDraftStore } from '@/runtime/studio-draft'
 import { LanguageProvider } from '@/test/language-provider'
 import { type NodeTypeDefinition, type SlotMap, type TaskNodeDetail, type TaskStatus, type TaskView } from './sdk'
 import { TaskNodePage as TaskNodePageView, TaskWorkflowPanel as TaskWorkflowPanelView, TranscriptNodeDetails, TranslationNodeDetails } from './builtin/workflow-task'
-import { detectSegmentAnomalies, splitTextByPunctuation, splitTranscriptSegment } from './builtin/transcript-utils'
+import {
+  detectSegmentAnomalies,
+  formatTranscriptAsSrt,
+  splitTextByPunctuation,
+  splitTranscriptSegment,
+  splitTranscriptSegmentAt,
+  transcriptSrtFilename,
+} from './builtin/transcript-utils'
 
 import { bindTestComponent } from './test-bindings'
 const TaskNodePage = bindTestComponent(TaskNodePageView, ['request', 'navigate', 'blockNavigation', 'useQuery', 'useSlot'])
@@ -335,4 +342,121 @@ it('preserves decimals, domains, and valid contiguous timestamps when splitting 
   expect(split![0].end_ms).toBe(split![1].start_ms)
   expect(split![0].end_ms).toBeGreaterThan(split![0].start_ms)
   expect(split![1].end_ms).toBeGreaterThan(split![1].start_ms)
+})
+
+it('splits unpunctuated overlong segments manually at cursor or midpoint and formats SRT cleanly (#233)', async () => {
+  const user = userEvent.setup()
+  const data = fixture('transcript')
+  const transcript = {
+    detected_language: 'en',
+    segments: [
+      { id: 'seg-1', start_ms: 0, end_ms: 20000, text: 'This is a very long spoken sentence without any punctuation marks at all' },
+    ],
+  }
+  data.detail.step.outputs = { transcript }
+  data.detail.resultRevisions[0].outputs = { transcript }
+  mount(data)
+
+  const textarea = (await screen.findByLabelText('原文 1')) as HTMLTextAreaElement
+  expect(screen.getByText('过长句')).toBeVisible()
+  expect(screen.queryByRole('button', { name: '按标点拆分 1' })).not.toBeInTheDocument()
+
+  // Place cursor right after "This is a very long spoken sentence" (offset 35) and click manual Split
+  textarea.focus()
+  textarea.setSelectionRange(35, 35)
+  fireEvent.select(textarea)
+  await user.click(screen.getByRole('button', { name: '拆分 1' }))
+
+  expect(screen.getByLabelText('原文 1')).toHaveValue('This is a very long spoken sentence')
+  expect(screen.getByLabelText('原文 2')).toHaveValue('without any punctuation marks at all')
+  expect(screen.getByRole('button', { name: '保存订正' })).toBeEnabled()
+
+  // Midpoint split when no cursor position was recorded preserves word boundaries and CJK midpoints
+  const enMid = splitTranscriptSegmentAt(
+    [{ id: 'seg-a', start_ms: 1000, end_ms: 5000, text: 'alpha beta gamma delta' }],
+    0,
+  )
+  expect(enMid?.map((s) => s.text)).toEqual(['alpha beta', 'gamma delta'])
+  expect(enMid?.[0].end_ms).toBe(enMid?.[1].start_ms)
+
+  const zhMid = splitTranscriptSegmentAt(
+    [{ id: 'seg-zh', start_ms: 0, end_ms: 4000, text: '这是一段没有标点符号的长句子测试' }],
+    0,
+  )
+  expect(zhMid?.map((s) => s.text)).toEqual(['这是一段没有标点', '符号的长句子测试'])
+  expect(zhMid?.[1].id).toBe('seg-zh-part-2')
+
+  // SRT formatting & filename helpers
+  expect(formatTranscriptAsSrt([
+    { id: '1', start_ms: 0, end_ms: 1500, text: 'First line' },
+    { id: '2', start_ms: 1500, end_ms: 3661250, text: 'Second line' },
+  ])).toBe('1\n00:00:00,000 --> 00:00:01,500\nFirst line\n\n2\n00:00:01,500 --> 01:01:01,250\nSecond line\n')
+  expect(transcriptSrtFilename('video-lecture.mp4', 'task-1')).toBe('lecture.srt')
+  expect(transcriptSrtFilename(null, 'task-1')).toBe('transcript-task-1.srt')
+})
+
+it('renders sticky source video player with seek, audio-only toggle, and live SRT export (#233)', async () => {
+  const user = userEvent.setup()
+  const data = fixture('transcript')
+  data.detail.inputs = { audio: { id: 'prepare:sourceAudio', schemaId: 'audio/wav/v1' } }
+  data.detail.sourceVideo = { id: 'input:video', name: 'video-demo.mp4', schemaId: 'video/mp4/v1' }
+  mount(data)
+
+  const video = (await screen.findByLabelText('源视频预览')) as HTMLVideoElement
+  expect(video.tagName).toBe('VIDEO')
+  expect(video.getAttribute('src')).toContain('/api/tasks/task/artifacts/input%3Avideo')
+  expect(video.parentElement?.className).toContain('sticky')
+
+  const playSpy = vi.spyOn(video, 'play').mockResolvedValue(undefined)
+  const pauseSpy = vi.spyOn(video, 'pause').mockImplementation(() => {})
+  await user.click(screen.getByRole('button', { name: '跳到此句 1' }))
+  expect(video.currentTime).toBe(0)
+  expect(playSpy).toHaveBeenCalled()
+
+  // Switch to audio-only mode and back to video
+  video.currentTime = 0.5
+  await user.click(screen.getByRole('button', { name: '仅音频' }))
+  expect(pauseSpy).toHaveBeenCalled()
+  expect(screen.queryByLabelText('源视频预览')).not.toBeInTheDocument()
+  const audio = document.querySelector('audio') as HTMLAudioElement
+  expect(audio).not.toBeNull()
+  fireEvent.loadedMetadata(audio)
+  expect(audio.currentTime).toBe(0.5)
+
+  await user.click(screen.getByRole('button', { name: '显示视频' }))
+  const restoredVideo = await screen.findByLabelText('源视频预览')
+  expect(restoredVideo).toBeInTheDocument()
+
+  // Video load error falls back gracefully to audio player
+  fireEvent.error(restoredVideo)
+  expect(screen.queryByLabelText('源视频预览')).not.toBeInTheDocument()
+  expect(document.querySelector('audio')).not.toBeNull()
+
+  // Export live edited transcript as .srt
+  fireEvent.change(screen.getByLabelText('原文 1'), { target: { value: 'Edited subtitle line' } })
+  const createdBlobs: Blob[] = []
+  const origCreate = URL.createObjectURL
+  const origRevoke = URL.revokeObjectURL
+  URL.createObjectURL = vi.fn((blob: Blob | MediaSource) => {
+    createdBlobs.push(blob as Blob)
+    return 'blob:test-srt'
+  })
+  URL.revokeObjectURL = vi.fn()
+  const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {})
+  try {
+    await user.click(screen.getByRole('button', { name: '导出为字幕...' }))
+    expect(createdBlobs).toHaveLength(1)
+    expect(clickSpy).toHaveBeenCalled()
+    const exportedText = await new Promise<string>((resolve, reject) => {
+      const reader = new FileReader()
+      reader.onload = () => resolve(String(reader.result))
+      reader.onerror = () => reject(reader.error)
+      reader.readAsText(createdBlobs[0])
+    })
+    expect(exportedText).toBe('1\n00:00:00,000 --> 00:00:01,000\nEdited subtitle line\n')
+  } finally {
+    clickSpy.mockRestore()
+    URL.createObjectURL = origCreate
+    URL.revokeObjectURL = origRevoke
+  }
 })

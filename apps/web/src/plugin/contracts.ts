@@ -80,5 +80,6 @@ export type NodeResultRevision = { revision: number; parentRevision?: number | n
 export type TaskNodeDetail = {
   taskId: string; nodeId: string; taskRevision: number; attempt: number; status: TaskStatus
   step: TaskStep & { outputs?: JsonObject }; spec: { operation: string; input: JsonObject; outputs: NodeOutputPort[]; autoContinue?: boolean }
-  inputs: JsonObject; resultRevisions: NodeResultRevision[]; outputRevision: number; approvedRevision?: number | null
+  inputs: JsonObject; sourceVideo?: { id: string; name?: string; schemaId: string } | null
+  resultRevisions: NodeResultRevision[]; outputRevision: number; approvedRevision?: number | null
 }
