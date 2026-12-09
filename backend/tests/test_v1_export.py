@@ -614,3 +614,47 @@ def test_real_dubbing_export_stream_copies_h264_and_transcodes_mpeg4(context):
     ], check=True, capture_output=True, text=True).stdout)
     video_stream = next(s for s in probe["streams"] if s["codec_type"] == "video")
     assert (video_stream["codec_name"], video_stream["pix_fmt"]) == ("h264", "yuv420p")
+
+
+def test_export_without_translation_writes_source_subtitles_only_when_no_video(context):
+    files = {k: v for k, v in context.input_files.items() if k not in {"translation", "video"}}
+    ctx = replace(context, input_files=files)
+    result = export.run(ctx, lambda *_: None, output_dir=ctx.work_dir / "out_source_only")
+    assert set(result.output_files) == {"source_subtitles"}
+    assert "Hello" in result.output_files["source_subtitles"].read_text(encoding="utf-8")
+    assert not (ctx.work_dir / "out_source_only" / "translated.srt").exists()
+
+
+def test_export_without_translation_burns_source_srt_or_skips_burn_when_disabled(monkeypatch, context):
+    files = {k: v for k, v in context.input_files.items() if k != "translation"}
+    ctx = replace(context, input_files=files)
+    commands: list[list[str]] = []
+
+    def fake_run_media(command, **kwargs):
+        commands.append(command)
+        Path(command[-1]).write_bytes(b"rendered-source-video")
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr(media, "_run_media", fake_run_media)
+
+    res_burn = export.run(ctx, lambda *_: None, output_dir=ctx.work_dir / "out_burn", burn_subtitles=True)
+    assert set(res_burn.output_files) == {"source_subtitles", "video"}
+    assert "filename=source.srt" in commands[0][commands[0].index("-vf") + 1]
+    assert "FontSize=18" in commands[0][commands[0].index("-vf") + 1]
+
+    res_no_burn = export.run(ctx, lambda *_: None, output_dir=ctx.work_dir / "out_no_burn", burn_subtitles=False)
+    assert set(res_no_burn.output_files) == {"source_subtitles", "video"}
+    assert "-vf" not in commands[1]
+
+
+def test_export_without_translation_rejects_prepared_cues(context):
+    files = {k: v for k, v in context.input_files.items() if k != "translation"}
+    ctx = replace(context, input_files=files)
+    with pytest.raises(ApiError) as error:
+        export.run(
+            ctx,
+            lambda *_: None,
+            output_dir=ctx.work_dir / "out_bad",
+            prepared_cues=[(0, 400, "Hello")],
+        )
+    assert error.value.content["error"]["code"] == "INVALID_PROVIDER_RESULT"

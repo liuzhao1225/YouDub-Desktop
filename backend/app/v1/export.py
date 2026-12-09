@@ -296,6 +296,7 @@ def _build_export_command(
     video: Path,
     audio: Path | None,
     subtitle_style: str | None,
+    subtitle_filename: str = "translated.srt",
     encoder: str,
     final_video: Path,
 ) -> list[str]:
@@ -306,7 +307,7 @@ def _build_export_command(
     if audio is not None:
         command.extend(["-i", str(audio.resolve())])
     if subtitle_style is not None:
-        command.extend(["-vf", f"subtitles=filename=translated.srt:force_style='{subtitle_style}'"])
+        command.extend(["-vf", f"subtitles=filename={subtitle_filename}:force_style='{subtitle_style}'"])
     command.extend(["-map", "0:v:0", "-map", "1:a:0" if audio is not None else "0:a:0"])
     if encoder == "copy":
         command.extend(["-c:v", "copy"])
@@ -320,21 +321,29 @@ def _build_export_command(
 
 
 def run(context: StageContext, progress: Callable[[float | None, str], None], *,
-        output_dir: Path, prepared_cues: list[tuple[int, int, str]] | None = None) -> Completed:
+        output_dir: Path, prepared_cues: list[tuple[int, int, str]] | None = None,
+        burn_subtitles: bool | None = None) -> Completed:
     include_subtitles = context.config.output_mode in {"subtitles", "both"}
     include_dubbing = context.config.output_mode in {"dubbing", "both"}
+    should_burn_subtitles = include_subtitles and (True if burn_subtitles is None else burn_subtitles)
     context.check_cancel()
     video = _input_file(context, "video") if "video" in context.input_files else None
     info = _read_json(context, "media_info")
     transcript = read_transcript(_input_file(context, "transcript"), stage="export")
-    translation = read_translation(_input_file(context, "translation"), transcript, stage="export")
-    if translation.target_language != context.config.target_language:
+    translation = (
+        read_translation(_input_file(context, "translation"), transcript, stage="export")
+        if "translation" in context.input_files
+        else None
+    )
+    if translation is not None and translation.target_language != context.config.target_language:
         raise _invalid("Translation language does not match the task configuration.")
+    if translation is None and prepared_cues is not None:
+        raise _invalid("Aligned subtitles require a translation input.")
     required_fields = ("duration_ms", "width", "height") if video is not None else ("duration_ms",)
     for key in required_fields:
         if type(info.get(key)) is not int or info[key] <= 0:
             raise _invalid(f"Source media {key} is invalid.")
-    rows = _subtitle_rows(transcript, translation)
+    rows = _subtitle_rows(transcript, translation) if translation is not None else [(item, "") for item in transcript.segments]
     output = output_dir
     output.mkdir(parents=True, exist_ok=True)
     source_srt, translated_srt = output / "source.srt", output / "translated.srt"
@@ -361,16 +370,19 @@ def run(context: StageContext, progress: Callable[[float | None, str], None], *,
                 shutil.copyfile(mixed_audio, final_audio)
         context.check_cancel()
         outputs["audio"] = final_audio
-        translated_rows = [(segment.model_copy(update={
-            "start_ms": aligned[segment.id].dubbed_start_ms, "end_ms": aligned[segment.id].dubbed_end_ms,
-        }), text) for segment, text in rows]
+        if translation is not None:
+            translated_rows = [(segment.model_copy(update={
+                "start_ms": aligned[segment.id].dubbed_start_ms, "end_ms": aligned[segment.id].dubbed_end_ms,
+            }), text) for segment, text in rows]
     if include_subtitles:
-        if prepared_cues is not None:
+        if translation is not None and prepared_cues is not None:
             _validate_prepared_cues(prepared_cues, translated_rows, info["duration_ms"])
         _write_srt(source_srt, rows, translated=False, language=transcript.detected_language)
-        _write_srt(translated_srt, translated_rows, translated=True,
-                   language=translation.target_language, aligned_cues=prepared_cues)
-        outputs.update(source_subtitles=source_srt, translated_subtitles=translated_srt)
+        outputs["source_subtitles"] = source_srt
+        if translation is not None:
+            _write_srt(translated_srt, translated_rows, translated=True,
+                       language=translation.target_language, aligned_cues=prepared_cues)
+            outputs["translated_subtitles"] = translated_srt
     if video is None:
         progress(1.0, "Output media is ready")
         return Completed(output_files=outputs)
@@ -378,12 +390,14 @@ def run(context: StageContext, progress: Callable[[float | None, str], None], *,
     final_video = output / "video.mp4"
     ffmpeg_exec = ffmpeg_binary()
     subtitle_style: str | None = None
-    if include_subtitles:
+    subtitle_filename = "translated.srt" if translation is not None else "source.srt"
+    if should_burn_subtitles:
+        burn_language = translation.target_language if translation is not None else transcript.detected_language
         orientation = "portrait" if info["height"] > info["width"] else "landscape"
         subtitle_style = subtitle_style_for_orientation(
             orientation,
-            _font(context.config.target_language),
-            context.config.target_language,
+            _font(burn_language),
+            burn_language,
         )
 
     def _can_stream_copy_video() -> bool:
@@ -428,6 +442,7 @@ def run(context: StageContext, progress: Callable[[float | None, str], None], *,
             video=video,
             audio=outputs["audio"] if include_dubbing else None,
             subtitle_style=subtitle_style,
+            subtitle_filename=subtitle_filename,
             encoder=encoder,
             final_video=final_video,
         )

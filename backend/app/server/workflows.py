@@ -861,7 +861,7 @@ def build_node_types(settings: SettingsStore, resources: ResourceManager) -> lis
                     "label": _lt("Translation", zh="译文文稿", ja="翻訳文"),
                     "kind": "json",
                     "acceptedSchemaIds": ["youdub.translation/v1"],
-                    "required": True,
+                    "required": False,
                 },
                 {
                     "id": "finalAudio",
@@ -1433,12 +1433,44 @@ def validate_workflow_document(
                         "message": f"Required input {inp['id']} on node {nid} is not connected.",
                     }
                 )
+        if (
+            ndef["type"] == "youdub.export"
+            and (nid, "alignedSubtitles") in wired_inputs
+            and (nid, "translation") not in wired_inputs
+        ):
+            diagnostics.append(
+                {
+                    "nodeId": nid,
+                    "portId": "translation",
+                    "code": "MISSING_REQUIRED_INPUT",
+                    "message": f"Aligned subtitles on node {nid} require the translation input to be connected.",
+                }
+            )
 
     for g_out in document.get("outputs") or []:
         src = g_out.get("source") or {}
         src_nid = src.get("nodeId")
         if src_nid != "$inputs" and src_nid not in node_map:
             diagnostics.append({"code": "INVALID_OUTPUT", "message": f"Workflow output references unknown node {src_nid}."})
+            continue
+        if (
+            g_out.get("required", True)
+            and src_nid in node_defs
+            and node_defs[src_nid]["type"] == "youdub.export"
+            and src.get("portId") == "translatedSubtitles"
+            and (src_nid, "translation") not in wired_inputs
+        ):
+            diagnostics.append(
+                {
+                    "nodeId": src_nid,
+                    "portId": "translation",
+                    "code": "MISSING_REQUIRED_INPUT",
+                    "message": (
+                        f"Required workflow output {g_out.get('id')!r} exports translatedSubtitles, "
+                        f"which requires translation to be connected on node {src_nid}."
+                    ),
+                }
+            )
 
     # Topological sort (Kahn) preserving definition order for determinism
     order_index = {node["id"]: idx for idx, node in enumerate(nodes) if node.get("id") in node_map}

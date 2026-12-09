@@ -390,14 +390,16 @@ def execute_spec(spec: dict[str, Any]) -> dict[str, Any]:
         from ..v1 import export
 
         has_dub = "finalAudio" in input_files and "dubbedTimeline" in input_files
-        want_subs = bool(cfg.get("renderSubtitles", True)) or bool(spec.get("hasSubtitles", False))
+        render_subs = bool(cfg.get("renderSubtitles", True))
+        want_subs = render_subs or bool(spec.get("hasSubtitles", False))
         mode = "both" if (has_dub and want_subs) else "dubbing" if has_dub else "subtitles"
         task_cfg = task_cfg.model_copy(update={"output_mode": mode})
         exp_inputs: dict[str, Path] = {
             "media_info": input_files["mediaInfo"],
             "transcript": input_files["transcript"],
-            "translation": input_files["translation"],
         }
+        if "translation" in input_files:
+            exp_inputs["translation"] = input_files["translation"]
         if "video" in input_files:
             exp_inputs["video"] = input_files["video"]
         if has_dub:
@@ -409,7 +411,13 @@ def execute_spec(spec: dict[str, Any]) -> dict[str, Any]:
             prepared_cues = [(c["start_ms"], c["end_ms"], c["text"]) for c in raw_cues["cues"]]
         out_dir = work_dir / "export_out"
         ctx = StageContext(stage="export", config=task_cfg, input_files=exp_inputs, work_dir=work_dir, check_cancel=_noop_cancel)
-        completed = export.run(ctx, _progress, output_dir=out_dir, prepared_cues=prepared_cues)
+        completed = export.run(
+            ctx,
+            _progress,
+            output_dir=out_dir,
+            prepared_cues=prepared_cues,
+            burn_subtitles=render_subs,
+        )
         port_key_map = {
             "source_subtitles": "sourceSubtitles",
             "translated_subtitles": "translatedSubtitles",

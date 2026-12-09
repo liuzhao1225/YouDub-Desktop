@@ -463,7 +463,7 @@ def test_stage_worker_export_port_mapping_keep_bg_false_and_japanese_alignment(m
     aud.write_bytes(b"wav")
     mi.write_text(json.dumps({"duration_ms": 2000, "width": 320, "height": 180}), encoding="utf-8")
 
-    def fake_export_run(_ctx, _progress, *, output_dir: Path, prepared_cues=None):
+    def fake_export_run(_ctx, _progress, *, output_dir: Path, prepared_cues=None, burn_subtitles=None):
         output_dir.mkdir(parents=True, exist_ok=True)
         f_vid = output_dir / "video.mp4"
         f_aud = output_dir / "audio.wav"
@@ -1402,3 +1402,143 @@ def test_import_translation_node_validation_and_end_to_end_review(tmp_path):
         tgt_step = next(s for s in bad_task["steps"] if s["id"] == "import_tgt")
         assert tgt_step["status"] == "failed"
         assert tgt_step["error"]["code"] == "INVALID_SUBTITLES"
+
+
+def test_export_node_translation_input_is_optional_and_validated(tmp_path: Path):
+    """Export node accepts workflows without translation and exports sourceSubtitles cleanly (#234)."""
+    from backend.app.server.stage_worker import execute_spec
+
+    app, client = _make_client(tmp_path)
+    with client:
+        client.post("/api/setup", json={"action": "configure", "path": str(tmp_path / "data")})
+        node_types = client.get("/api/node-types").json()["items"]
+        export_def = next(nt for nt in node_types if nt["type"] == "youdub.export")
+        translation_port = next(p for p in export_def["inputs"] if p["id"] == "translation")
+        assert translation_port["required"] is False
+
+        # Workflow: video -> prepare -> recognize -> export (no translation), outputting sourceSubtitles only
+        doc = {
+            "format": "youdub.workflow",
+            "formatVersion": 1,
+            "id": "source-subtitles-only",
+            "title": "Source Subtitles Only",
+            "nodes": [
+                {
+                    "id": "prepare",
+                    "type": "youdub.prepare",
+                    "typeVersion": "1.0.0",
+                    "provider": {"id": "youdub.media"},
+                    "config": {},
+                    "autoContinue": True,
+                },
+                {
+                    "id": "recognize",
+                    "type": "youdub.transcribe",
+                    "typeVersion": "1.0.0",
+                    "provider": {"id": "whisper", "model": "large-v3-turbo", "device": "cpu"},
+                    "config": {"sourceLanguage": "auto", "initialPrompt": ""},
+                    "autoContinue": True,
+                },
+                {
+                    "id": "export",
+                    "type": "youdub.export",
+                    "typeVersion": "1.0.0",
+                    "provider": {"id": "youdub.media"},
+                    "config": {"sourceLanguage": "auto", "targetLanguage": "zh", "renderSubtitles": False},
+                    "autoContinue": True,
+                },
+            ],
+            "edges": [
+                {"id": "e1", "source": {"nodeId": "$inputs", "portId": "video"}, "target": {"nodeId": "prepare", "portId": "video"}},
+                {"id": "e2", "source": {"nodeId": "prepare", "portId": "sourceAudio"}, "target": {"nodeId": "recognize", "portId": "audio"}},
+                {"id": "e3", "source": {"nodeId": "prepare", "portId": "mediaInfo"}, "target": {"nodeId": "recognize", "portId": "mediaInfo"}},
+                {"id": "e4", "source": {"nodeId": "prepare", "portId": "mediaInfo"}, "target": {"nodeId": "export", "portId": "mediaInfo"}},
+                {"id": "e5", "source": {"nodeId": "recognize", "portId": "transcript"}, "target": {"nodeId": "export", "portId": "transcript"}},
+            ],
+            "inputs": [{"id": "video", "label": "Video", "required": True, "kind": "artifact", "schemaId": "file/v1"}],
+            "outputs": [
+                {
+                    "id": "source-subtitles",
+                    "label": "Original subtitles",
+                    "kind": "artifact",
+                    "schemaId": "application/x-subrip/v1",
+                    "required": True,
+                    "source": {"nodeId": "export", "portId": "sourceSubtitles"},
+                }
+            ],
+            "presentation": {"positions": {}, "viewport": {"x": 0, "y": 0, "zoom": 1}},
+        }
+
+        res_ok = client.post("/api/workflow-documents/validate", json={"document": doc}).json()
+        assert res_ok["valid"] is True
+
+        # Required translatedSubtitles output without translation edge must fail validation fast.
+        doc_bad_out = {
+            **doc,
+            "outputs": [
+                *doc["outputs"],
+                {
+                    "id": "translated-subtitles",
+                    "label": "Translated subtitles",
+                    "kind": "artifact",
+                    "schemaId": "application/x-subrip/v1",
+                    "required": True,
+                    "source": {"nodeId": "export", "portId": "translatedSubtitles"},
+                },
+            ],
+        }
+        res_bad = client.post("/api/workflow-documents/validate", json={"document": doc_bad_out}).json()
+        assert res_bad["valid"] is False
+        assert any(d["code"] == "MISSING_REQUIRED_INPUT" and d.get("portId") == "translation" for d in res_bad["diagnostics"])
+
+        # Optional translatedSubtitles output without translation edge stays valid.
+        doc_opt_out = {
+            **doc,
+            "outputs": [
+                *doc["outputs"],
+                {
+                    "id": "translated-subtitles",
+                    "label": "Translated subtitles",
+                    "kind": "artifact",
+                    "schemaId": "application/x-subrip/v1",
+                    "required": False,
+                    "source": {"nodeId": "export", "portId": "translatedSubtitles"},
+                },
+            ],
+        }
+        res_opt = client.post("/api/workflow-documents/validate", json={"document": doc_opt_out}).json()
+        assert res_opt["valid"] is True
+
+    # Stage worker executes media.export/v1 cleanly without translation input.
+    work_exp = tmp_path / "export_no_tl"
+    work_exp.mkdir()
+    mi = work_exp / "media.json"
+    tr = work_exp / "transcript.json"
+    mi.write_text(json.dumps({"duration_ms": 2000, "width": 320, "height": 180}), encoding="utf-8")
+    tr.write_text(
+        json.dumps(
+            {
+                "detected_language": "en",
+                "segments": [
+                    {"id": "s1", "start_ms": 0, "end_ms": 1000, "text": "Hello world."},
+                    {"id": "s2", "start_ms": 1100, "end_ms": 2000, "text": "Second line."},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    out = execute_spec(
+        {
+            "operation": "media.export/v1",
+            "workDir": str(work_exp),
+            "config": {"targetLanguage": "zh", "renderSubtitles": False},
+            "provider": {"id": "youdub.media"},
+            "inputFiles": {"mediaInfo": str(mi), "transcript": str(tr)},
+            "hasDubbing": False,
+            "hasSubtitles": True,
+        }
+    )
+    assert set(out["artifacts"].keys()) == {"sourceSubtitles"}
+    srt_text = Path(out["artifacts"]["sourceSubtitles"]).read_text(encoding="utf-8")
+    assert "Hello world" in srt_text
+    assert "Second line" in srt_text
