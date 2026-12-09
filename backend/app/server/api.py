@@ -229,10 +229,30 @@ def create_app(
     async def get_setup() -> dict[str, Any]:
         return await asyncio.to_thread(resources.setup_state)
 
+    def _guard_data_dir_switch(raw_path: str | None) -> bool:
+        if raw_path is None:
+            return False
+        candidate_str = raw_path.strip()
+        if not candidate_str:
+            return False
+        current = settings.data_path()
+        data_changed = current is None or Path(candidate_str).expanduser().resolve() != current
+        if data_changed and runner.has_active_runs():
+            raise AppError(
+                409,
+                "TASK_ACTIVE",
+                "Cancel active tasks before switching the workspace data directory.",
+            )
+        return data_changed
+
     @app.post("/api/setup")
     async def post_setup(request: Request) -> dict[str, Any]:
         body = await request.json()
-        state = resources.handle_setup_post(body if isinstance(body, dict) else {})
+        payload = body if isinstance(body, dict) else {}
+        if payload.get("action") == "configure":
+            raw_path = payload.get("path")
+            _guard_data_dir_switch(str(raw_path) if raw_path is not None else None)
+        state = resources.handle_setup_post(payload)
         _sync_storage()
         return state
 
@@ -242,13 +262,7 @@ def create_app(
 
     @app.patch("/api/settings")
     async def patch_settings(body: SettingsPatchBody) -> dict[str, Any]:
-        data_changed = body.data_dir is not None and body.data_dir != settings.config.data_dir
-        if data_changed and runner.has_active_runs():
-            raise AppError(
-                409,
-                "TASK_ACTIVE",
-                "Cancel active tasks before switching the workspace data directory.",
-            )
+        data_changed = _guard_data_dir_switch(body.data_dir)
         settings.update_general(
             ui_language=body.ui_language,
             theme=body.theme,

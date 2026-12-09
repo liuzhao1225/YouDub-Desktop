@@ -12,6 +12,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import urllib.parse
 import uuid
 from pathlib import Path
@@ -83,6 +84,7 @@ class TaskRunner:
         self.events = events
         self.llm_transport = llm_transport
         self._active_runs: dict[str, asyncio.Task[None]] = {}
+        self._pending_starts: dict[str, dict[str, bool]] = {}
         self._active_procs: dict[str, set[asyncio.subprocess.Process]] = {}
         self._cancel_flags: set[str] = set()
         self._cancel_events: dict[str, asyncio.Event] = {}
@@ -98,7 +100,7 @@ class TaskRunner:
         return root
 
     def has_active_runs(self) -> bool:
-        return any(not task.done() for task in self._active_runs.values())
+        return bool(self._pending_starts) or any(not task.done() for task in self._active_runs.values())
 
     def task_dir(self, task_id: str) -> Path:
         return self._data_root() / "tasks" / task_id
@@ -299,8 +301,27 @@ class TaskRunner:
         # Extract thumbnail immediately if an input video was uploaded
         video_art = artifacts.get("input:video")
         if video_art:
-            await asyncio.to_thread(self._maybe_extract_cover, tid, Path(video_art["path"]))
-            task = self.db.get_task(tid)
+            pending = {"cancelled": False, "deleted": False}
+            self._pending_starts[tid] = pending
+            try:
+                cover_bytes, cover_error = await asyncio.to_thread(
+                    self._maybe_extract_cover, Path(video_art["path"])
+                )
+                if pending["deleted"]:
+                    raise AppError(404, "TASK_NOT_FOUND", f"Task {tid!r} does not exist.")
+                if pending["cancelled"]:
+                    return self.db.get_task(tid)
+                task = self.db.get_task(tid)
+                if task["status"] != "queued" or task["attempt"] != 1:
+                    return task
+                if cover_bytes is not None:
+                    (self.task_dir(tid) / "cover.jpg").write_bytes(cover_bytes)
+                    task = self.db.update_task(tid, cover_path="cover.jpg")
+                elif cover_error:
+                    self.append_log(tid, cover_error)
+            finally:
+                if self._pending_starts.get(tid) is pending:
+                    self._pending_starts.pop(tid, None)
 
         self.append_log(tid, f"Task queued: {resolved_source_name}")
         self.events.publish("task.updated", {"taskId": tid, "status": "queued"})
@@ -335,6 +356,9 @@ class TaskRunner:
             expected_attempt=expected_attempt,
             expected_revision=expected_revision,
         )
+        pending = self._pending_starts.get(task_id)
+        if pending is not None:
+            pending["cancelled"] = True
         self._cancel_flags.add(task_id)
         cancel_event = self._cancel_events.get(task_id)
         if cancel_event is not None:
@@ -352,6 +376,7 @@ class TaskRunner:
                 for s in updated["steps"]
             ]
             updated = self.db.update_task(task_id, status="cancelled", steps=steps, message="Cancelled")
+            self._cancel_flags.discard(task_id)
         self.events.publish("task.updated", {"taskId": task_id, "status": updated["status"]})
         return updated
 
@@ -388,10 +413,14 @@ class TaskRunner:
 
     def delete_task(self, task_id: str, *, expected_attempt: int | None = None) -> None:
         self.db.delete_task(task_id, expected_attempt=expected_attempt)
+        pending = self._pending_starts.pop(task_id, None)
+        if pending is not None:
+            pending["deleted"] = True
         self._artifact_cache.pop(task_id, None)
         tdir = self.task_dir(task_id)
         if tdir.is_dir():
             shutil.rmtree(tdir, ignore_errors=True)
+        self._cancel_flags.discard(task_id)
         self.events.publish("task.deleted", {"taskId": task_id})
 
     # ------------------------------------------------------------------
@@ -944,16 +973,14 @@ class TaskRunner:
         reason = proc.stderr.decode(errors="replace").strip() or "Video contains no decodable frame."
         raise AppError(422, "INVALID_MEDIA", f"Could not extract a video frame: {reason}")
 
-    def _maybe_extract_cover(self, task_id: str, video_path: Path) -> Path | None:
-        frame_path = video_path.with_suffix(".cover.jpg")
-        try:
-            self._extract_cover_frame(video_path, frame_path)
-        except AppError as exc:
-            self.append_log(task_id, exc.message)
-            return None
-        shutil.copy2(frame_path, self.task_dir(task_id) / "cover.jpg")
-        self.db.update_task(task_id, cover_path="cover.jpg")
-        return frame_path
+    def _maybe_extract_cover(self, video_path: Path) -> tuple[bytes | None, str | None]:
+        with tempfile.TemporaryDirectory(prefix="youdub-cover-") as tmp_dir:
+            frame_path = Path(tmp_dir) / "cover.jpg"
+            try:
+                self._extract_cover_frame(video_path, frame_path)
+            except AppError as exc:
+                return None, exc.message
+            return frame_path.read_bytes(), None
 
     def _register_node_artifacts(
         self, task_id: str, node_id: str, paths: dict[str, str], *, port_schemas: dict[str, str] | None = None,
@@ -1156,7 +1183,17 @@ class TaskRunner:
                         shutil.copy2(cover_path, task_cover)
                     self.db.update_task(task_id, cover_path="cover.jpg")
                 else:
-                    cover_path = await asyncio.to_thread(self._maybe_extract_cover, task_id, media_path)
+                    cover_bytes, cover_error = await asyncio.to_thread(self._maybe_extract_cover, media_path)
+                    self._check_not_cancelled(task_id)
+                    if cover_bytes is not None:
+                        cover_path = media_path.with_suffix(".cover.jpg")
+                        cover_path.write_bytes(cover_bytes)
+                        (self.task_dir(task_id) / "cover.jpg").write_bytes(cover_bytes)
+                        self.db.update_task(task_id, cover_path="cover.jpg")
+                    else:
+                        cover_path = None
+                        if cover_error:
+                            self.append_log(task_id, cover_error)
                 if cover_path is not None:
                     artifacts_to_register["cover"] = str(cover_path)
             title = str(meta.get("title") or "").strip()

@@ -820,3 +820,343 @@ def test_parallel_review_approval_stale_cancel_and_real_subprocess_reap(monkeypa
             time.sleep(0.005)
         assert t["status"] == "failed" and t["error"]["code"] == "TRANSLATION_FAILED"
         assert time.monotonic() - started_at < 3.0
+
+
+def test_upload_cover_extraction_cancel_retry_and_delete_races(monkeypatch, tmp_path):
+    import asyncio
+    import threading
+
+    import httpx
+
+    from backend.app.server.errors import AppError
+
+    app = create_app(config_dir=tmp_path / "cfg")
+    runner = app.state.runner
+    executed_tasks: list[str] = []
+    published_events: list[tuple[str, dict]] = []
+
+    orig_publish = app.state.events.publish
+
+    def record_publish(event_type: str, payload: dict | None = None) -> None:
+        published_events.append((event_type, dict(payload or {})))
+        orig_publish(event_type, payload)
+
+    monkeypatch.setattr(app.state.events, "publish", record_publish)
+
+    async def fake_subprocess(task_id: str, node_id: str, spec: dict):
+        executed_tasks.append(task_id)
+        out = Path(spec["workDir"]) / "out.bin"
+        out.write_bytes(b"ok")
+        op = spec["operation"]
+        if op == "media.prepare/v1":
+            return {"artifacts": {"sourceAudio": str(out)}, "outputs": {"mediaInfo": {"duration_ms": 1000}}}
+        if op == "speech.transcribe/v1":
+            return {"outputs": {"transcript": {"detected_language": "en", "segments": [{"id": "s1", "start_ms": 0, "end_ms": 1000, "text": "Hi"}]}}}
+        if op == "media.export/v1":
+            return {"artifacts": {"video": str(out), "sourceSubtitles": str(out), "translatedSubtitles": str(out)}}
+        raise AssertionError(f"Unexpected stage {op}")
+
+    async def fake_translate(transcript, **_kwargs):
+        return {"source_language": "en", "target_language": "zh", "segments": [{"segment_id": "s1", "text": "你好"}]}
+
+    monkeypatch.setattr(runner, "_run_stage_subprocess", fake_subprocess)
+    monkeypatch.setattr("backend.app.server.dag.translate_transcript", fake_translate)
+
+    async def _run() -> None:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            setup = await client.post("/api/setup", json={"action": "configure", "path": str(tmp_path / "data")})
+            assert setup.status_code == 200
+            doc = (await client.get("/api/workflow-documents/youdub.subtitles")).json()["document"]
+            for node in doc["nodes"]:
+                node["autoContinue"] = True
+
+            async def wait_terminal(tid: str) -> dict:
+                for _ in range(400):
+                    data = (await client.get(f"/api/tasks/{tid}")).json()
+                    if data["status"] in {"succeeded", "failed", "cancelled"}:
+                        return data
+                    await asyncio.sleep(0.005)
+                raise AssertionError(f"Task {tid} did not reach terminal status")
+
+            async def wait_event(ev: threading.Event, *, timeout: float = 5.0) -> None:
+                deadline = time.monotonic() + timeout
+                while not ev.is_set():
+                    if time.monotonic() >= deadline:
+                        raise AssertionError("Timed out waiting for cover extraction gate")
+                    await asyncio.sleep(0.005)
+
+            def _install_gate(*, fail_extract: bool = False, cover_bytes: bytes = b"\xff\xd8\xff\xd9"):
+                entered = threading.Event()
+                release = threading.Event()
+
+                def gated_extract(_video_path: Path, output_path: Path) -> None:
+                    if not fail_extract:
+                        output_path.write_bytes(cover_bytes)
+                    entered.set()
+                    assert release.wait(timeout=5.0)
+                    if fail_extract:
+                        raise AppError(422, "INVALID_MEDIA", "No decodable frame")
+
+                monkeypatch.setattr(runner, "_extract_cover_frame", gated_extract)
+                return entered, release
+
+            # 1. Normal upload extracts cover and runs to completion.
+            entered, release = _install_gate()
+            release.set()
+            normal = await client.post(
+                "/api/tasks",
+                data={"request": json.dumps({"id": "upload-normal", "graphDocument": doc})},
+                files={"input.video": ("clip.mp4", b"mp4", "video/mp4")},
+            )
+            assert normal.status_code == 200, normal.text
+            assert normal.json()["cover"]["url"].startswith("/api/tasks/upload-normal/cover")
+            assert (await wait_terminal("upload-normal"))["status"] == "succeeded"
+
+            # 2. Cancel after cover frame is written but before commit must not bump revision
+            #    or spawn a runner, and a subsequent retry with cancel's revision must succeed.
+            executed_tasks.clear()
+            published_events.clear()
+            entered, release = _install_gate()
+            create_task = asyncio.create_task(
+                client.post(
+                    "/api/tasks",
+                    data={"request": json.dumps({"id": "upload-cancel", "graphDocument": doc})},
+                    files={"input.video": ("clip.mp4", b"mp4", "video/mp4")},
+                )
+            )
+            await wait_event(entered)
+            assert runner.has_active_runs() is True
+            other_ws = str(tmp_path / "other-ws")
+            assert (await client.patch("/api/settings", json={"data_dir": other_ws})).status_code == 409
+            assert (await client.post("/api/setup", json={"action": "configure", "path": other_ws})).status_code == 409
+
+            cancel_resp = await client.post("/api/tasks/upload-cancel/cancel", json={})
+            assert cancel_resp.status_code == 200, cancel_resp.text
+            cancelled = cancel_resp.json()
+            assert cancelled["status"] == "cancelled"
+            assert all(step["status"] == "cancelled" for step in cancelled["steps"])
+
+            release.set()
+            create_resp = await create_task
+            assert create_resp.status_code == 200, create_resp.text
+            assert create_resp.json()["status"] == "cancelled"
+            assert create_resp.json()["revision"] == cancelled["revision"]
+            assert create_resp.json().get("cover") is None
+            await asyncio.sleep(0.05)
+
+            after = (await client.get("/api/tasks/upload-cancel")).json()
+            assert after["status"] == "cancelled"
+            assert after["revision"] == cancelled["revision"]
+            assert "upload-cancel" not in executed_tasks
+            assert "upload-cancel" not in runner._active_runs
+            assert runner.has_active_runs() is False
+            cancel_statuses = [
+                p["status"]
+                for et, p in published_events
+                if et == "task.updated" and p.get("taskId") == "upload-cancel"
+            ]
+            assert cancel_statuses == ["cancelled"]
+
+            # 3. Manual retry after cancel-during-cover runs cleanly with optimistic revision check.
+            retry_resp = await client.post(
+                "/api/tasks/upload-cancel/retry",
+                json={"expectedAttempt": cancelled["attempt"], "expectedTaskRevision": cancelled["revision"]},
+            )
+            assert retry_resp.status_code == 200, retry_resp.text
+            assert (await wait_terminal("upload-cancel"))["status"] == "succeeded"
+            assert "upload-cancel" in executed_tasks
+
+            # 4. Cancel + immediate retry while cover extraction is STILL in flight must not emit
+            #    a stale queued event or disrupt attempt 2.
+            published_events.clear()
+            entered, release = _install_gate()
+            create_task = asyncio.create_task(
+                client.post(
+                    "/api/tasks",
+                    data={"request": json.dumps({"id": "upload-cancel-retry", "graphDocument": doc})},
+                    files={"input.video": ("clip.mp4", b"mp4", "video/mp4")},
+                )
+            )
+            await wait_event(entered)
+            assert (await client.post("/api/tasks/upload-cancel-retry/cancel", json={})).status_code == 200
+            retry_in_flight = await client.post("/api/tasks/upload-cancel-retry/retry", json={})
+            assert retry_in_flight.status_code == 200, retry_in_flight.text
+            assert (await wait_terminal("upload-cancel-retry"))["status"] == "succeeded"
+
+            release.set()
+            late_create = await create_task
+            assert late_create.status_code == 200, late_create.text
+            assert late_create.json()["attempt"] == 2
+            assert late_create.json()["status"] == "succeeded"
+            retry_statuses = [
+                p["status"]
+                for et, p in published_events
+                if et == "task.updated" and p.get("taskId") == "upload-cancel-retry"
+            ]
+            assert retry_statuses[-1] == "succeeded"
+            assert retry_statuses.count("queued") == 1
+
+            # 5. Cancel + delete while cover extraction is in flight (both success and failure paths)
+            #    must not recreate task_dir/task.log or spawn a runner.
+            for idx, fail_extract in enumerate((False, True)):
+                tid = f"upload-cancel-delete-{idx}"
+                entered, release = _install_gate(fail_extract=fail_extract)
+                create_task = asyncio.create_task(
+                    client.post(
+                        "/api/tasks",
+                        data={"request": json.dumps({"id": tid, "graphDocument": doc})},
+                        files={"input.video": ("clip.mp4", b"mp4", "video/mp4")},
+                    )
+                )
+                await wait_event(entered)
+                assert (await client.post(f"/api/tasks/{tid}/cancel", json={})).status_code == 200
+                assert (await client.delete(f"/api/tasks/{tid}")).status_code == 204
+                release.set()
+                del_create = await create_task
+                assert del_create.status_code == 404
+                assert not runner.task_dir(tid).exists()
+                assert tid not in runner._active_runs
+                assert tid not in runner._cancel_flags
+
+            # 6. Cancel + delete + recreate with SAME task_id must isolate creation A from B:
+            #    releasing A returns 404 and neither publishes A's cover nor spawns B's runner.
+            executed_tasks.clear()
+            entered_a = threading.Event()
+            release_a = threading.Event()
+            entered_b = threading.Event()
+            release_b = threading.Event()
+            cover_a = b"\xff\xd8AAA\xff\xd9"
+            cover_b = b"\xff\xd8BBB\xff\xd9"
+            calls = 0
+
+            def dual_extract(_video_path: Path, output_path: Path) -> None:
+                nonlocal calls
+                calls += 1
+                if calls == 1:
+                    output_path.write_bytes(cover_a)
+                    entered_a.set()
+                    assert release_a.wait(timeout=5.0)
+                else:
+                    output_path.write_bytes(cover_b)
+                    entered_b.set()
+                    assert release_b.wait(timeout=5.0)
+
+            monkeypatch.setattr(runner, "_extract_cover_frame", dual_extract)
+            create_a = asyncio.create_task(
+                client.post(
+                    "/api/tasks",
+                    data={"request": json.dumps({"id": "reuse-id", "sourceName": "video-A", "graphDocument": doc})},
+                    files={"input.video": ("a.mp4", b"mp4-a", "video/mp4")},
+                )
+            )
+            await wait_event(entered_a)
+            assert (await client.post("/api/tasks/reuse-id/cancel", json={})).status_code == 200
+            assert (await client.delete("/api/tasks/reuse-id")).status_code == 204
+
+            create_b = asyncio.create_task(
+                client.post(
+                    "/api/tasks",
+                    data={"request": json.dumps({"id": "reuse-id", "sourceName": "video-B", "graphDocument": doc})},
+                    files={"input.video": ("b.mp4", b"mp4-b", "video/mp4")},
+                )
+            )
+            await wait_event(entered_b)
+
+            release_a.set()
+            resp_a = await create_a
+            assert resp_a.status_code == 404
+            await asyncio.sleep(0.05)
+
+            mid_b = (await client.get("/api/tasks/reuse-id")).json()
+            assert mid_b["sourceName"] == "video-B"
+            assert mid_b["status"] == "queued"
+            assert mid_b.get("cover") is None
+            assert "reuse-id" not in executed_tasks
+            assert "reuse-id" not in runner._active_runs
+
+            release_b.set()
+            resp_b = await create_b
+            assert resp_b.status_code == 200, resp_b.text
+            assert resp_b.json()["sourceName"] == "video-B"
+            assert resp_b.json()["cover"]["url"].startswith("/api/tasks/reuse-id/cover")
+            cover_resp = await client.get(resp_b.json()["cover"]["url"])
+            assert cover_resp.status_code == 200
+            assert cover_resp.content == cover_b
+            assert (await wait_terminal("reuse-id"))["status"] == "succeeded"
+
+            # 7. Cancelled youdub.download fallback cover extraction must not delete a recreated
+            #    same-ID task's registered cover artifact when the old thread finishes with an error.
+            dl_doc = {
+                "format": "youdub.workflow",
+                "formatVersion": 1,
+                "id": "dl-cover-race",
+                "title": "Download cover race",
+                "inputs": [],
+                "nodes": [
+                    {
+                        "id": "fetch",
+                        "type": "youdub.download",
+                        "typeVersion": "1.0.0",
+                        "label": "Download",
+                        "provider": {"id": "youdub.download"},
+                        "config": {},
+                        "autoContinue": True,
+                    }
+                ],
+                "edges": [],
+                "outputs": [
+                    {
+                        "id": "cover",
+                        "label": "Cover",
+                        "kind": "artifact",
+                        "schemaId": "image/jpeg/v1",
+                        "required": True,
+                        "source": {"nodeId": "fetch", "portId": "cover"},
+                    }
+                ],
+            }
+            dl_entered_a = threading.Event()
+            dl_release_a = threading.Event()
+            dl_cover_b = b"\xff\xd8DL-B\xff\xd9"
+            dl_extract_calls = 0
+
+            def fake_download(_url, work_dir, **_kwargs):
+                video = Path(work_dir) / "source.mp4"
+                video.write_bytes(b"mp4")
+                return video, {"title": "Video"}
+
+            def dl_gated_extract(_video_path: Path, output_path: Path) -> None:
+                nonlocal dl_extract_calls
+                dl_extract_calls += 1
+                if dl_extract_calls == 1:
+                    dl_entered_a.set()
+                    assert dl_release_a.wait(timeout=5.0)
+                    raise AppError(422, "INVALID_MEDIA", "Late ffmpeg error from task A")
+                output_path.write_bytes(dl_cover_b)
+
+            monkeypatch.setattr("backend.app.server.dag.download_video", fake_download)
+            monkeypatch.setattr(runner, "_extract_cover_frame", dl_gated_extract)
+
+            dl_payload = {
+                "id": "dl-reuse",
+                "graphDocument": dl_doc,
+                "nodeRuntimeInputs": {"fetch": {"url": "https://example.com/v"}},
+            }
+            assert (await client.post("/api/tasks", json=dl_payload)).status_code == 200
+            await wait_event(dl_entered_a)
+            assert (await client.post("/api/tasks/dl-reuse/cancel", json={})).status_code == 200
+            assert (await wait_terminal("dl-reuse"))["status"] == "cancelled"
+            assert (await client.delete("/api/tasks/dl-reuse")).status_code == 204
+
+            assert (await client.post("/api/tasks", json=dl_payload)).status_code == 200
+            assert (await wait_terminal("dl-reuse"))["status"] == "succeeded"
+            art_before = await client.get("/api/tasks/dl-reuse/artifacts/fetch:cover")
+            assert art_before.status_code == 200 and art_before.content == dl_cover_b
+
+            dl_release_a.set()
+            await asyncio.sleep(0.05)
+            art_after = await client.get("/api/tasks/dl-reuse/artifacts/fetch:cover")
+            assert art_after.status_code == 200 and art_after.content == dl_cover_b
+
+    asyncio.run(_run())
