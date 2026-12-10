@@ -32,13 +32,35 @@ def test_parse_subtitle_cues_cleans_webvtt_tags_rolling_duplicates_and_overlaps(
         "00:00:01.800 --> 00:00:03.200\n"
         "Hello &amp; welcome\n\n"
         "00:00:03.000 --> 00:00:05.000\n"
-        "Hello &amp; welcome to YouDub\n"
+        "Hello &amp; welcome to YouDub\n\n"
+        "00:00:05.000 --> 00:00:06.500\n"
+        "Hello &amp; welcome to YouDub today\n"
     )
     cues = parse_subtitle_cues(vtt)
     assert cues == [
         {"start_ms": 500, "end_ms": 3200, "text": "Hello & welcome"},
         {"start_ms": 3200, "end_ms": 5000, "text": "to YouDub"},
+        {"start_ms": 5000, "end_ms": 6500, "text": "today"},
     ]
+
+
+def test_build_downloaded_subtitle_pair_checks_timing_for_equal_length_tracks():
+    source_cues = [
+        {"start_ms": 0, "end_ms": 1000, "text": "First part"},
+        {"start_ms": 1000, "end_ms": 3000, "text": "Second longer part"},
+    ]
+    target_cues = [
+        {"start_ms": 0, "end_ms": 2000, "text": "前半段合并翻译"},
+        {"start_ms": 2000, "end_ms": 3000, "text": "最后收尾"},
+    ]
+    transcript, translation = build_downloaded_subtitle_pair(
+        source_cues, target_cues, source_language="en", target_language="zh"
+    )
+    # Misaligned equal-length tracks keep target cue timing instead of discarding it.
+    assert [(s["start_ms"], s["end_ms"]) for s in transcript["segments"]] == [(0, 2000), (2000, 3000)]
+    assert transcript["segments"][0]["text"] == "First part Second longer part"
+    assert translation is not None
+    assert [s["text"] for s in translation["segments"]] == ["前半段合并翻译", "最后收尾"]
 
 
 def test_select_subtitle_lang_prefers_canonical_variants():
@@ -239,3 +261,101 @@ def test_download_subtitles_node_validation_and_end_to_end_task(tmp_path: Path, 
         detail = client.get("/api/tasks/dl-subs-task/nodes/dl_subs").json()
         assert detail["step"]["outputs"]["transcript"]["segments"][0]["text"] == "Hello world"
         assert detail["step"]["outputs"]["translation"]["segments"][0]["text"] == "你好世界"
+
+
+def test_download_subtitles_routes_through_managed_compute_subprocess_and_stage_worker(tmp_path: Path, monkeypatch):
+    from backend.app.server.stage_worker import execute_spec
+
+    app = create_app(config_dir=tmp_path / "cfg")
+    runner = app.state.runner
+    seen_specs: list[dict] = []
+
+    async def fake_subprocess(task_id: str, node_id: str, spec: dict):
+        seen_specs.append(spec)
+        work_dir = Path(spec["workDir"])
+        work_dir.mkdir(parents=True, exist_ok=True)
+        src_srt = work_dir / "source.srt"
+        src_srt.write_text("1\n00:00:00,000 --> 00:00:01,500\nSubprocess line\n", encoding="utf-8")
+        return {
+            "artifacts": {"sourceSubtitles": str(src_srt)},
+            "outputs": {
+                "sourceCues": [{"start_ms": 0, "end_ms": 1500, "text": "Subprocess line"}],
+                "targetCues": None,
+                "metadata": {"title": "Subprocess Video"},
+            },
+        }
+
+    monkeypatch.setattr(runner, "_run_stage_subprocess", fake_subprocess)
+
+    client = TestClient(app)
+    with client:
+        client.post("/api/setup", json={"action": "configure", "path": str(tmp_path / "data")})
+        doc = {
+            "format": "youdub.workflow",
+            "formatVersion": 1,
+            "id": "dl-subs-subproc",
+            "title": "Download Subs Subproc",
+            "nodes": [
+                {
+                    "id": "dl_subs",
+                    "type": "youdub.downloadSubtitles",
+                    "typeVersion": "1.0.0",
+                    "provider": {"id": "youdub.download"},
+                    "config": {"sourceLanguage": "en", "targetLanguage": "none", "includeAutoSubtitles": False, "proxyPort": 0},
+                    "autoContinue": True,
+                }
+            ],
+            "edges": [],
+            "inputs": [],
+            "outputs": [],
+            "presentation": {"positions": {}, "viewport": {"x": 0, "y": 0, "zoom": 1}},
+        }
+        resp = client.post(
+            "/api/tasks",
+            json={
+                "id": "dl-subs-subproc-task",
+                "graphDocument": doc,
+                "nodeRuntimeInputs": {"dl_subs": {"url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ"}},
+            },
+        )
+        assert resp.status_code == 200
+        deadline = time.time() + 10
+        task = None
+        while time.time() < deadline:
+            task = client.get("/api/tasks/dl-subs-subproc-task").json()
+            if task["status"] in {"succeeded", "failed"}:
+                break
+            time.sleep(0.05)
+        assert task is not None and task["status"] == "succeeded"
+        assert len(seen_specs) == 1
+        assert seen_specs[0]["operation"] == "subtitles.download/v1"
+
+    # Also verify stage_worker.execute_spec handles subtitles.download/v1 directly.
+    worker_dir = tmp_path / "worker_subs"
+
+    def fake_worker_dl(url, work_dir, **kwargs):
+        work_dir.mkdir(parents=True, exist_ok=True)
+        src = work_dir / "source.srt"
+        src.write_text("1\n00:00:00,000 --> 00:00:01,000\nWorker cue\n", encoding="utf-8")
+        return {
+            "sourceSrtPath": str(src),
+            "sourceCues": [{"start_ms": 0, "end_ms": 1000, "text": "Worker cue"}],
+            "translatedSrtPath": None,
+            "targetCues": None,
+            "metadata": {"title": "Worker Title"},
+        }
+
+    monkeypatch.setattr("backend.app.server.video_download.download_subtitles", fake_worker_dl)
+    out = execute_spec(
+        {
+            "operation": "subtitles.download/v1",
+            "workDir": str(worker_dir),
+            "config": {"sourceLanguage": "en", "targetLanguage": "none", "includeAutoSubtitles": False, "proxyPort": 0},
+            "provider": {"id": "youdub.download"},
+            "inputFiles": {},
+            "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            "proxyUrl": "",
+        }
+    )
+    assert set(out["artifacts"]) == {"sourceSubtitles"}
+    assert out["outputs"]["sourceCues"] == [{"start_ms": 0, "end_ms": 1000, "text": "Worker cue"}]

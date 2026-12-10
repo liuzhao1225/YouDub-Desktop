@@ -546,27 +546,35 @@ def parse_subtitle_cues(raw_text: str) -> list[dict[str, Any]]:
             continue
         raw_cues.append({"start_ms": start_ms, "end_ms": end_ms, "text": text})
 
-    # Deduplicate rolling auto-caption lines and resolve overlaps cleanly.
+    # Deduplicate rolling auto-caption lines against raw unmodified context and resolve overlaps cleanly.
     cues: list[dict[str, Any]] = []
+    prev_raw_text = ""
+    prev_raw_end_ms = 0
     for cue in raw_cues:
-        text = cue["text"]
+        raw_text = cue["text"]
+        text = raw_text
         start_ms = cue["start_ms"]
         end_ms = cue["end_ms"]
         if cues:
             prev = cues[-1]
-            # YouTube auto-captions often repeat the previous line as a prefix of the next cue.
-            if text == prev["text"] and start_ms <= prev["end_ms"] + 150:
+            # YouTube auto-captions often repeat or extend the previous raw caption across adjacent cues.
+            if raw_text == prev_raw_text and start_ms <= prev_raw_end_ms + 150:
                 prev["end_ms"] = max(prev["end_ms"], end_ms)
+                prev_raw_end_ms = max(prev_raw_end_ms, end_ms)
                 continue
-            if prev["text"] and text.startswith(prev["text"] + " ") and start_ms <= prev["end_ms"] + 150:
-                suffix = text[len(prev["text"]) :].strip()
+            if prev_raw_text and raw_text.startswith(prev_raw_text + " ") and start_ms <= prev_raw_end_ms + 150:
+                suffix = raw_text[len(prev_raw_text) :].strip()
                 if suffix:
                     text = suffix
             if start_ms < prev["end_ms"]:
                 start_ms = prev["end_ms"]
             if end_ms <= start_ms:
+                prev_raw_text = raw_text
+                prev_raw_end_ms = max(prev_raw_end_ms, end_ms)
                 continue
         cues.append({"start_ms": start_ms, "end_ms": end_ms, "text": text})
+        prev_raw_text = raw_text
+        prev_raw_end_ms = end_ms
 
     if not cues:
         raise AppError(422, "INVALID_SUBTITLES", "Downloaded subtitle track contains no valid cues.")

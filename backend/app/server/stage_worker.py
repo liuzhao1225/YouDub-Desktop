@@ -25,7 +25,7 @@ def __getattr__(name: str):
         from ..v1 import export
 
         return export
-    if name in {"download_audio", "download_video"}:
+    if name in {"download_audio", "download_video", "download_subtitles"}:
         from . import video_download
 
         return getattr(video_download, name)
@@ -160,6 +160,41 @@ def execute_spec(spec: dict[str, Any]) -> dict[str, Any]:
         return {
             "artifacts": artifacts,
             "outputs": {"metadata": meta},
+        }
+
+    if op == "subtitles.download/v1":
+        download = getattr(sys.modules[__name__], "download_subtitles")
+        url = str(spec.get("url") or "")
+        proxy_port = int(cfg.get("proxyPort") or 0)
+        proxy_url = str(spec.get("proxyUrl") or "")
+        cookiefile = spec.get("cookiefile")
+        source_lang = str(cfg.get("sourceLanguage") or "en").strip() or "en"
+        target_lang = str(cfg.get("targetLanguage") or "none").strip()
+        if target_lang.lower() == "none":
+            target_lang = ""
+        include_auto = bool(cfg.get("includeAutoSubtitles", False))
+        dl_subs = download(
+            url,
+            work_dir,
+            source_language=source_lang,
+            target_language=target_lang,
+            include_auto=include_auto,
+            proxy_port=proxy_port,
+            proxy_url=proxy_url,
+            cookiefile=str(cookiefile) if cookiefile else None,
+            check_cancel=_noop_cancel,
+            progress=_progress,
+        )
+        artifacts = {"sourceSubtitles": str(Path(dl_subs["sourceSrtPath"]).resolve())}
+        if dl_subs.get("translatedSrtPath"):
+            artifacts["translatedSubtitles"] = str(Path(dl_subs["translatedSrtPath"]).resolve())
+        return {
+            "artifacts": artifacts,
+            "outputs": {
+                "sourceCues": dl_subs["sourceCues"],
+                "targetCues": dl_subs.get("targetCues"),
+                "metadata": dl_subs.get("metadata") or {},
+            },
         }
 
     task_cfg = _base_task_config(spec)

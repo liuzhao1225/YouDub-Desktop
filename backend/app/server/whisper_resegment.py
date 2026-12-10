@@ -335,7 +335,13 @@ def build_downloaded_subtitle_pair(
     if not clean_tgt_lang:
         raise AppError(422, "INVALID_SUBTITLES", "Target language must not be blank.")
 
-    if len(source_cues) == len(target_cues):
+    timelines_aligned = len(source_cues) == len(target_cues) and all(
+        abs(int(src["start_ms"]) - int(tgt["start_ms"])) <= 500
+        and abs(int(src["end_ms"]) - int(tgt["end_ms"])) <= 500
+        for src, tgt in zip(source_cues, target_cues, strict=True)
+    )
+
+    if timelines_aligned:
         transcript = {
             "detected_language": clean_src_lang,
             "segments": [

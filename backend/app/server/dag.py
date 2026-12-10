@@ -36,6 +36,7 @@ from .workflows import build_node_types, validate_workflow_document
 
 _DEFAULT_DOWNLOAD_VIDEO = download_video
 _DEFAULT_DOWNLOAD_AUDIO = download_audio
+_DEFAULT_DOWNLOAD_SUBTITLES = download_subtitles
 
 
 def _sha256_path(path: Path) -> str:
@@ -1299,29 +1300,57 @@ class TaskRunner:
                 cookie_path.write_text(cookies_text.rstrip("\n") + "\n", encoding="utf-8")
                 os.chmod(cookie_path, 0o600)
             try:
-                dl_subs = await asyncio.to_thread(
-                    download_subtitles,
-                    url,
-                    work_dir,
-                    source_language=source_lang,
-                    target_language=target_lang,
-                    include_auto=include_auto,
-                    proxy_port=proxy_port,
-                    proxy_url=self.settings.config.proxy_url,
-                    cookiefile=str(cookie_path) if cookie_path else None,
-                    check_cancel=lambda: self._check_not_cancelled(task_id),
-                    progress=lambda ratio, msg: self._update_step_progress(task_id, node_id, ratio, msg),
-                )
+                if download_subtitles is not _DEFAULT_DOWNLOAD_SUBTITLES:
+                    dl_subs = await asyncio.to_thread(
+                        download_subtitles,
+                        url,
+                        work_dir,
+                        source_language=source_lang,
+                        target_language=target_lang,
+                        include_auto=include_auto,
+                        proxy_port=proxy_port,
+                        proxy_url=self.settings.config.proxy_url,
+                        cookiefile=str(cookie_path) if cookie_path else None,
+                        check_cancel=lambda: self._check_not_cancelled(task_id),
+                        progress=lambda ratio, msg: self._update_step_progress(task_id, node_id, ratio, msg),
+                    )
+                    source_cues = dl_subs["sourceCues"]
+                    target_cues = dl_subs.get("targetCues")
+                    meta = dl_subs.get("metadata") or {}
+                    artifacts_to_register: dict[str, str] = {"sourceSubtitles": dl_subs["sourceSrtPath"]}
+                    if dl_subs.get("translatedSrtPath"):
+                        artifacts_to_register["translatedSubtitles"] = dl_subs["translatedSrtPath"]
+                else:
+                    dl_spec: dict[str, Any] = {
+                        "operation": operation,
+                        "workDir": str(work_dir),
+                        "config": cfg,
+                        "provider": provider,
+                        "inputFiles": {},
+                        "url": url,
+                        "proxyUrl": self.settings.config.proxy_url,
+                        "cookiefile": str(cookie_path) if cookie_path else None,
+                    }
+                    dl_result = await self._run_stage_subprocess(task_id, node_id, dl_spec)
+                    dl_outputs = dl_result.get("outputs") or {}
+                    dl_artifacts = dl_result.get("artifacts") or {}
+                    source_cues = dl_outputs.get("sourceCues") or []
+                    target_cues = dl_outputs.get("targetCues")
+                    meta = dl_outputs.get("metadata") or {}
+                    artifacts_to_register = {
+                        k: str(Path(v).resolve())
+                        for k, v in dl_artifacts.items()
+                        if k in {"sourceSubtitles", "translatedSubtitles"} and v
+                    }
             finally:
                 if cookie_path is not None:
                     cookie_path.unlink(missing_ok=True)
             transcript, translation = build_downloaded_subtitle_pair(
-                dl_subs["sourceCues"],
-                dl_subs.get("targetCues"),
+                source_cues,
+                target_cues,
                 source_language=source_lang,
                 target_language=target_lang,
             )
-            meta = dl_subs.get("metadata") or {}
             title = str(meta.get("title") or "").strip()
             if title:
                 cur_task = self.db.get_task(task_id)
@@ -1329,9 +1358,6 @@ class TaskRunner:
                 doc_title = str(graph.get("title") or "").strip()
                 if not cur_name or cur_name == doc_title or cur_name.startswith(("http://", "https://")):
                     self.db.update_task(task_id, source_name=title)
-            artifacts_to_register: dict[str, str] = {"sourceSubtitles": dl_subs["sourceSrtPath"]}
-            if dl_subs.get("translatedSrtPath"):
-                artifacts_to_register["translatedSubtitles"] = dl_subs["translatedSrtPath"]
             outputs = self._register_node_artifacts(task_id, node_id, artifacts_to_register, port_schemas=port_schemas)
             outputs["transcript"] = transcript
             if translation is not None:
