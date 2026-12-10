@@ -186,6 +186,114 @@ def build_node_types(settings: SettingsStore, resources: ResourceManager) -> lis
             schema_id="audio/file/v1", available=download_available,
         ),
         {
+            "type": "youdub.downloadSubtitles",
+            "version": "1.0.0",
+            "label": _lt("Download Subtitles", zh="下载视频字幕", ja="動画字幕ダウンロード"),
+            "category": "input",
+            "providerId": "youdub.download",
+            "operation": "subtitles.download/v1",
+            "provider": {
+                "id": "youdub.download",
+                "label": _lt("yt-dlp", zh="yt-dlp 下载", ja="yt-dlp"),
+                "operations": [{"id": "subtitles.download/v1"}],
+                "execution": "local",
+                "ready": download_available,
+                "available": download_available,
+                "models": [],
+            },
+            "inputs": [],
+            "outputs": [
+                {
+                    "name": "transcript",
+                    "label": _lt("Transcript", zh="识别文稿", ja="文字起こし"),
+                    "kind": "json",
+                    "schemaId": "youdub.transcript/v1",
+                    "required": True,
+                },
+                {
+                    "name": "translation",
+                    "label": _lt("Translation", zh="译文文稿", ja="翻訳文"),
+                    "kind": "json",
+                    "schemaId": "youdub.translation/v1",
+                    "required": False,
+                },
+                {
+                    "name": "sourceSubtitles",
+                    "label": _lt("Original subtitles", zh="原文字幕", ja="元の字幕"),
+                    "kind": "artifact",
+                    "schemaId": "application/x-subrip/v1",
+                    "required": False,
+                },
+                {
+                    "name": "translatedSubtitles",
+                    "label": _lt("Translated subtitles", zh="译文字幕", ja="翻訳字幕"),
+                    "kind": "artifact",
+                    "schemaId": "application/x-subrip/v1",
+                    "required": False,
+                },
+            ],
+            "runtimeInputSchema": {
+                "type": "object",
+                "required": ["url"],
+                "properties": {
+                    "url": {
+                        "type": "string",
+                        "title": _lt("Video URL", zh="视频链接", ja="動画 URL"),
+                        "description": _lt(
+                            "Paste a YouTube or Bilibili video link to fetch existing subtitles.",
+                            zh="粘贴 YouTube 或 Bilibili 视频链接以获取已有字幕。",
+                            ja="既存字幕を取得する YouTube または Bilibili の動画リンクを貼り付けます。",
+                        ),
+                    }
+                },
+            },
+            "configSchema": {
+                "type": "object",
+                "properties": {
+                    "sourceLanguage": {
+                        "type": "string",
+                        "default": "en",
+                        "x-title": _lt("Source subtitle language", zh="原文字幕语言", ja="元の字幕言語"),
+                        "x-short-title": _lt("Source", zh="原文", ja="原文"),
+                        "x-options": [
+                            {"value": "en", "label": _LANG_EN},
+                            {"value": "zh", "label": _LANG_ZH},
+                            {"value": "ja", "label": _LANG_JA},
+                        ],
+                    },
+                    "targetLanguage": {
+                        "type": "string",
+                        "default": "none",
+                        "x-title": _lt("Translated subtitle language", zh="译文字幕语言", ja="翻訳字幕言語"),
+                        "x-short-title": _lt("Target", zh="译文", ja="翻訳"),
+                        "x-options": [
+                            {"value": "none", "label": _lt("Do not download", zh="不下载", ja="ダウンロードしない")},
+                            {"value": "zh", "label": _LANG_ZH},
+                            {"value": "en", "label": _LANG_EN},
+                            {"value": "ja", "label": _LANG_JA},
+                        ],
+                    },
+                    "includeAutoSubtitles": {
+                        "type": "boolean",
+                        "default": False,
+                        "x-title": _lt("Allow auto-generated captions", zh="允许回退自动字幕", ja="自動生成字幕を許可"),
+                        "x-short-title": _lt("Auto captions", zh="自动字幕", ja="自動字幕"),
+                    },
+                    "proxyPort": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 65535,
+                        "default": 0,
+                        "x-title": _lt("Download proxy port", zh="下载代理端口", ja="ダウンロードプロキシポート"),
+                        "x-short-title": _lt("Proxy", zh="代理端口", ja="プロキシ"),
+                    },
+                },
+            },
+            "defaults": {"sourceLanguage": "en", "targetLanguage": "none", "includeAutoSubtitles": False, "proxyPort": 0},
+            "ui": {"quickFields": ["sourceLanguage", "targetLanguage", "includeAutoSubtitles"]},
+            "corrections": {"outputPorts": ["transcript"], "schemaIds": ["youdub.transcript/v1"]},
+        },
+        {
             "type": "youdub.importSubtitles",
             "version": "1.0.0",
             "label": _lt("Import Subtitles", zh="导入字幕", ja="字幕インポート"),
@@ -1421,6 +1529,25 @@ def validate_workflow_document(
         if src_nid != "$inputs":
             adj[src_nid].append(tgt_nid)
             indegree[tgt_nid] += 1
+            if (
+                src_nid in node_defs
+                and node_defs[src_nid]["type"] == "youdub.downloadSubtitles"
+                and src_port in {"translation", "translatedSubtitles"}
+            ):
+                tgt_lang = str((node_map[src_nid].get("config") or {}).get("targetLanguage") or "none").strip().lower()
+                if not tgt_lang or tgt_lang == "none":
+                    diagnostics.append(
+                        {
+                            "edgeId": eid,
+                            "nodeId": src_nid,
+                            "portId": src_port,
+                            "code": "INVALID_CONFIG",
+                            "message": (
+                                f"Output {src_nid}.{src_port} requires targetLanguage to be configured "
+                                f"on node {src_nid}."
+                            ),
+                        }
+                    )
 
     for nid, ndef in node_defs.items():
         for inp in ndef.get("inputs", []):
@@ -1471,6 +1598,25 @@ def validate_workflow_document(
                     ),
                 }
             )
+        if (
+            g_out.get("required", True)
+            and src_nid in node_defs
+            and node_defs[src_nid]["type"] == "youdub.downloadSubtitles"
+            and src.get("portId") == "translatedSubtitles"
+        ):
+            tgt_lang = str((node_map[src_nid].get("config") or {}).get("targetLanguage") or "none").strip().lower()
+            if not tgt_lang or tgt_lang == "none":
+                diagnostics.append(
+                    {
+                        "nodeId": src_nid,
+                        "portId": "translatedSubtitles",
+                        "code": "INVALID_CONFIG",
+                        "message": (
+                            f"Required workflow output {g_out.get('id')!r} exports translatedSubtitles, "
+                            f"which requires targetLanguage to be configured on node {src_nid}."
+                        ),
+                    }
+                )
 
     # Topological sort (Kahn) preserving definition order for determinism
     order_index = {node["id"]: idx for idx, node in enumerate(nodes) if node.get("id") in node_map}

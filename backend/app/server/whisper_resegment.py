@@ -296,3 +296,90 @@ def parse_srt_translation(
     except (ValidationError, ValueError) as exc:
         raise AppError(422, "INVALID_SUBTITLES", f"Invalid translated subtitles: {exc}") from exc
     return result
+
+
+def build_downloaded_subtitle_pair(
+    source_cues: list[dict[str, Any]],
+    target_cues: list[dict[str, Any]] | None,
+    *,
+    source_language: str,
+    target_language: str = "",
+) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    """Convert downloaded subtitle cues into canonical Transcript and optional Translation objects.
+
+    When target cues are present and their cue count matches source cues, pairs them 1:1.
+    When YouTube's human-translated track uses different cue segmentation, aligns onto the
+    target track's monotonic timeline and groups overlapping source cues so each translated
+    sentence stays intact for dubbing and review.
+    """
+    if not source_cues:
+        raise AppError(422, "INVALID_SUBTITLES", "Downloaded source subtitles contain no valid cues.")
+    clean_src_lang = str(source_language or "en").strip() or "en"
+    if not target_cues:
+        transcript = {
+            "detected_language": clean_src_lang,
+            "segments": [
+                {
+                    "id": f"segment-{idx:06d}",
+                    "start_ms": int(cue["start_ms"]),
+                    "end_ms": int(cue["end_ms"]),
+                    "text": str(cue["text"]).strip(),
+                }
+                for idx, cue in enumerate(source_cues, start=1)
+            ],
+        }
+        Transcript.model_validate(transcript)
+        return transcript, None
+
+    clean_tgt_lang = str(target_language or "").strip()
+    if not clean_tgt_lang:
+        raise AppError(422, "INVALID_SUBTITLES", "Target language must not be blank.")
+
+    if len(source_cues) == len(target_cues):
+        transcript = {
+            "detected_language": clean_src_lang,
+            "segments": [
+                {
+                    "id": f"segment-{idx:06d}",
+                    "start_ms": int(src["start_ms"]),
+                    "end_ms": int(src["end_ms"]),
+                    "text": str(src["text"]).strip(),
+                }
+                for idx, src in enumerate(source_cues, start=1)
+            ],
+        }
+        translation = {
+            "source_language": clean_src_lang,
+            "target_language": clean_tgt_lang,
+            "segments": [
+                {"segment_id": f"segment-{idx:06d}", "text": str(tgt["text"]).strip()}
+                for idx, tgt in enumerate(target_cues, start=1)
+            ],
+        }
+    else:
+        transcript_segments: list[dict[str, Any]] = []
+        translation_segments: list[dict[str, Any]] = []
+        for idx, tgt in enumerate(target_cues, start=1):
+            seg_id = f"segment-{idx:06d}"
+            t_start, t_end = int(tgt["start_ms"]), int(tgt["end_ms"])
+            overlapping: list[str] = []
+            for src in source_cues:
+                s_start, s_end = int(src["start_ms"]), int(src["end_ms"])
+                overlap = min(t_end, s_end) - max(t_start, s_start)
+                if overlap > 0:
+                    overlapping.append(str(src["text"]).strip())
+            source_text = " ".join(part for part in overlapping if part).strip() or str(tgt["text"]).strip()
+            transcript_segments.append(
+                {"id": seg_id, "start_ms": t_start, "end_ms": t_end, "text": source_text}
+            )
+            translation_segments.append({"segment_id": seg_id, "text": str(tgt["text"]).strip()})
+        transcript = {"detected_language": clean_src_lang, "segments": transcript_segments}
+        translation = {
+            "source_language": clean_src_lang,
+            "target_language": clean_tgt_lang,
+            "segments": translation_segments,
+        }
+
+    parsed_tr = Transcript.model_validate(transcript)
+    Translation.model_validate(translation).match(parsed_tr)
+    return transcript, translation

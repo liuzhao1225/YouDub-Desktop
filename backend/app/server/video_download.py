@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import html
 import ipaddress
 import os
 import re
@@ -468,4 +469,273 @@ def _download_media(
             classified = _classify_download_error(exc, has_cookies=has_cookiefile)
             if classified is not None:
                 raise classified from exc
+        raise
+
+
+_SUBTITLE_LANG_PREFERENCES: dict[str, tuple[str, ...]] = {
+    "zh": ("zh-Hans", "zh-CN", "zh-SG", "zh", "zh-Hant", "zh-TW", "zh-HK"),
+    "en": ("en", "en-orig", "en-US", "en-GB"),
+    "ja": ("ja", "ja-orig", "ja-JP"),
+}
+_SUBTITLE_TIMING_RE = re.compile(
+    r"^(?:(\d{1,2}):)?(\d{2}):(\d{2})[,.](\d{3})\s*-->\s*(?:(\d{1,2}):)?(\d{2}):(\d{2})[,.](\d{3})(?:\s+.*)?$"
+)
+_INLINE_TAG_RE = re.compile(r"<[^>]+>")
+
+
+def _select_subtitle_lang(available: dict[str, Any] | None, preferred: str) -> str | None:
+    """Pick the best matching subtitle track key for a canonical language code."""
+    if not isinstance(available, dict) or not available:
+        return None
+    clean = preferred.strip()
+    if not clean:
+        return None
+    by_lower = {str(key).lower(): str(key) for key in available.keys()}
+    for candidate in _SUBTITLE_LANG_PREFERENCES.get(clean.lower(), (clean,)):
+        matched = by_lower.get(candidate.lower())
+        if matched is not None:
+            return matched
+    prefix = f"{clean.lower()}-"
+    for key in sorted(available.keys(), key=str):
+        if str(key).lower().startswith(prefix):
+            return str(key)
+    return None
+
+
+def _subtitle_ms(hours: str | None, minutes: str, seconds: str, millis: str) -> int:
+    return ((int(hours or 0) * 60 + int(minutes)) * 60 + int(seconds)) * 1000 + int(millis)
+
+
+def _format_srt_ms(ms: int) -> str:
+    clamped = max(0, int(ms))
+    hours, rem = divmod(clamped, 3_600_000)
+    minutes, rem = divmod(rem, 60_000)
+    seconds, millis = divmod(rem, 1000)
+    return f"{hours:02d}:{minutes:02d}:{seconds:02d},{millis:03d}"
+
+
+def parse_subtitle_cues(raw_text: str) -> list[dict[str, Any]]:
+    """Parse SRT or WebVTT text into clean, monotonic, non-overlapping cues."""
+    normalized = raw_text.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
+    blocks = re.split(r"\n\s*\n", normalized.strip())
+    raw_cues: list[dict[str, Any]] = []
+    for block in blocks:
+        lines = [line.strip() for line in block.splitlines() if line.strip()]
+        if not lines:
+            continue
+        head = lines[0].upper()
+        if head.startswith("WEBVTT") or head.startswith("NOTE") or head.startswith("STYLE") or head.startswith("REGION"):
+            continue
+        timing_idx = next((idx for idx, line in enumerate(lines) if _SUBTITLE_TIMING_RE.match(line)), None)
+        if timing_idx is None or timing_idx + 1 >= len(lines):
+            continue
+        match = _SUBTITLE_TIMING_RE.match(lines[timing_idx])
+        assert match is not None
+        start_ms = _subtitle_ms(*match.groups()[:4])
+        end_ms = _subtitle_ms(*match.groups()[4:])
+        if end_ms <= start_ms:
+            continue
+        cleaned_lines: list[str] = []
+        for line in lines[timing_idx + 1 :]:
+            text_line = html.unescape(_INLINE_TAG_RE.sub("", line)).strip()
+            text_line = " ".join(text_line.split())
+            if text_line and (not cleaned_lines or cleaned_lines[-1] != text_line):
+                cleaned_lines.append(text_line)
+        text = " ".join(cleaned_lines).strip()
+        if not text:
+            continue
+        raw_cues.append({"start_ms": start_ms, "end_ms": end_ms, "text": text})
+
+    # Deduplicate rolling auto-caption lines and resolve overlaps cleanly.
+    cues: list[dict[str, Any]] = []
+    for cue in raw_cues:
+        text = cue["text"]
+        start_ms = cue["start_ms"]
+        end_ms = cue["end_ms"]
+        if cues:
+            prev = cues[-1]
+            # YouTube auto-captions often repeat the previous line as a prefix of the next cue.
+            if text == prev["text"] and start_ms <= prev["end_ms"] + 150:
+                prev["end_ms"] = max(prev["end_ms"], end_ms)
+                continue
+            if prev["text"] and text.startswith(prev["text"] + " ") and start_ms <= prev["end_ms"] + 150:
+                suffix = text[len(prev["text"]) :].strip()
+                if suffix:
+                    text = suffix
+            if start_ms < prev["end_ms"]:
+                start_ms = prev["end_ms"]
+            if end_ms <= start_ms:
+                continue
+        cues.append({"start_ms": start_ms, "end_ms": end_ms, "text": text})
+
+    if not cues:
+        raise AppError(422, "INVALID_SUBTITLES", "Downloaded subtitle track contains no valid cues.")
+    return cues
+
+
+def write_cues_as_srt(cues: list[dict[str, Any]], destination: Path) -> Path:
+    blocks = [
+        f"{index}\n{_format_srt_ms(cue['start_ms'])} --> {_format_srt_ms(cue['end_ms'])}\n{cue['text']}\n"
+        for index, cue in enumerate(cues, start=1)
+    ]
+    destination.write_text("\n".join(blocks), encoding="utf-8", newline="\n")
+    return destination
+
+
+def _find_downloaded_subtitle_file(work_dir: Path, lang_code: str) -> Path | None:
+    prefix = f"subs.{lang_code}."
+    candidates = [
+        path
+        for path in sorted(work_dir.glob("subs.*"))
+        if path.is_file()
+        and path.stat().st_size > 0
+        and path.suffix.lower() in {".srt", ".vtt"}
+        and path.name.lower().startswith(prefix.lower())
+    ]
+    for preferred_ext in (".srt", ".vtt"):
+        for path in candidates:
+            if path.suffix.lower() == preferred_ext:
+                return path
+    return candidates[0] if candidates else None
+
+
+def download_subtitles(
+    raw_url: str,
+    work_dir: Path,
+    *,
+    source_language: str = "en",
+    target_language: str = "",
+    include_auto: bool = False,
+    proxy_port: Any = 0,
+    proxy_url: str = "",
+    cookiefile: str | None = None,
+    check_cancel: Callable[[], None] | None = None,
+    progress: Callable[[float | None, str], None] | None = None,
+) -> dict[str, Any]:
+    """Download original (and optional translated) subtitles from a validated YouTube/Bilibili URL."""
+    import yt_dlp
+
+    target_url = video_url(raw_url)
+    proxy = _resolve_proxy(proxy_port=proxy_port, proxy_url=proxy_url)
+
+    def _cancel_guard() -> None:
+        if check_cancel is not None:
+            check_cancel()
+
+    _cancel_guard()
+    target_url = _resolve_short_link(target_url, proxy)
+    work_dir.mkdir(parents=True, exist_ok=True)
+
+    base_opts: dict[str, Any] = {
+        "outtmpl": str(work_dir / "subs.%(ext)s"),
+        "skip_download": True,
+        "noplaylist": True,
+        "retries": 0,
+        "ignoreerrors": False,
+        "quiet": True,
+        "no_warnings": True,
+        "proxy": proxy,
+    }
+    if cookiefile:
+        cookie_path = Path(cookiefile).resolve()
+        if cookie_path.is_file():
+            base_opts["cookiefile"] = str(cookie_path)
+    js_runtimes = _resolve_js_runtimes()
+    if js_runtimes:
+        base_opts["js_runtimes"] = js_runtimes
+    has_cookiefile = bool(base_opts.get("cookiefile"))
+
+    clean_source = str(source_language or "en").strip()
+    clean_target = str(target_language or "").strip()
+    if clean_target.lower() == "none":
+        clean_target = ""
+
+    def _pick_track(info: dict[str, Any], lang: str, label: str) -> tuple[str, bool]:
+        manual = info.get("subtitles") or {}
+        auto = info.get("automatic_captions") or {}
+        found = _select_subtitle_lang(manual, lang)
+        if found is not None:
+            return found, False
+        if include_auto:
+            found_auto = _select_subtitle_lang(auto, lang)
+            if found_auto is not None:
+                return found_auto, True
+        manual_langs = sorted(manual.keys())[:10]
+        auto_langs = sorted(auto.keys())[:10]
+        hint_parts = []
+        if manual_langs:
+            hint_parts.append(f"available manual subtitles: {', '.join(manual_langs)}")
+        if auto_langs and not include_auto:
+            hint_parts.append("auto-generated captions exist (enable 'Include auto captions' to allow fallback)")
+        hint = f" ({'; '.join(hint_parts)})" if hint_parts else " (no subtitles available on this video)"
+        raise AppError(404, "SUBTITLES_NOT_FOUND", f"No {label} subtitles found for language {lang!r}{hint}.")
+
+    try:
+        if progress is not None:
+            progress(0.1, "Checking available video subtitles")
+        with yt_dlp.YoutubeDL(base_opts) as ydl:
+            info = ydl.extract_info(target_url, download=False)
+        if not isinstance(info, dict):
+            raise AppError(502, "DOWNLOAD_FAILED", "Could not inspect subtitle tracks for this video.")
+        _cancel_guard()
+
+        src_code, src_is_auto = _pick_track(info, clean_source, "source")
+        tgt_code: str | None = None
+        tgt_is_auto = False
+        if clean_target:
+            tgt_code, tgt_is_auto = _pick_track(info, clean_target, "translated")
+
+        requested_langs = [src_code]
+        if tgt_code and tgt_code not in requested_langs:
+            requested_langs.append(tgt_code)
+
+        dl_opts = {
+            **base_opts,
+            "writesubtitles": (not src_is_auto) or (bool(tgt_code) and not tgt_is_auto),
+            "writeautomaticsub": src_is_auto or tgt_is_auto,
+            "subtitleslangs": requested_langs,
+            "subtitlesformat": "srt/vtt/best",
+        }
+        if progress is not None:
+            progress(0.4, f"Downloading subtitles ({', '.join(requested_langs)})")
+        with yt_dlp.YoutubeDL(dl_opts) as ydl:
+            ydl.extract_info(target_url, download=True)
+        _cancel_guard()
+
+        src_raw_path = _find_downloaded_subtitle_file(work_dir, src_code)
+        if src_raw_path is None:
+            raise AppError(502, "DOWNLOAD_FAILED", f"yt-dlp did not write source subtitle track {src_code!r}.")
+        source_cues = parse_subtitle_cues(src_raw_path.read_text(encoding="utf-8", errors="replace"))
+        source_srt = write_cues_as_srt(source_cues, work_dir / "source.srt")
+
+        target_cues: list[dict[str, Any]] | None = None
+        translated_srt: Path | None = None
+        if tgt_code is not None:
+            tgt_raw_path = _find_downloaded_subtitle_file(work_dir, tgt_code)
+            if tgt_raw_path is None:
+                raise AppError(502, "DOWNLOAD_FAILED", f"yt-dlp did not write translated subtitle track {tgt_code!r}.")
+            target_cues = parse_subtitle_cues(tgt_raw_path.read_text(encoding="utf-8", errors="replace"))
+            translated_srt = write_cues_as_srt(target_cues, work_dir / "translated.srt")
+
+        if progress is not None:
+            progress(1.0, "Subtitles are ready")
+        return {
+            "sourceSrtPath": str(source_srt),
+            "sourceCues": source_cues,
+            "sourceLangCode": src_code,
+            "sourceIsAuto": src_is_auto,
+            "translatedSrtPath": str(translated_srt) if translated_srt else None,
+            "targetCues": target_cues,
+            "targetLangCode": tgt_code,
+            "targetIsAuto": tgt_is_auto,
+            "metadata": {
+                "title": info.get("title") or "",
+                "sourceUrl": target_url,
+                "duration": info.get("duration"),
+            },
+        }
+    except yt_dlp.utils.DownloadError as exc:
+        classified = _classify_download_error(exc, has_cookies=has_cookiefile)
+        if classified is not None:
+            raise classified from exc
         raise
