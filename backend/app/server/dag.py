@@ -15,6 +15,7 @@ import sys
 import tempfile
 import urllib.parse
 import uuid
+from collections import deque
 from pathlib import Path
 from typing import Any
 
@@ -443,7 +444,7 @@ class TaskRunner:
         latest = revisions[-1] if revisions else None
         approved = next((r["revision"] for r in reversed(revisions) if r.get("approved")), None)
         resolved_inputs = self._gather_node_inputs_for_detail(task_id, graph, node_id)
-        source_video = self._find_task_video_artifact(task_id, graph)
+        source_video = self._find_task_video_artifact(task_id, graph, node_id)
 
         step_view = {**step, **({"outputs": latest["outputs"]} if latest else {})}
         return {
@@ -476,7 +477,9 @@ class TaskRunner:
             "approvedRevision": approved,
         }
 
-    def _find_task_video_artifact(self, task_id: str, graph: dict[str, Any]) -> dict[str, Any] | None:
+    def _find_task_video_artifact(
+        self, task_id: str, graph: dict[str, Any], node_id: str | None = None
+    ) -> dict[str, Any] | None:
         artifacts = self._load_artifact_index(task_id)
         video_exts = {".mp4", ".m4v", ".mov", ".webm", ".mkv", ".avi"}
 
@@ -491,7 +494,31 @@ class TaskRunner:
             suffix = Path(str(entry.get("name") or path.name)).suffix.lower()
             return mime.startswith("video/") or schema.startswith("video/") or suffix in video_exts
 
-        candidates: list[dict[str, Any] | None] = [artifacts.get("input:video")]
+        candidates: list[dict[str, Any] | None] = []
+        if node_id:
+            # Prefer video artifacts reachable upstream from the inspected node.
+            edges = graph.get("edges") or []
+            incoming_by_target: dict[str, list[dict[str, Any]]] = {}
+            for edge in edges:
+                tgt_nid = (edge.get("target") or {}).get("nodeId")
+                if tgt_nid:
+                    incoming_by_target.setdefault(tgt_nid, []).append(edge)
+            visited = {node_id}
+            queue: deque[str] = deque([node_id])
+            while queue:
+                current = queue.popleft()
+                for edge in incoming_by_target.get(current, ()):
+                    src = edge.get("source") or {}
+                    src_nid, src_port = src.get("nodeId"), src.get("portId")
+                    if not src_nid or not src_port:
+                        continue
+                    art_key = f"input:{src_port}" if src_nid == "$inputs" else f"{src_nid}:{src_port}"
+                    candidates.append(artifacts.get(art_key))
+                    if src_nid != "$inputs" and src_nid not in visited:
+                        visited.add(src_nid)
+                        queue.append(src_nid)
+
+        candidates.append(artifacts.get("input:video"))
         for node in graph.get("nodes") or []:
             if node.get("type") == "youdub.download":
                 candidates.append(artifacts.get(f"{node['id']}:video"))

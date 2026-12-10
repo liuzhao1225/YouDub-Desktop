@@ -386,6 +386,14 @@ it('splits unpunctuated overlong segments manually at cursor or midpoint and for
   expect(zhMid?.map((s) => s.text)).toEqual(['这是一段没有标点', '符号的长句子测试'])
   expect(zhMid?.[1].id).toBe('seg-zh-part-2')
 
+  // Supplementary Unicode surrogate pairs stay intact when splitting at midpoint
+  const surrogateMid = splitTranscriptSegmentAt(
+    [{ id: 'seg-sur', start_ms: 0, end_ms: 2000, text: '甲𠮷乙' }],
+    0,
+  )
+  expect(surrogateMid?.map((s) => s.text)).toEqual(['甲', '𠮷乙'])
+  expect(splitTranscriptSegmentAt([{ id: 'seg-single', start_ms: 0, end_ms: 2000, text: '𠮷' }], 0)).toBeNull()
+
   // SRT formatting & filename helpers
   expect(formatTranscriptAsSrt([
     { id: '1', start_ms: 0, end_ms: 1500, text: 'First line' },

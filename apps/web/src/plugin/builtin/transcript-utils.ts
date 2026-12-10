@@ -158,7 +158,7 @@ export function canSplitSegment(segment: EditableTranscriptSegment): boolean {
 
 /** Check whether a segment can be manually split into 2 non-empty, positive-duration parts. */
 export function canSplitSegmentManually(segment: EditableTranscriptSegment): boolean {
-  return segment.end_ms - segment.start_ms >= 2 && segment.text.trim().length >= 2
+  return segment.end_ms - segment.start_ms >= 2 && Array.from(segment.text.trim()).length >= 2
 }
 
 /** Split text at a valid interior cursor position, or near the midpoint (preferring word boundaries). */
@@ -172,7 +172,8 @@ export function splitTextAtCursorOrMidpoint(text: string, cursorOffset?: number 
     }
   }
   const trimmed = text.trim()
-  if (trimmed.length < 2) return null
+  const codePoints = Array.from(trimmed)
+  if (codePoints.length < 2) return null
 
   const targetMid = trimmed.length / 2
   let bestBoundary: { start: number; end: number; distance: number } | null = null
@@ -191,9 +192,10 @@ export function splitTextAtCursorOrMidpoint(text: string, cursorOffset?: number 
     const right = trimmed.slice(bestBoundary.end).trim()
     if (left && right) return [left, right]
   }
-  const mid = Math.floor(trimmed.length / 2)
-  const left = trimmed.slice(0, mid).trim()
-  const right = trimmed.slice(mid).trim()
+  // Split on Unicode code point boundaries so surrogate pairs (e.g. emoji or CJK Ext B) stay intact.
+  const mid = Math.floor(codePoints.length / 2)
+  const left = codePoints.slice(0, mid).join('').trim()
+  const right = codePoints.slice(mid).join('').trim()
   return left && right ? [left, right] : null
 }
 

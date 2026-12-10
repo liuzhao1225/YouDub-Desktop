@@ -164,3 +164,50 @@ def test_node_detail_exposes_uploaded_and_downloaded_source_video_and_omits_audi
             time.sleep(0.05)
         aud_detail = client.get("/api/tasks/aud-task/nodes/recognize").json()
         assert aud_detail["sourceVideo"] is None
+
+        # 4. Multi-branch workflow -> each transcribe node resolves its own upstream video
+        multi_doc = {
+            "format": "youdub.workflow",
+            "formatVersion": 1,
+            "id": "multi-vid",
+            "title": "Two Videos",
+            "nodes": [
+                {"id": "prepare_a", "type": "youdub.prepare", "typeVersion": "1.0.0", "provider": {"id": "youdub.media"}, "config": {}, "autoContinue": True},
+                {"id": "recognize_a", "type": "youdub.transcribe", "typeVersion": "1.0.0", "provider": {"id": "whisper", "model": "large-v3-turbo", "device": "cpu"}, "config": {"sourceLanguage": "auto"}, "autoContinue": True},
+                {"id": "prepare_b", "type": "youdub.prepare", "typeVersion": "1.0.0", "provider": {"id": "youdub.media"}, "config": {}, "autoContinue": True},
+                {"id": "recognize_b", "type": "youdub.transcribe", "typeVersion": "1.0.0", "provider": {"id": "whisper", "model": "large-v3-turbo", "device": "cpu"}, "config": {"sourceLanguage": "auto"}, "autoContinue": False},
+            ],
+            "edges": [
+                {"id": "ea1", "source": {"nodeId": "$inputs", "portId": "videoA"}, "target": {"nodeId": "prepare_a", "portId": "video"}},
+                {"id": "ea2", "source": {"nodeId": "prepare_a", "portId": "sourceAudio"}, "target": {"nodeId": "recognize_a", "portId": "audio"}},
+                {"id": "ea3", "source": {"nodeId": "prepare_a", "portId": "mediaInfo"}, "target": {"nodeId": "recognize_a", "portId": "mediaInfo"}},
+                {"id": "eb1", "source": {"nodeId": "$inputs", "portId": "videoB"}, "target": {"nodeId": "prepare_b", "portId": "video"}},
+                {"id": "eb2", "source": {"nodeId": "prepare_b", "portId": "sourceAudio"}, "target": {"nodeId": "recognize_b", "portId": "audio"}},
+                {"id": "eb3", "source": {"nodeId": "prepare_b", "portId": "mediaInfo"}, "target": {"nodeId": "recognize_b", "portId": "mediaInfo"}},
+            ],
+            "inputs": [
+                {"id": "videoA", "label": "Video A", "required": True, "kind": "artifact", "schemaId": "file/v1"},
+                {"id": "videoB", "label": "Video B", "required": True, "kind": "artifact", "schemaId": "file/v1"},
+            ],
+            "outputs": [],
+            "presentation": {"positions": {}, "viewport": {"x": 0, "y": 0, "zoom": 1}},
+        }
+        resp_multi = client.post(
+            "/api/tasks",
+            data={"request": json.dumps({"id": "multi-task", "graphDocument": multi_doc})},
+            files={
+                "input.videoA": ("first.mp4", b"\x00\x00\x00\x18ftypmp42", "video/mp4"),
+                "input.videoB": ("second.mp4", b"\x00\x00\x00\x18ftypmp42", "video/mp4"),
+            },
+        )
+        assert resp_multi.status_code == 200
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            t = client.get("/api/tasks/multi-task").json()
+            if t["status"] == "paused":
+                break
+            time.sleep(0.05)
+        detail_a = client.get("/api/tasks/multi-task/nodes/recognize_a").json()
+        detail_b = client.get("/api/tasks/multi-task/nodes/recognize_b").json()
+        assert detail_a["sourceVideo"]["id"] == "input:videoA"
+        assert detail_b["sourceVideo"]["id"] == "input:videoB"
