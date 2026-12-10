@@ -414,16 +414,16 @@ export function TranscriptNodeDetails({ detail, outputs, draft, readOnly, onDraf
   const audioUrl = audio?.id ? assetUrl(`/api/tasks/${encodeURIComponent(detail.taskId)}/artifacts/${encodeURIComponent(audio.id)}`) : ''
   const videoUrl = sourceVideo?.id ? assetUrl(`/api/tasks/${encodeURIComponent(detail.taskId)}/artifacts/${encodeURIComponent(sourceVideo.id)}`) : ''
   const [audioOnly, setAudioOnly] = useState(false)
-  const [videoFailed, setVideoFailed] = useState(false)
+  const [failedVideoUrl, setFailedVideoUrl] = useState<string | null>(null)
   const videoRef = useRef<HTMLVideoElement>(null)
   const audioRef = useRef<HTMLAudioElement>(null)
   const clipEndRef = useRef<number | null>(null)
   const pendingSeekRef = useRef<number | null>(null)
   const programmaticPlayRef = useRef(false)
   const [activeTimeMs, setActiveTimeMs] = useState<number | null>(null)
+  const videoFailed = Boolean(videoUrl) && failedVideoUrl === videoUrl
   const showVideo = Boolean(videoUrl) && !audioOnly && !videoFailed
   const activeUrl = showVideo ? videoUrl : audioUrl
-  useEffect(() => { setVideoFailed(false) }, [videoUrl])
   useReleaseMediaOnUnmount(videoRef, showVideo ? videoUrl : '')
   useReleaseMediaOnUnmount(audioRef, !showVideo ? audioUrl : '')
   const activeMedia = (): HTMLMediaElement | null => (showVideo ? videoRef.current : audioRef.current)
@@ -469,7 +469,7 @@ export function TranscriptNodeDetails({ detail, outputs, draft, readOnly, onDraf
         onTimeUpdate={handleTimeUpdate}
         onPlay={handlePlay}
         onPause={handlePause}
-        onError={() => { if (audioUrl) setVideoFailed(true) }}
+        onError={() => { if (audioUrl) setFailedVideoUrl(videoUrl) }}
         className="max-h-56 w-full rounded-lg bg-black"
       />
       {audioUrl && <div className="flex justify-end">
