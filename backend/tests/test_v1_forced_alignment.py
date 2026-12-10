@@ -206,3 +206,48 @@ def test_align_worker_failure_and_wrong_segment_result_are_visible(monkeypatch, 
         forced_alignment.align(alignment_context, rows, export._display_parts, lambda *args: None, audio_paths=sorted((alignment_context.work_dir / "adjusted").glob("*.wav")))
     assert error.value.content["error"]["code"] == code
     assert not (alignment_context.work_dir / "subtitle_alignment" / "cues.json").exists()
+
+
+def test_mask_out_of_range_timestamp_logits_keeps_decoded_words_within_audio_span():
+    torch = pytest.importorskip("torch")
+    from backend.app.v1.forced_alignment_process import mask_out_of_range_timestamp_logits
+
+    # 2000 ms clip on 80 ms grid -> valid classes 0..25 (up to 2000 ms); classes 26+ must be -inf.
+    logits = torch.zeros((1, 4, 100), dtype=torch.float32)
+    # Token 0 peaks at class 2 (160 ms), token 1 peaks at class 12 (960 ms),
+    # token 2 peaks at class 15 (1200 ms), token 3 peaks out-of-range at class 75 (6000 ms) with runner-up class 24 (1920 ms).
+    logits[0, 0, 2] = 5.0
+    logits[0, 1, 12] = 5.0
+    logits[0, 2, 15] = 5.0
+    logits[0, 3, 24] = 3.0
+    logits[0, 3, 75] = 10.0
+
+    masked = mask_out_of_range_timestamp_logits(logits, audio_duration_ms=2000.0, step_ms=80.0)
+    assert torch.isneginf(masked[0, 3, 26:]).all()
+    assert not torch.isneginf(masked[0, 3, 25])
+    pred_ms = (masked.argmax(dim=-1)[0] * 80).tolist()
+    assert pred_ms == [160, 960, 1200, 1920]
+    # Even with a 1 ms rounding delta (duration=1999 vs 2000.0 ms WAV), class 25 (2000 ms) stays within +80 ms grid tolerance.
+    cues = forced_alignment.word_cues(
+        ["Hello,", "world!"],
+        [word("Hello", pred_ms[0] / 1000, pred_ms[1] / 1000), word("world", pred_ms[2] / 1000, pred_ms[3] / 1000)],
+        1000,
+        2999,
+    )
+    assert cues == [(1160, 1960, "Hello,"), (2200, 2920, "world!")]
+
+
+def test_word_cues_tolerates_standalone_apostrophe_tokens_and_rejects_empty_tokens():
+    # transformers._is_kept_char retains "'", so "rock ' n' roll" can emit a standalone "'" token.
+    words = [
+        word("rock", 0.08, 0.40),
+        word("'", 0.40, 0.48),
+        word("n'", 0.48, 0.72),
+        word("roll", 0.72, 1.04),
+    ]
+    cues = forced_alignment.word_cues(["rock ' n' roll"], words, 1000, 2200)
+    assert cues == [(1080, 2040, "rock ' n' roll")]
+
+    with pytest.raises(ApiError) as error:
+        forced_alignment.word_cues(["hello"], [word("", 0.0, 0.1), word("hello", 0.1, 0.5)], 1000, 2000)
+    assert error.value.content["error"]["code"] == "INVALID_PROVIDER_RESULT"

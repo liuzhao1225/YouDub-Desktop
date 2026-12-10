@@ -4,8 +4,29 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 from pathlib import Path
+
+
+def mask_out_of_range_timestamp_logits(logits, *, audio_duration_ms: float, step_ms: float = 80.0):
+    """Mask timestamp classes beyond the clip's audio span before argmax/LIS decoding.
+
+    Qwen3-ForcedAligner predicts unconstrained 80 ms timestamp classes up to 300 s;
+    an unmasked stray logit beyond the clip end can survive LIS monotonicity repair
+    and produce word timestamps outside the dubbed audio clip.
+    """
+    num_classes = logits.shape[-1]
+    if num_classes <= 1 or step_ms <= 0:
+        return logits
+    # Subtract 1 ms before ceiling so a 1 ms rounding delta between WAV samples and
+    # integer segment duration still stays strictly within the 80 ms grid tolerance.
+    max_class = min(num_classes - 1, max(0, math.ceil(max(0.0, audio_duration_ms - 1.0) / step_ms)))
+    if max_class + 1 >= num_classes:
+        return logits
+    masked = logits.clone()
+    masked[..., max_class + 1 :] = float("-inf")
+    return masked
 
 
 def main() -> None:
@@ -40,8 +61,15 @@ def main() -> None:
             )
             inputs = inputs.to(options.device, dtype=model.dtype)
             output = model(**inputs)
+            audio_duration_ms = len(samples) * 1000.0 / rate
+            step_ms = float(getattr(processor, "timestamp_segment_time", 80.0) or 80.0)
+            masked_logits = mask_out_of_range_timestamp_logits(
+                output.logits,
+                audio_duration_ms=audio_duration_ms,
+                step_ms=step_ms,
+            )
             aligned = processor.decode_forced_alignment(
-                output.logits, inputs["input_ids"], words, model.config.timestamp_token_id,
+                masked_logits, inputs["input_ids"], words, model.config.timestamp_token_id,
             )
             results.append({"segment_id": clip["segment_id"], "words": aligned[0]})
     options.output_path.write_text(json.dumps({"model": "Qwen3-ForcedAligner-0.6B-hf", "clips": results}, ensure_ascii=False, indent=2), encoding="utf-8")

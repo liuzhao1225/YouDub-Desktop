@@ -86,6 +86,7 @@ def main(argv: list[str] | None = None) -> int:
     os.environ["TRANSFORMERS_OFFLINE"] = "1"
     sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
+    from backend.app.v1.forced_alignment_process import mask_out_of_range_timestamp_logits
     from backend.app.v1.qwen_asr import (
         align_words_to_display_tokens,
         map_language_to_iso,
@@ -242,8 +243,14 @@ def main(argv: list[str] | None = None) -> int:
                             continue
                         a_inputs = a_inputs.to(options.device, dtype=aligner_model.dtype)
                         a_out = aligner_model(**a_inputs)
-                        aligned = aligner_processor.decode_forced_alignment(
+                        step_ms = float(getattr(aligner_processor, "timestamp_segment_time", 80.0) or 80.0)
+                        masked_logits = mask_out_of_range_timestamp_logits(
                             a_out.logits,
+                            audio_duration_ms=float(duration_ms),
+                            step_ms=step_ms,
+                        )
+                        aligned = aligner_processor.decode_forced_alignment(
+                            masked_logits,
                             a_inputs["input_ids"],
                             word_lists,
                             aligner_model.config.timestamp_token_id,

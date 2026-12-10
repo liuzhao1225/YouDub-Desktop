@@ -54,7 +54,17 @@ def word_cues(parts: list[str], words: object, start_ms: int, end_ms: int) -> li
             raise _invalid("Qwen returned an invalid word timestamp.")
         begin, end = [round(value * 1000) for value in values]
         letters = _letters(word["text"])
-        if not letters or begin < previous_end or end < begin or end > duration + TIMESTAMP_GRID_MS:
+        if begin < previous_end or end < begin or end > duration + TIMESTAMP_GRID_MS:
+            raise _invalid(
+                "Qwen word timing lies outside the complete dubbed audio or is not monotonic "
+                f"(word={word['text']!r}, start_ms={begin}, end_ms={end}, prev_end_ms={previous_end}, duration_ms={duration})."
+            )
+        if not letters:
+            # transformers' _is_kept_char preserves apostrophes, so a standalone "'"
+            # can appear as an aligned token with no alphanumeric letters.
+            if word["text"] and not word["text"].strip("'"):
+                previous_end = end
+                continue
             raise _invalid("Qwen word timing lies outside the complete dubbed audio or is not monotonic.")
         # A final predicted 80 ms class can straddle the audio endpoint. Map
         # that class to the endpoint; retain the unmodified decode in words.json.
