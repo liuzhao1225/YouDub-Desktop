@@ -12,7 +12,7 @@
   },
   "supportedVersions": { "voxcpm": ">=2.0.3", "transformers": ">=5.17,<6", "nltk": "==3.10.3", "pydantic": ">=2", "yt-dlp": ">=2026.8.19" },
   "providers": {
-    "youdub.media": { "dependencyGroups": ["media"] },
+    "youdub.media": { "dependencyGroups": ["base", "media"] },
     "youdub.download": { "dependencyGroups": ["download", "media"] },
     "whisper": { "dependencyGroups": ["media", "whisper"], "model": { "id": "large-v3-turbo", "downloadId": "whisper" } },
     "voxcpm": { "dependencyGroups": ["media", "voxcpm"], "model": { "id": "VoxCPM2", "downloadId": "voxcpm" } },

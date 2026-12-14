@@ -715,7 +715,7 @@ _FULL = _CORE | {"whisper", "demucs", "voxcpm", "qwen_forced_aligner"}
     (["youdub.download"], {"media", "download"}),
     (["acceleration"], {"acceleration"}),
     (["ffmpeg"], set()),
-    (["youdub.media", "dependencies"], {"media"}),
+    (["youdub.media", "dependencies"], {"base", "media"}),
     (["whisper"], _CORE | {"whisper"}),
     (["python", "ffmpeg", "dependencies", "whisper:tiny"], _CORE | {"whisper"}),
     (["dependencies:whisper"], _CORE | {"whisper"}),
