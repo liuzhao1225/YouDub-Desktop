@@ -42,6 +42,7 @@ class SettingsPatchBody(BaseModel):
     theme: ThemeMode | None = None
     data_dir: str | None = None
     proxy_url: str | None = None
+    ffmpeg_path: str | None = None
     youtube_cookies: str | None = None
     clear_youtube_cookies: bool = False
 
@@ -260,23 +261,30 @@ def create_app(
     async def get_settings() -> dict[str, Any]:
         return settings.settings_view()
 
+    @app.put("/api/settings")
     @app.patch("/api/settings")
     async def patch_settings(body: SettingsPatchBody) -> dict[str, Any]:
         data_changed = _guard_data_dir_switch(body.data_dir)
+        if body.ffmpeg_path is not None:
+            await asyncio.to_thread(resources.validate_ffmpeg_path, body.ffmpeg_path)
         settings.update_general(
             ui_language=body.ui_language,
             theme=body.theme,
             data_dir=body.data_dir,
             proxy_url=body.proxy_url,
+            ffmpeg_path=body.ffmpeg_path,
             youtube_cookies=body.youtube_cookies,
             clear_youtube_cookies=body.clear_youtube_cookies,
         )
         if data_changed:
             _sync_storage()
+        if body.ffmpeg_path is not None:
+            await asyncio.to_thread(resources.ffmpeg_path_changed)
+        elif data_changed:
             resources.invalidate_probe_cache()
         view = settings.settings_view()
         events.publish("settings.updated", view)
-        if data_changed or body.proxy_url is not None:
+        if data_changed or body.proxy_url is not None or body.ffmpeg_path is not None:
             events.publish("resources.updated", {})
         if data_changed:
             events.publish("task.updated", {})

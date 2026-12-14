@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import subprocess
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -193,6 +194,8 @@ async def test_resume_while_preparation_active_queues_follow_up_download(monkeyp
 
     monkeypatch.setattr(rm, "resolve_ffmpeg", lambda: ("/usr/bin/ffmpeg", "/usr/bin/ffprobe"))
     monkeypatch.setattr(rm, "compute_python", lambda: "/venv/bin/python")
+    prepare = AsyncMock()
+    monkeypatch.setattr(rm, "_prepare_environment", prepare)
     downloaded: list[str] = []
     first_started = asyncio.Event()
     release_first = asyncio.Event()
@@ -213,6 +216,7 @@ async def test_resume_while_preparation_active_queues_follow_up_download(monkeyp
     assert rm._prep_task is not None
     await rm._prep_task
     assert downloaded == ["voxcpm", "demucs"]
+    assert [call.args[0] for call in prepare.await_args_list] == [["voxcpm"], ["demucs"]]
 
 
 def test_probe_python_env_probes_symlinked_venv_via_subprocess(monkeypatch, tmp_path):
@@ -319,7 +323,7 @@ def test_accelerator_status_and_runtime_api_use_compute_venv_devices(monkeypatch
         # After torch is installed in compute venv: subprocess probe reports Apple MPS
         has_torch = True
         rm.invalidate_probe_cache()
-        monkeypatch.setattr(rm, "resolve_ffmpeg", lambda: ("/usr/bin/ffmpeg", "/usr/bin/ffprobe"))
+        monkeypatch.setattr(rm, "resolve_ffmpeg_with_source", lambda: ("/usr/bin/ffmpeg", "/usr/bin/ffprobe", "system"))
         seen_py: list[str] = []
 
         def fake_subproc(cmd, **_kwargs):
@@ -672,3 +676,75 @@ async def test_mismatched_cpu_torch_on_cuda_host_is_flagged_and_repaired(monkeyp
     assert accel_after["status"] == "ready"
     assert accel_after["detail"] == "Backend: cuda"
     assert rm._missing_groups_for_provider("voxcpm") == []
+
+
+def test_provider_manifest_matches_models_and_checks_qwen_asr_dependencies(tmp_path, monkeypatch):
+    from backend.app.server.resources import MANIFESTS_DIR, REQUIREMENTS_DIR
+
+    rm = ResourceManager(SettingsStore(config_dir=tmp_path), EventHub())
+    assert not (MANIFESTS_DIR / "resources.json").exists()
+    for provider in rm._req_manifest["providers"].values():
+        for group in provider["dependencyGroups"]:
+            assert group in rm._req_manifest["groups"]
+            assert (REQUIREMENTS_DIR / f"{group}.txt").is_file()
+        if model := provider.get("model"):
+            spec, variant, _ = rm._model_spec(model["downloadId"])
+            if "variants" in spec:
+                assert variant == spec["variant"] == model["id"]
+    monkeypatch.setattr(rm, "compute_python", lambda: None)
+    assert rm._missing_groups_for_provider("qwen_asr") == ["media", "qwen_forced_aligner"]
+    monkeypatch.setattr(rm, "compute_python", lambda: "/venv/bin/python")
+    monkeypatch.setattr(rm, "compute_accelerator_status", lambda: {"installed": True})
+    installed = dict.fromkeys(["numpy", "soundfile", "torch", "transformers", "librosa"], "1")
+    monkeypatch.setattr(rm, "_probe_python_env", lambda py: installed)
+    assert rm._missing_groups_for_provider("qwen_asr") == ["torchcodec"]
+    installed["torchcodec"] = "1"
+    assert rm._missing_groups_for_provider("qwen_asr") == []
+
+
+_CORE = {"acceleration", "base", "media", "download"}
+_FULL = _CORE | {"whisper", "demucs", "voxcpm", "qwen_forced_aligner"}
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(("targets", "expected"), [
+    (None, _FULL),
+    ([], _FULL),
+    (["dependencies"], _FULL),
+    (["all", "whisper"], _FULL),
+    (["youdub.download"], {"media", "download"}),
+    (["acceleration"], {"acceleration"}),
+    (["ffmpeg"], set()),
+    (["youdub.media", "dependencies"], {"media"}),
+    (["whisper"], _CORE | {"whisper"}),
+    (["python", "ffmpeg", "dependencies", "whisper:tiny"], _CORE | {"whisper"}),
+    (["dependencies:whisper"], _CORE | {"whisper"}),
+    (["qwen_asr:Qwen3-ASR-1.7B-hf"], _CORE | {"qwen_forced_aligner"}),
+    (["qwen_asr", "qwen", "qwen_forced_aligner"], _CORE | {"qwen_forced_aligner"}),
+    (["qwen"], _CORE | {"qwen_forced_aligner"}),
+    (["qwen_forced_aligner"], _CORE | {"qwen_forced_aligner"}),
+    (["demucs", "voxcpm", "dependencies"], _CORE | {"demucs", "voxcpm"}),
+])
+async def test_install_only_requested_packages(tmp_path, monkeypatch, targets, expected):
+    settings = SettingsStore(config_dir=tmp_path / "cfg")
+    settings.configure_data_dir(str(tmp_path / "data"))
+    rm = ResourceManager(settings, EventHub())
+    monkeypatch.setattr(rm, "compute_python", lambda: "/venv/bin/python")
+    monkeypatch.setattr(rm, "resolve_ffmpeg", lambda: ("ffmpeg", "ffprobe"))
+    installed = {}
+    calls = []
+    monkeypatch.setattr(rm, "_probe_python_env", lambda py: installed)
+    monkeypatch.setattr(rm, "compute_accelerator_status", lambda: {"installed": "torch" in installed})
+
+    async def install(py, groups, state):
+        calls.append(groups)
+        for group in groups:
+            installed.update(dict.fromkeys(rm._req_manifest["groups"][group]["modules"].values(), "1"))
+
+    monkeypatch.setattr(rm, "_install_python_dependencies", install)
+    await rm._prepare_environment(targets)
+    await rm._prepare_environment(targets)
+    assert len(calls) == int(bool(expected))
+    if expected:
+        assert set(calls[0]) == expected
+        assert len(calls[0]) == len(expected)

@@ -12,6 +12,7 @@ import {
   SlidersHorizontal,
   Trash2,
 } from '@/lib/icons'
+import { Input } from '@/components/ui/input'
 import { Button } from '@/components/ui/button'
 import { InlineAlert } from '@/components/inline-alert'
 import { NativeSelect } from '@/components/ui/native-select'
@@ -31,6 +32,7 @@ import type { SettingsTab } from '@/components/settings/SettingsModal'
 import {
   mergeResourceEntries,
   resourceSetupState,
+  type FFmpegSource,
   type HardwareGuidance,
   type ResourceAction,
   type ResourceEntry,
@@ -311,6 +313,56 @@ function WorkflowPresetCard({
   )
 }
 
+const ffmpegSourceLabels: Record<FFmpegSource, MessageKey> = {
+  custom: 'settings.resources.ffmpeg.custom',
+  system: 'settings.resources.ffmpeg.system',
+  managed: 'settings.resources.ffmpeg.managed',
+  missing: 'settings.resources.ffmpeg.missing',
+}
+
+function FFmpegPathEditor({ path, request, controller, busy }: {
+  path: string
+  request: Request
+  controller: ResourcesController
+  busy: boolean
+}) {
+  const tx = useText()
+  const [draft, setDraft] = useState(path)
+  const [saving, setSaving] = useState(false)
+  const [error, setError] = useState('')
+
+  async function save() {
+    setSaving(true)
+    setError('')
+    try {
+      await request('/api/settings', { method: 'PATCH', body: JSON.stringify({ ffmpeg_path: draft.trim() }) })
+      controller.check()
+    } catch (failure) {
+      setError(failure instanceof Error ? failure.message : String(failure))
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  return (
+    <>
+      <form className="flex items-center gap-2" onSubmit={(event) => { event.preventDefault(); void save() }}>
+        <Input
+          aria-label={tx('settings.resources.ffmpeg.path')}
+          placeholder={tx('settings.resources.ffmpeg.placeholder')}
+          value={draft}
+          disabled={saving || busy}
+          onChange={(event) => { setDraft(event.target.value); setError('') }}
+        />
+        <Button type="submit" size="sm" variant="outline" disabled={saving || busy || draft.trim() === path}>
+          {tx('settings.save')}
+        </Button>
+      </form>
+      {error && <p role="alert" className="break-words text-xs text-status-danger-fg">{error}</p>}
+    </>
+  )
+}
+
 export interface SettingsResourcesProps {
   request: Request
   controller?: ResourcesController
@@ -488,11 +540,15 @@ export function SettingsResources({ request, controller: sharedController, title
   })
 
   const anyWhisperReady = whisperEntry?.status === 'ready' || installedWhisperVariants.length > 0
-  const subtitleReady = coreEnvReady && anyWhisperReady
+  const missingPackages = new Set(
+    inspection?.requirements.filter((req) => req.missingPackages?.length).map((req) => req.providerId),
+  )
+  const subtitleReady = coreEnvReady && anyWhisperReady && !missingPackages.has('whisper')
   const targetWhisperId =
     currentWhisperVariant?.downloadId ?? whisperEntry?.downloadId ?? whisperEntry?.id
   const subtitleMissingTargets = [
-    ...coreEnvMissingIds,
+    ...coreEnvMissingIds.filter((id) => id !== 'dependencies'),
+    ...(coreEnvMissingIds.includes('dependencies') || missingPackages.has('whisper') ? ['dependencies:whisper'] : []),
     ...(!anyWhisperReady && targetWhisperId ? [targetWhisperId] : []),
   ]
   const targetWhisperMissingBytes = anyWhisperReady
@@ -507,10 +563,14 @@ export function SettingsResources({ request, controller: sharedController, title
   const requiredModelEntries = effectiveModelEntries.filter((entry) => !entry.optional)
   const otherModelEntries = requiredModelEntries.filter((entry) => entry.id !== 'whisper')
   const missingOtherModels = otherModelEntries.filter((entry) => entry.status !== 'ready')
-  const dubbingReady = subtitleReady && missingOtherModels.length === 0
+  const missingDubbingPackages = otherModelEntries
+    .filter((entry) => entry.status === 'ready' && missingPackages.has(entry.id))
+    .map((entry) => `dependencies:${entry.id}`)
+  const dubbingReady = subtitleReady && missingOtherModels.length === 0 && missingDubbingPackages.length === 0
   const allMissingTargets = [
     ...new Set([
       ...subtitleMissingTargets,
+      ...missingDubbingPackages,
       ...missingOtherModels.map((entry) => entry.downloadId ?? entry.id),
     ]),
   ]
@@ -787,18 +847,31 @@ export function SettingsResources({ request, controller: sharedController, title
             {environmentEntries.map((entry) => {
               const isPauseOrResume = ['pause', 'resume'].some((action) => entry.actions.includes(action as ResourceAction))
               const isDownloadTool = entry.id === 'youdub.download'
+              const ffmpegSource = entry.id === 'ffmpeg' && entry.source && Object.hasOwn(ffmpegSourceLabels, entry.source)
+                ? entry.source as FFmpegSource : undefined
               return (
                 <ResourceRow
                   key={entry.id}
                   compact
                   hideVariant={isDownloadTool}
+                  badge={ffmpegSource && <Tag tone="neutral">{tx(ffmpegSourceLabels[ffmpegSource])}</Tag>}
                   entry={entry}
                   subtitle={formatEnvironmentSubtitle(entry, ytDlpInfo, hardwareGuidance, tx)}
                   busy={isPauseOrResume ? false : (checking && !inspection) || preparing}
                   extraAction={isDownloadTool ? ytDlpUpdateButton : undefined}
                   statusSlot={isDownloadTool ? ytDlpStatusSlot : undefined}
                   onAction={act}
-                />
+                >
+                  {entry.id === 'ffmpeg' && (
+                    <FFmpegPathEditor
+                      key={inventory?.ffmpegPath}
+                      path={inventory?.ffmpegPath ?? ''}
+                      request={request}
+                      controller={controller}
+                      busy={preparing}
+                    />
+                  )}
+                </ResourceRow>
               )
             })}
             {ytDlpInfo && !hasDownloadEntry && (

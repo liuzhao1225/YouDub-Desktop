@@ -22,6 +22,7 @@ export function ResourceRow({
   badge,
   extraAction,
   statusSlot,
+  children,
   onAction,
 }: {
   entry: ResourceEntry
@@ -33,6 +34,7 @@ export function ResourceRow({
   badge?: ReactNode
   extraAction?: ReactNode
   statusSlot?: ReactNode
+  children?: ReactNode
   onAction?: (action: ResourceAction, entry: ResourceEntry) => void
 }) {
   const tx = useText()
@@ -104,6 +106,7 @@ export function ResourceRow({
       </span>)}
       </div>
     </div>
+    {children}
     {entry.error && <p className="line-clamp-3 break-words text-xs text-status-danger-fg">{errorSummary}</p>}
     {entry.status === 'blocked' && entry.dependencies.length > 0 && <div className="flex flex-wrap gap-2 text-xs">{entry.dependencies.map(id => <a key={id} className="text-link hover:underline" href={`#resource-${id}`}>{tx('resource.dependency', { name: names[id] ? tx(names[id]) : id === 'python' ? 'Python' : id === 'ffmpeg' ? 'FFmpeg' : id })}</a>)}</div>}
     {showProgress && <div className="space-y-1"><Progress value={progress.total > 0 ? progress.received / progress.total : undefined} label={tx('setup.modelProgress', { model: name })} paused={entry.status === 'paused'} /><p className="text-xs tabular-nums text-muted-foreground">{sizeLabel(progress.received)}{progress.total > 0 && <> / {sizeLabel(progress.total)}</>}{entry.phase === 'downloading' && progress.speed ? ` · ${sizeLabel(progress.speed)}/s` : ''}</p></div>}

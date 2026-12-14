@@ -476,3 +476,66 @@ it('renders optional Qwen3-ASR variants without blocking dubbing readiness and s
     ),
   )
 })
+
+it('repairs Whisper packages separately from dubbing when the weights already exist', async () => {
+  const checked: ResourcePreparation = {
+    ...inspection,
+    requirements: [
+      { providerId: 'whisper', automatic: true, ready: false, missingPackages: ['openai-whisper'] },
+      { providerId: 'demucs', automatic: true, ready: false, missingPackages: ['julius'] },
+    ],
+    entries: [
+      { id: 'dependencies', name: 'Python', group: 'environment', status: 'pending', actions: ['prepare'], dependencies: [] },
+      { id: 'whisper', name: 'Whisper', group: 'model', status: 'ready', actions: [], dependencies: [] },
+      { id: 'demucs', name: 'Demucs', group: 'model', status: 'ready', actions: [], dependencies: [] },
+    ],
+  }
+  const request = vi.fn(async (path: string) => path === '/api/resources' ? inventory : checked)
+  render(<LanguageProvider><SettingsResources title="资源" request={request as never} /></LanguageProvider>)
+  const user = userEvent.setup()
+  await user.click(await screen.findByRole('button', { name: '准备字幕资源' }))
+  expect(request).toHaveBeenCalledWith('/api/resources/prepare', expect.objectContaining({
+    body: JSON.stringify({ resourceIds: ['dependencies:whisper'] }),
+  }))
+  await user.click(await screen.findByRole('button', { name: '准备全部资源' }))
+  expect(request).toHaveBeenCalledWith('/api/resources/prepare', expect.objectContaining({
+    body: JSON.stringify({ resourceIds: ['dependencies:whisper', 'dependencies:demucs'] }),
+  }))
+})
+
+it('saves a custom FFmpeg path, refreshes its source, and clears it for auto-detection', async () => {
+  let ffmpegPath = ''
+  const request = vi.fn(async (path: string, init?: RequestInit) => {
+    if (path === '/api/settings') {
+      const value = JSON.parse(init!.body as string).ffmpeg_path
+      if (value === '/bad') throw new Error('Missing ffprobe')
+      ffmpegPath = value
+      return { ffmpeg_path: value }
+    }
+    if (path === '/api/resources') return { ...inventory, ffmpegPath }
+    return { ...inspection, entries: inspection.entries!.map((entry) => entry.id === 'ffmpeg'
+      ? { ...entry, status: 'ready', actions: [], source: ffmpegPath ? 'custom' : 'system' }
+      : entry) }
+  })
+  render(<LanguageProvider><SettingsResources title="资源" request={request as never} /></LanguageProvider>)
+  const row = within(await screen.findByRole('group', { name: 'FFmpeg' }))
+  const user = userEvent.setup()
+  expect(row.getByText('已复用系统 FFmpeg')).toBeVisible()
+  const input = () => row.getByRole('textbox', { name: '自定义 FFmpeg 路径' })
+  const save = () => user.click(row.getByRole('button', { name: '保存' }))
+  await user.type(input(), '/bad')
+  await save()
+  expect(await row.findByRole('alert')).toHaveTextContent('Missing ffprobe')
+  await user.clear(input())
+  await user.type(input(), ' /opt/local/bin ')
+  await save()
+  expect(request).toHaveBeenCalledWith('/api/settings', {
+    method: 'PATCH', body: JSON.stringify({ ffmpeg_path: '/opt/local/bin' }),
+  })
+  expect(await row.findByText('自定义路径')).toBeVisible()
+  expect(input()).toHaveValue('/opt/local/bin')
+  await user.clear(input())
+  await save()
+  expect(await row.findByText('已复用系统 FFmpeg')).toBeVisible()
+  expect(input()).toHaveValue('')
+})

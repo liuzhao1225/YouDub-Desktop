@@ -14,6 +14,10 @@ runtime_security.apply_private_umask()
 _FFMPEG_DLL_DIRECTORY_HANDLE: object | None = None
 
 
+def has_ffmpeg_dlls(ffmpeg: Path) -> bool:
+    return any(path.is_file() for path in ffmpeg.resolve().parent.glob("av*.dll"))
+
+
 def configure_windows_ffmpeg_dll_directory() -> None:
     global _FFMPEG_DLL_DIRECTORY_HANDLE
     if sys.platform != "win32" or _FFMPEG_DLL_DIRECTORY_HANDLE is not None:
@@ -24,13 +28,15 @@ def configure_windows_ffmpeg_dll_directory() -> None:
         return
 
     ffmpeg_path = Path(configured).expanduser().resolve()
+    if ffmpeg_path.is_dir():
+        ffmpeg_path = (ffmpeg_path / "ffmpeg.exe").resolve()
     if not ffmpeg_path.is_file():
         raise RuntimeError(
             f"FFMPEG_PATH does not point to an existing ffmpeg.exe: {ffmpeg_path}"
         )
 
     dll_dir = ffmpeg_path.parent
-    if not any(dll_dir.glob("av*.dll")):
+    if not has_ffmpeg_dlls(ffmpeg_path):
         raise RuntimeError(
             "FFMPEG_PATH must point to a Windows shared/full-shared FFmpeg build; "
             f"no av*.dll files were found in {dll_dir}"

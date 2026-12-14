@@ -18,6 +18,7 @@ import threading
 import time
 import urllib.parse
 import zipfile
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -25,7 +26,7 @@ from typing import Any
 import httpx
 
 from ..accelerators import detect_devices, hardware, installation_plan, voxcpm_hardware_guidance
-from ..config import ffmpeg_binary, ffprobe_binary
+from ..config import has_ffmpeg_dlls
 from .errors import AppError
 from .events import EventHub
 from .settings import LLMProviderConfig, SettingsStore, default_data_dir
@@ -173,7 +174,7 @@ class ResourceManager:
         self._prep_task: asyncio.Task[None] | None = None
         self._pending_targets: list[str] = []
         self._probe_lock = threading.RLock()
-        self._ffmpeg_cache: tuple[str, tuple[str | None, str | None]] | None = None
+        self._ffmpeg_cache: tuple[tuple[object, ...], tuple[str, str, str]] | None = None
         self._pkg_cache: tuple[str, dict[str, str | None]] | None = None
         self._venv_verify_cache: tuple[str, bool] | None = None
         self._device_cache: tuple[str, list[dict[str, Any]]] | None = None
@@ -451,55 +452,117 @@ class ResourceManager:
         except (OSError, subprocess.SubprocessError):
             return False
 
-    def resolve_ffmpeg(self) -> tuple[str | None, str | None]:
-        data = self._data_root()
-        cache_key = f"{data}|{os.getenv('FFMPEG_PATH', '')}|{os.getenv('FFPROBE_PATH', '')}|{os.getenv('PATH', '')}"
-        if self._ffmpeg_cache and self._ffmpeg_cache[0] == cache_key:
-            return self._ffmpeg_cache[1]
+    @staticmethod
+    def _system_ffmpeg_dirs() -> list[Path]:
+        if sys.platform == "darwin":
+            return [Path("/opt/homebrew/bin"), Path("/usr/local/bin"), Path("/opt/local/bin")]
+        if sys.platform == "linux":
+            return [Path("/usr/local/bin"), Path("/usr/bin")]
+        if sys.platform == "win32":
+            home = Path(os.environ.get("USERPROFILE") or Path.home())
+            local = Path(os.environ.get("LOCALAPPDATA") or home / "AppData/Local")
+            return [
+                local / "Microsoft/WinGet/Links",
+                home / "scoop/shims",
+                Path(os.environ.get("ProgramData", r"C:\ProgramData")) / "chocolatey/bin",
+                Path(r"C:\ffmpeg\bin"),
+                Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "ffmpeg/bin",
+            ]
+        return []
 
-        candidates: list[tuple[str | None, str | None]] = []
+    @staticmethod
+    def _ffmpeg_pair(ff: str, fp: str = "") -> tuple[Path, Path]:
+        ext = ".exe" if sys.platform == "win32" else ""
+
+        def binary(value: str, name: str) -> Path:
+            path = Path(value).expanduser()
+            return path / f"{name}{ext}" if path.is_dir() else path
+
+        if not ff:
+            probe = binary(fp, "ffprobe")
+            return probe.with_name(f"ffmpeg{ext}"), probe
+        executable = binary(ff, "ffmpeg")
+        return executable, binary(fp, "ffprobe") if fp else executable.with_name(f"ffprobe{ext}")
+
+    def _ffmpeg_candidates(
+        self, data: Path | None, custom: str, env_ff: str, env_fp: str,
+    ) -> Iterator[tuple[Path, Path, str]]:
+        if custom:
+            yield *self._ffmpeg_pair(custom), "custom"
+        if env_ff or env_fp:
+            yield *self._ffmpeg_pair(env_ff, env_fp), "custom"
+
+        ext = ".exe" if sys.platform == "win32" else ""
+        if data:
+            root = data / "runtime" / "ffmpeg"
+            plat = _platform_key()
+            yield root / f"ffmpeg{ext}", root / f"ffprobe{ext}", "managed"
+            yield root / f"ffmpeg-{plat}", root / f"ffprobe-{plat}", "managed"
+            for ff in root.rglob(f"ffmpeg{ext}"):
+                if ff.parent != root:
+                    yield ff, ff.with_name(f"ffprobe{ext}"), "managed"
+        if sys.platform == "darwin":
+            legacy = Path.home() / "Library/Application Support/YouDub/runtime/ffmpeg"
+            yield legacy / "ffmpeg", legacy / "ffprobe", "managed"
+
+        ff, fp = shutil.which("ffmpeg"), shutil.which("ffprobe")
+        if ff and fp:
+            yield Path(ff), Path(fp), "system"
+        for directory in self._system_ffmpeg_dirs():
+            yield directory / f"ffmpeg{ext}", directory / f"ffprobe{ext}", "system"
+
+    def _valid_ffmpeg_pair(self, ff: Path, fp: Path) -> bool:
+        return (
+            ff.is_file() and fp.is_file() and ff != fp
+            and (sys.platform != "win32" or has_ffmpeg_dlls(ff))
+            and self._verify_executable(str(ff.resolve()), ["-version"])
+            and self._verify_executable(str(fp.resolve()), ["-version"])
+        )
+
+    def validate_ffmpeg_path(self, path: str) -> None:
+        if not path.strip():
+            return
+        ff, fp = self._ffmpeg_pair(path.strip())
+        if not ff.is_absolute() or not self._valid_ffmpeg_pair(ff, fp):
+            message = "Choose an absolute FFmpeg path or directory with working ffmpeg and ffprobe binaries."
+            if sys.platform == "win32":
+                message += " Windows requires a shared FFmpeg build with av*.dll."
+            raise AppError(422, "INVALID_FFMPEG_PATH", message)
+
+    def ffmpeg_path_changed(self) -> None:
+        self.invalidate_probe_cache()
+        # A working override can supersede a failed managed download.
+        previous = self._state.environment.get("ffmpeg")
+        if previous and previous.status == "failed" and self.resolve_ffmpeg()[0]:
+            self._state.environment.pop("ffmpeg", None)
+            if self._state.status == "failed" and self._state.error == previous.error:
+                self._state.error = None
+                self._state.status = "missing"
+
+    def resolve_ffmpeg_with_source(self) -> tuple[str | None, str | None, str]:
+        data = self._data_root()
+        custom = self.settings.config.ffmpeg_path
         env_ff = os.getenv("FFMPEG_PATH", "").strip()
         env_fp = os.getenv("FFPROBE_PATH", "").strip()
-        if env_ff:
-            candidates.append((env_ff, env_fp or shutil.which("ffprobe")))
+        key = (data, custom, env_ff, env_fp, os.getenv("PATH"))
+        cached = self._ffmpeg_cache
+        if cached and cached[0] == key:
+            ff_path, fp_path, _ = cached[1]
+            if Path(ff_path).is_file() and Path(fp_path).is_file():
+                return cached[1]
+        seen: set[tuple[Path, Path]] = set()
+        for ff, fp, source in self._ffmpeg_candidates(data, custom, env_ff, env_fp):
+            if (ff, fp) in seen:
+                continue
+            seen.add((ff, fp))
+            if self._valid_ffmpeg_pair(ff, fp):
+                result = (str(ff.resolve()), str(fp.resolve()), source)
+                self._ffmpeg_cache = (key, result)
+                return result
+        return None, None, "missing"
 
-        if data:
-            ff_dir = data / "runtime" / "ffmpeg"
-            ext = ".exe" if sys.platform == "win32" else ""
-            plat = _platform_key()
-            for ff_name, fp_name in (
-                (f"ffmpeg{ext}", f"ffprobe{ext}"),
-                (f"ffmpeg-{plat}", f"ffprobe-{plat}"),
-            ):
-                ff = ff_dir / ff_name
-                fp = ff_dir / fp_name
-                if ff.is_file() and fp.is_file():
-                    candidates.append((str(ff), str(fp)))
-            for ff in ff_dir.rglob(f"ffmpeg{ext}"):
-                fp = ff.with_name(f"ffprobe{ext}")
-                if ff.is_file() and fp.is_file():
-                    candidates.append((str(ff), str(fp)))
-
-        # Also check platform standard YouDub runtime dir if data_dir is elsewhere (dev convenience)
-        if sys.platform == "darwin":
-            std_dir = Path.home() / "Library" / "Application Support" / "YouDub" / "runtime" / "ffmpeg"
-            if (std_dir / "ffmpeg").is_file() and (std_dir / "ffprobe").is_file():
-                candidates.append((str(std_dir / "ffmpeg"), str(std_dir / "ffprobe")))
-
-        sys_ff = shutil.which(ffmpeg_binary())
-        sys_fp = shutil.which(ffprobe_binary())
-        if sys_ff and sys_fp:
-            candidates.append((sys_ff, sys_fp))
-
-        resolved: tuple[str | None, str | None] = (None, None)
-        for ff, fp in candidates:
-            if ff and fp and Path(ff).is_file() and Path(fp).is_file():
-                if self._verify_executable(ff, ["-version"]) and self._verify_executable(fp, ["-version"]):
-                    resolved = (str(Path(ff).resolve()), str(Path(fp).resolve()))
-                    break
-
-        self._ffmpeg_cache = (cache_key, resolved)
-        return resolved
+    def resolve_ffmpeg(self) -> tuple[str | None, str | None]:
+        return self.resolve_ffmpeg_with_source()[:2]
 
     def yt_dlp_version(self) -> str | None:
         py = self.compute_python()
@@ -921,7 +984,7 @@ class ResourceManager:
 
     def _environment_steps(self) -> list[dict[str, Any]]:
         py = self.compute_python()
-        ff, fp = self.resolve_ffmpeg()
+        ff, fp, source = self.resolve_ffmpeg_with_source()
         installed = self._probe_python_env(py) if py else {}
         base_missing = [
             dist for dist in self._req_manifest["groups"]["media"]["modules"].values() if not installed.get(dist)
@@ -958,9 +1021,11 @@ class ResourceManager:
                 "detail": detail,
             }
 
+        ffmpeg_step = step("ffmpeg", "FFmpeg", bool(ff and fp), ff or "FFmpeg binary not found.")
+        ffmpeg_step["source"] = source
         return [
             step("python", "Python 3.12", bool(py), py or "Compute venv has not been created yet."),
-            step("ffmpeg", "FFmpeg", bool(ff and fp), ff or "FFmpeg binary not found."),
+            ffmpeg_step,
             step(
                 "dependencies",
                 "Python 依赖",
@@ -1399,6 +1464,7 @@ class ResourceManager:
             "homeDir": str(Path.home()),
             "environment": env_steps,
             "items": items,
+            "ffmpegPath": self.settings.config.ffmpeg_path,
             "models": models,
             "whisperVariants": self._whisper_variants_payload(),
             "qwenAsrVariants": self._qwen_asr_variants_payload(),
@@ -1552,8 +1618,8 @@ class ResourceManager:
                     targets.append(str(req["resourceId"]))
                 if req.get("missingPackages") and "dependencies" not in targets:
                     targets.append("dependencies")
-                if req.get("providerId") == "youdub.download" and "youdub.download" not in targets:
-                    targets.append("youdub.download")
+                if req["providerId"] in {"youdub.download", "youdub.media"} and req["providerId"] not in targets:
+                    targets.append(req["providerId"])
         else:
             targets.extend(["python", "ffmpeg", "dependencies", "whisper:large-v3-turbo", "voxcpm", "demucs", "qwen"])
         return targets
@@ -1639,15 +1705,10 @@ class ResourceManager:
             while queue:
                 targets = queue
                 queue = []
-                # 1. Ensure Python venv + FFmpeg + Python packages if requested or missing
-                need_env = any(
-                    t in {"python", "ffmpeg", "dependencies", "acceleration", "youdub.download", "youdub.media"}
-                    for t in targets
-                ) or any(not self._is_model_target(t) for t in targets)
-                if need_env or self.resolve_ffmpeg() == (None, None) or self.compute_python() is None:
-                    await self._prepare_environment(targets)
+                # A working venv may only contain packages for previously prepared models.
+                await self._prepare_environment(targets)
 
-                # 2. Download requested model weights
+                # Download requested model weights
                 model_targets = [t for t in targets if self._is_model_target(t)]
                 for download_id in model_targets:
                     if self._state.models.get(download_id) and self._state.models[download_id].pause_requested:
@@ -1670,6 +1731,25 @@ class ResourceManager:
             self._pending_targets.clear()
             self._emit_updated(force=True)
 
+    def _dependency_groups(self, targets: list[str] | None) -> tuple[str, ...]:
+        providers = self._req_manifest["providers"]
+        # A dependencies:<provider> target repairs packages without fetching weights.
+        names = {t.removeprefix("dependencies:").partition(":")[0] for t in targets or []}
+        selected = {
+            pid for pid, provider in providers.items()
+            if pid in names or ("model" in provider and provider["model"]["downloadId"].partition(":")[0] in names)
+        }
+        full = not targets or "all" in names or ("dependencies" in names and not selected)
+        if full:
+            selected = {pid for pid, provider in providers.items() if not provider.get("optional")}
+        if full or any("model" in providers[pid] for pid in selected):
+            groups = {"acceleration", "base", "media", "download"}
+        else:
+            groups = names & {"acceleration"}
+        for pid in selected:
+            groups.update(providers[pid]["dependencyGroups"])
+        return tuple(group for group in self._req_manifest["groups"] if group in groups)
+
     async def _prepare_environment(self, targets: list[str] | None = None) -> None:
         data = self._data_root()
         assert data is not None
@@ -1688,6 +1768,8 @@ class ResourceManager:
             self._emit_updated(force=True)
             try:
                 await self._install_ffmpeg(data / "runtime" / "ffmpeg", st)
+                if self.resolve_ffmpeg() == (None, None):
+                    raise RuntimeError("Installed FFmpeg and ffprobe failed verification.")
                 st.status = "ready"
                 st.phase = None
                 st.activity = None
@@ -1697,6 +1779,9 @@ class ResourceManager:
                 raise
             finally:
                 self.invalidate_probe_cache()
+
+        if targets == ["ffmpeg"]:
+            return
 
         # Check compute venv
         if self.compute_python() is None:
@@ -1739,24 +1824,12 @@ class ResourceManager:
         # Check missing packages in compute python
         py = self.compute_python()
         if py:
-            if targets == ["youdub.download"]:
+            candidate_groups = self._dependency_groups(targets)
+            step_key = "dependencies"
+            if candidate_groups == ("media", "download"):
                 step_key = "youdub.download"
-                candidate_groups: tuple[str, ...] = ("media", "download")
-            elif targets == ["acceleration"]:
+            elif candidate_groups == ("acceleration",):
                 step_key = "acceleration"
-                candidate_groups = ("acceleration",)
-            else:
-                step_key = "dependencies"
-                candidate_groups = (
-                    "acceleration",
-                    "base",
-                    "media",
-                    "download",
-                    "whisper",
-                    "demucs",
-                    "voxcpm",
-                    "qwen_forced_aligner",
-                )
             installed = self._probe_python_env(py)
             accel_ready = self.compute_accelerator_status()["installed"] if "acceleration" in candidate_groups else True
             missing: list[str] = []

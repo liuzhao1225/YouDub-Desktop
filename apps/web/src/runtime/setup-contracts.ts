@@ -3,6 +3,7 @@ import { resourceEntries, type ResourceEntry, type ResourcePhase } from '@/lib/r
 export { resourceEntries, mergeResourceEntries } from '@/lib/resource-state'
 export type { ResourceEntry, ResourceAction, ResourceStatus, ResourcePhase } from '@/lib/resource-state'
 
+export type FFmpegSource = 'custom' | 'managed' | 'system' | 'missing'
 export interface EnvironmentStep {
   id: string; name: string; status: 'pending' | 'running' | 'ready' | 'failed'; detail?: string; source?: string
   phase?: 'downloading' | 'installing' | 'verifying'; progress?: { received: number; total: number; speed?: number }
@@ -77,6 +78,7 @@ export interface YtDlpInfo {
   checked?: boolean
 }
 export interface ResourceInventory {
+  ffmpegPath?: string
   entries?: ResourceEntry[]
   version: string; platform: string; arch: string; osVersion: string; homeDir: string
   environment: EnvironmentStep[]; items: ResourceItem[]; models: SetupModel[]; resources?: ResourcePreparation

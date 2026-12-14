@@ -74,6 +74,7 @@ class AppConfig(BaseModel):
     theme: ThemeMode = "system"
     data_dir: str | None = None
     proxy_url: str = ""
+    ffmpeg_path: str = ""
     llm_providers: list[LLMProviderConfig] = Field(default_factory=list)
     image_providers: list[ImageProviderConfig] = Field(default_factory=_default_image_providers)
 
@@ -384,6 +385,7 @@ class SettingsStore:
         theme: ThemeMode | None = None,
         data_dir: str | None = None,
         proxy_url: str | None = None,
+        ffmpeg_path: str | None = None,
         youtube_cookies: str | None = None,
         clear_youtube_cookies: bool = False,
     ) -> AppConfig:
@@ -391,6 +393,8 @@ class SettingsStore:
             self._config.ui_language = ui_language
         if theme is not None:
             self._config.theme = theme
+        if ffmpeg_path is not None:
+            self._config.ffmpeg_path = ffmpeg_path.strip()
         if proxy_url is not None:
             self._config.proxy_url = proxy_url.strip()
         if clear_youtube_cookies:
@@ -515,6 +519,7 @@ class SettingsStore:
             "data_dir": self._config.data_dir,
             "default_data_dir": str(default_data_dir()),
             "proxy_url": self._config.proxy_url,
+            "ffmpeg_path": self._config.ffmpeg_path,
             "has_youtube_cookies": self.secrets.has(self.YOUTUBE_COOKIES_SECRET_KEY),
             "llm_providers": [self.provider_view(p) for p in self._config.llm_providers],
             "image_providers": [self.image_provider_view(p) for p in self._config.image_providers],
