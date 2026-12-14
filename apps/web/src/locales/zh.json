@@ -615,6 +615,7 @@
     "settings.general.proxyHint": "用于模型下载与远端服务的 HTTP/SOCKS 代理（留空则直连）。",
     "settings.llm.title": "大模型服务商",
     "settings.llm.preset": "服务预设",
+    "settings.llm.presetHint": "已预填服务地址和推荐模型，粘贴 API Key 后点击“测试连接”即可使用。",
     "settings.llm.addProvider": "添加服务商",
     "settings.llm.empty": "暂未配置模型服务商。",
     "settings.llm.available": "可用",

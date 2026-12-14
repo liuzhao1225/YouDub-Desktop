@@ -615,6 +615,7 @@
     "settings.general.proxyHint": "モデル取得や外部 API 接続用の HTTP/SOCKS プロキシ（空欄で直接接続）。",
     "settings.llm.title": "LLM プロバイダー",
     "settings.llm.preset": "プリセット",
+    "settings.llm.presetHint": "ベース URL と推奨モデルは入力済みです。API Key を貼り付けて「接続テスト」をクリックするだけで使えます。",
     "settings.llm.addProvider": "プロバイダーを追加",
     "settings.llm.empty": "LLM プロバイダーが設定されていません。",
     "settings.llm.available": "利用可能",

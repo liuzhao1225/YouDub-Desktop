@@ -11,6 +11,7 @@ from backend.app.server import llm
 from backend.app.server.errors import AppError, TaskCancelledError
 from backend.app.server.llm import (
     CHINESE_SUBTITLE_PUNCTUATION_RULES,
+    PRESETS,
     discover_models,
     probe_connection,
     translate_transcript,
@@ -63,6 +64,40 @@ async def test_test_connection_and_discover_models_all_protocols(protocol, url_p
     probe = await probe_connection(provider, "secret-key", transport=transport)
     assert probe["ok"] is True
     assert url_part in seen_requests[-1][1]
+
+
+def test_modelbest_preset_is_openai_compatible_and_prefilled():
+    preset = PRESETS["modelbest"]
+    assert preset["id"] == "modelbest"
+    assert preset["protocol"] == "openai"
+    assert preset["base_url"] == "https://api.modelbest.cn/v1"
+    assert preset["default_model"] == "MiniCPM5-2B"
+    assert preset["default_model"] in preset["models"]
+    assert preset["requires_api_key"] is True
+
+
+@pytest.mark.anyio
+async def test_modelbest_preset_probe_uses_openai_chat_completions():
+    preset = PRESETS["modelbest"]
+    seen: list[tuple[str, dict]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append((str(request.url), json.loads(request.content.decode())))
+        assert request.headers["authorization"] == "Bearer mb-key"
+        return httpx.Response(200, json={"choices": [{"message": {"content": "OK"}}]})
+
+    provider = LLMProviderConfig(
+        id="modelbest-1",
+        name=preset["name"],
+        protocol=preset["protocol"],
+        preset=preset["id"],
+        base_url=preset["base_url"],
+        default_model=preset["default_model"],
+    )
+    probe = await probe_connection(provider, "mb-key", transport=httpx.MockTransport(handler))
+    assert probe["ok"] is True
+    assert seen[0][0] == "https://api.modelbest.cn/v1/chat/completions"
+    assert seen[0][1]["model"] == "MiniCPM5-2B"
 
 
 @pytest.mark.anyio

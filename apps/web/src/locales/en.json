@@ -614,6 +614,7 @@
     "settings.general.proxyHint": "Optional HTTP/SOCKS proxy for model downloads and remote APIs.",
     "settings.llm.title": "LLM providers",
     "settings.llm.preset": "Preset",
+    "settings.llm.presetHint": "Base URL and a recommended model are pre-filled. Paste your API Key and click Test connection to get started.",
     "settings.llm.addProvider": "Add provider",
     "settings.llm.empty": "No LLM providers configured.",
     "settings.llm.available": "Available",

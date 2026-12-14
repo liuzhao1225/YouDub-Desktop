@@ -24,6 +24,7 @@ import { Progress } from '@/components/ui/progress'
 import type { EventStreamClient } from '@/lib/api'
 import { sizeLabel } from '@/lib/format'
 import { useText } from '@/lib/i18n'
+import { describeModel } from '@/lib/model-descriptions'
 import type { MessageKey } from '@/locales'
 import { useObservableSource } from '@/plugin/view-hooks'
 import { ResourcesController } from '@/plugin/runtime/workflow-resources'
@@ -76,19 +77,6 @@ function toResourceEntryFromVariant(entry: ResourceEntry, variant: WhisperVarian
         ? { received: variant.received, total: displayTotal, speed: variant.speed }
         : undefined,
   }
-}
-
-const WHISPER_DESC_KEYS: Record<string, MessageKey> = {
-  'large-v3-turbo': 'settings.resources.whisper.desc.large-v3-turbo',
-  'large-v3': 'settings.resources.whisper.desc.large-v3',
-  medium: 'settings.resources.whisper.desc.medium',
-  small: 'settings.resources.whisper.desc.small',
-  tiny: 'settings.resources.whisper.desc.tiny',
-}
-
-const QWEN_ASR_DESC_KEYS: Record<string, MessageKey> = {
-  'Qwen3-ASR-0.6B-hf': 'settings.resources.qwenAsr.desc.Qwen3-ASR-0.6B-hf',
-  'Qwen3-ASR-1.7B-hf': 'settings.resources.qwenAsr.desc.Qwen3-ASR-1.7B-hf',
 }
 
 function formatMemoryGb(value: number): string {
@@ -925,19 +913,17 @@ export function SettingsResources({ request, controller: sharedController, title
                   : isQwenAsr && entry.status !== 'ready'
                     ? installedQwenAsrVariants.find((variant) => variant.id !== currentQwenAsrVariant?.id)
                     : undefined
-              const descKey =
-                isWhisper && currentWhisperVariant
-                  ? WHISPER_DESC_KEYS[currentWhisperVariant.id]
-                  : isQwenAsr && currentQwenAsrVariant
-                    ? QWEN_ASR_DESC_KEYS[currentQwenAsrVariant.id]
-                    : undefined
+              const description = describeModel(
+                isWhisper ? currentWhisperVariant?.id : isQwenAsr ? currentQwenAsrVariant?.id : undefined,
+                tx,
+              )
               const isPauseOrResume = ['pause', 'resume'].some((action) => entry.actions.includes(action as ResourceAction))
               return (
                 <ResourceRow
                   key={entry.id}
                   compact
                   entry={entry}
-                  subtitle={descKey ? tx(descKey) : undefined}
+                  subtitle={description}
                   busy={isPauseOrResume ? false : (checking && !inspection) || preparing}
                   variantControl={
                     isWhisper && currentWhisperVariant && whisperVariants.length > 0 ? (
@@ -953,7 +939,7 @@ export function SettingsResources({ request, controller: sharedController, title
                         }}
                       >
                         {whisperVariants.map((variant) => (
-                          <option key={variant.id} value={variant.id}>
+                          <option key={variant.id} value={variant.id} title={describeModel(variant.id, tx)}>
                             {variant.id}
                             {variant.recommended ? ` (${tx('settings.resources.recommended')})` : ''}
                             {variant.installed || variant.status === 'ready' ? ` · ${tx('resource.status.ready')}` : ''}
@@ -973,7 +959,7 @@ export function SettingsResources({ request, controller: sharedController, title
                         }}
                       >
                         {qwenAsrVariants.map((variant) => (
-                          <option key={variant.id} value={variant.id}>
+                          <option key={variant.id} value={variant.id} title={describeModel(variant.id, tx)}>
                             {variant.id}
                             {variant.recommended ? ` (${tx('settings.resources.recommended')})` : ''}
                             {variant.installed || variant.status === 'ready' ? ` · ${tx('resource.status.ready')}` : ''}

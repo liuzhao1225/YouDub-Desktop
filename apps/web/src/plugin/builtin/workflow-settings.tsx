@@ -7,6 +7,7 @@ import { useI18n, useText } from '@/lib/i18n'
 import { Input } from '@/components/ui/input'
 import { Button } from '@/components/ui/button'
 import { InlineAlert } from '@/components/inline-alert'
+import { describeModel } from '@/lib/model-descriptions'
 import { nodeModel } from '@/runtime/schema-fields'
 import { ConfigEditor } from './schema-form'
 import { canConnect, connect, endpointKey, INPUTS_ID, nodeDefinition, sources, workflowPortLabel } from './workflow-utils'
@@ -51,6 +52,7 @@ export function NodeSettings({ document, node, types, onChange, onClose, onOpen,
   const compatibleProviders = types.filter((type) => type.type === node.type && type.version === node.typeVersion && (!type.provider.legacy || type.providerId === node.provider.id))
   const models = definition?.provider.models ?? []
   const model = models.find((item) => (typeof item === 'string' ? item : item.id) === node.provider.model)
+  const modelDescription = describeModel(node.provider.model, tx)
   const generic = <ConfigEditor model={nodeModel(node, definition)} useSlot={useSlot} ownerId={`node:${node.type}`} value={node.config} schema={definition?.configSchema ?? { type: 'object' }} readOnly={readOnly} diagnostics={[]} onChange={(config) => replace({ ...node, config })} />
   return <div className="space-y-4 p-4">
     <div className="flex items-center gap-2"><h2 className="min-w-0 flex-1 truncate font-semibold">{node.label || text(definition?.label, language) || node.type}</h2>{onClose && <Button disabled={readOnly} variant="ghost" size="icon-sm" aria-label={tx("workflow.settings.close.settings")} onClick={onClose}><X /></Button>}</div>
@@ -68,7 +70,8 @@ export function NodeSettings({ document, node, types, onChange, onClose, onOpen,
       const device = node.provider.device === 'auto' || selected && typeof selected !== 'string' && selected.devices?.includes(node.provider.device ?? '')
         ? node.provider.device : definition?.provider.execution === 'remote' ? 'remote' : 'auto'
       replace({ ...node, provider: { ...node.provider, model: event.target.value, device } })
-    }}><option value="">{tx("workflow.settings.choose.model")}</option>{models.map((item) => <option key={typeof item === 'string' ? item : item.id} value={typeof item === 'string' ? item : item.id} disabled={typeof item !== 'string' && item.available === false}>{typeof item === 'string' ? item : `${item.name || item.id}${item.available === false ? tx("workflow.settings.unavailable") : ''}`}</option>)}</SelectField>}
+    }}><option value="">{tx("workflow.settings.choose.model")}</option>{models.map((item) => <option key={typeof item === 'string' ? item : item.id} value={typeof item === 'string' ? item : item.id} disabled={typeof item !== 'string' && item.available === false} title={describeModel(typeof item === 'string' ? item : item.id, tx)}>{typeof item === 'string' ? item : `${item.name || item.id}${item.available === false ? tx("workflow.settings.unavailable") : ''}`}</option>)}</SelectField>}
+    {modelDescription && <p className="text-xs text-muted-foreground">{modelDescription}</p>}
     {model && typeof model !== 'string' && model.available === false && <InlineAlert>{model.unavailableReason}</InlineAlert>}
     {definition?.provider.capability === 'translation' && !models.length && <Link href="/settings/models" className="text-xs text-link">{tx("workflow.settings.add.model.provider")}</Link>}
     {definition?.provider.capability === 'cover_translation' && !definition.provider.available && <Link href="/settings/models?section=volcengine" className="text-xs text-link hover:underline">{tx("workflow.settings.configure.volcengine")}</Link>}

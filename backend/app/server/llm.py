@@ -108,6 +108,15 @@ PRESETS: dict[str, dict[str, Any]] = {
         "models": ["moonshot-v1-8k", "moonshot-v1-32k"],
         "requires_api_key": True,
     },
+    "modelbest": {
+        "id": "modelbest",
+        "name": "ModelBest (面壁智能)",
+        "protocol": "openai",
+        "base_url": "https://api.modelbest.cn/v1",
+        "default_model": "MiniCPM5-2B",
+        "models": ["MiniCPM5-2B", "MiniCPM5-1B"],
+        "requires_api_key": True,
+    },
     "ollama": {
         "id": "ollama",
         "name": "Ollama (Local)",

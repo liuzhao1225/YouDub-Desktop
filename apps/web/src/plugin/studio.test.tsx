@@ -97,6 +97,31 @@ function mount(request: (path: string, init?: RequestInit) => Promise<unknown>, 
 
 afterEach(() => { cleanup(); window.localStorage.clear() })
 
+it('describes each local ASR model on the quick selector trigger and options', async () => {
+  const template = makeWorkflow()
+  const [base] = baseDefinitions
+  const asrDefinitions: NodeTypeDefinition[] = [
+    { ...base, provider: { id: 'whisper', operations: [], label: 'Whisper', models: [{ id: 'large-v3-turbo' }, { id: 'large-v3' }, { id: 'tiny' }] } },
+    { ...base, providerId: 'qwen_asr', provider: { id: 'qwen_asr', operations: [], label: 'Qwen3-ASR', models: [{ id: 'Qwen3-ASR-0.6B-hf' }, { id: 'custom-asr' }] } },
+  ]
+  const request = vi.fn(async (path: string) => {
+    if (path.startsWith('/api/workflow-documents?')) return { items: [{ id: template.id, revision: 1, origin: 'builtin', document: template }] }
+    if (path === '/api/node-types') return { items: asrDefinitions }
+    if (path.includes('/resources/check')) return { status: 'ready', requirements: [] }
+    if (path.includes('/validate')) return { valid: true, diagnostics: [] }
+    if (path.startsWith('/api/tasks?')) return { items: [] }
+    throw new Error(`Unexpected request ${path}`)
+  })
+  mount(request, true)
+  const trigger = await screen.findByLabelText('识别模型')
+  expect(trigger).toHaveAttribute('title', '快且准确（推荐）')
+  await userEvent.setup().click(trigger)
+  expect(await screen.findByRole('menuitem', { name: /large-v3 / })).toHaveAttribute('title', '准确度最高，体积最大')
+  expect(screen.getByRole('menuitem', { name: /tiny/ })).toHaveAttribute('title', '最小最快，适合测试')
+  expect(screen.getByRole('menuitem', { name: /Qwen3-ASR-0.6B/ })).toHaveAttribute('title', '轻量快速，中文与中英混合表现优秀（推荐）')
+  expect(screen.getByRole('menuitem', { name: /custom-asr/ })).not.toHaveAttribute('title')
+})
+
 it('keeps dropped media across workflows and edits only each node’s declared basic settings for this run', async () => {
   const template = makeWorkflow()
   const another = makeWorkflow('another', '另一个工作流', 'renamed-video')

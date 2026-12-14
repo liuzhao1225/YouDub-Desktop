@@ -21,6 +21,7 @@ import { GraphPorts, NodeSettings } from './workflow-settings'
 import { INPUTS_ID, OUTPUTS_ID, blankWorkflow, copyWorkflowLabels, nodeDefinition, parseWorkflow, serializeWorkflowEdits, workflowDrafts, workflowViews, workflowTemplateDescription, workflowTemplateTitle } from './workflow-utils'
 import { useUnsavedChanges } from './workflow-guard'
 import { Select, SelectContent, SelectItem, SelectTrigger } from '@/components/ui/select'
+import { describeModel } from '@/lib/model-descriptions'
 import { WorkflowOptions, optionPillClassName } from './workflow-options'
 import { WorkflowRun } from './workflow-run'
 import { WorkflowRerun } from './workflow-rerun'
@@ -365,6 +366,7 @@ export function GraphStudio({ draftStore, additionalWorkflows = [], renderWorkfl
         modelId,
         label: `${prefix}${name}`,
         shortLabel: def.providerId === 'qwen_asr' ? modelId.replace(/-hf$/, '') : modelId,
+        description: describeModel(modelId, tx),
         ready,
       }
     })
@@ -390,7 +392,7 @@ export function GraphStudio({ draftStore, additionalWorkflows = [], renderWorkfl
         })
       }}
     >
-      <SelectTrigger aria-label={tx('studio.quick.asrModel')} disabled={locked} className={optionPillClassName}>
+      <SelectTrigger aria-label={tx('studio.quick.asrModel')} title={selectedAsrChoice?.description} disabled={locked} className={optionPillClassName}>
         <span className="text-subtle-foreground">{tx('studio.quick.asrModel')}</span>
         <span className="min-w-0 truncate font-medium">
           {selectedAsrChoice?.shortLabel || recognizeNode.provider.model || 'large-v3-turbo'}
@@ -398,7 +400,7 @@ export function GraphStudio({ draftStore, additionalWorkflows = [], renderWorkfl
       </SelectTrigger>
       <SelectContent>
         {asrModelChoices.map((choice) => (
-          <SelectItem key={choice.key} value={choice.key}>
+          <SelectItem key={choice.key} value={choice.key} title={choice.description}>
             {choice.label}{choice.ready ? ` · ${tx('resource.status.ready')}` : ''}
           </SelectItem>
         ))}

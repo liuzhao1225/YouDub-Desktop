@@ -24,4 +24,4 @@ export function SelectTrigger({ children, className, ...props }: ComponentProps<
   }}>{children}<IconChevronDown aria-hidden="true" /></Button>
 }
 export function SelectContent({ children }: { children: ReactNode }) { return children }
-export function SelectItem({ children }: { children: ReactNode; value: string; disabled?: boolean }) { return children }
+export function SelectItem({ children }: { children: ReactNode; value: string; disabled?: boolean; title?: string }) { return children }

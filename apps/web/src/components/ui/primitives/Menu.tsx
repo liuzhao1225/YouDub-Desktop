@@ -15,6 +15,8 @@ export interface MenuItem {
   id: string
   label: ReactNode
   disabled?: boolean
+  /** Native hover tooltip for the row. */
+  title?: string
   /** Leading icon (figma .Menu_cell gap 8). */
   icon?: ReactNode
 }
@@ -315,6 +317,7 @@ export function Menu({ open, anchor, items = [], children, selectedId, onSelect,
           role="menuitem"
           className={clsx(css.item, selected && css.selected)}
           disabled={entry.disabled}
+          title={entry.title}
           onClick={() => { onSelect?.(entry.id) }}
         >
           {entry.icon !== undefined && <span className={css.itemIcon}>{entry.icon}</span>}

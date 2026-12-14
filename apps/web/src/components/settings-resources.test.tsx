@@ -47,6 +47,22 @@ it('keeps uninspected resource readiness explicit when the initial check fails',
   expect((screen.getByRole('textbox', { name: '诊断日志内容' }) as HTMLTextAreaElement).value).toContain('Python path unavailable')
 })
 
+it('explains each Whisper variant before it is selected', async () => {
+  const richInventory: ResourceInventory = {
+    ...inventory,
+    whisperVariants: [
+      { id: 'large-v3-turbo', downloadId: 'whisper:large-v3-turbo', recommended: true, status: 'pending', installed: false, received: 0, total: 1600 },
+      { id: 'large-v3', downloadId: 'whisper:large-v3', recommended: false, status: 'pending', installed: false, received: 0, total: 3100 },
+    ],
+  }
+  const request = vi.fn(async (path: string) => (path === '/api/resources' ? richInventory : inspection))
+  render(<LanguageProvider><SettingsResources title="资源" request={request as never} /></LanguageProvider>)
+  const user = userEvent.setup()
+  await user.click(await screen.findByLabelText('Whisper 模型'))
+  expect(await screen.findByRole('menuitem', { name: /large-v3-turbo/ })).toHaveAttribute('title', '快且准确（推荐）')
+  expect(screen.getByRole('menuitem', { name: 'large-v3' })).toHaveAttribute('title', '准确度最高，体积最大')
+})
+
 it('downloads the recommended Whisper variant by default', async () => {
   const richInventory: ResourceInventory = {
     ...inventory,

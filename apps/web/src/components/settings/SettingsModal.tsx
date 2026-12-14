@@ -380,6 +380,15 @@ const EXTRA_PRESETS: LLMPreset[] = [
     requires_api_key: true,
   },
   {
+    id: 'modelbest',
+    name: 'ModelBest (面壁智能)',
+    protocol: 'openai',
+    base_url: 'https://api.modelbest.cn/v1',
+    default_model: 'MiniCPM5-2B',
+    models: ['MiniCPM5-2B', 'MiniCPM5-1B'],
+    requires_api_key: true,
+  },
+  {
     id: 'anthropic',
     name: 'Anthropic',
     protocol: 'anthropic',
@@ -1886,6 +1895,10 @@ function SettingsModalContent({
                         />
                       </label>
                     </div>
+
+                    {draft.isNew && draft.preset && draft.preset !== 'custom' && (
+                      <p className="text-xs leading-relaxed text-muted-foreground">{tx('settings.llm.presetHint')}</p>
+                    )}
 
                     <div className="grid gap-4 sm:grid-cols-2">
                       <div className="space-y-1.5">

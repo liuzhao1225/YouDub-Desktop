@@ -51,7 +51,17 @@ const defaultPresets = [
   },
 ]
 
-function mountModal(initialTab: SettingsTab = 'general', initialProviders: LLMProviderView[] = [openaiProvider]) {
+const modelbestPreset = {
+  id: 'modelbest',
+  name: 'ModelBest (面壁智能)',
+  protocol: 'openai',
+  base_url: 'https://api.modelbest.cn/v1',
+  default_model: 'MiniCPM5-2B',
+  models: ['MiniCPM5-2B', 'MiniCPM5-1B'],
+  requires_api_key: true,
+}
+
+function mountModal(initialTab: SettingsTab = 'general', initialProviders: LLMProviderView[] = [openaiProvider], presets: typeof defaultPresets = defaultPresets) {
   const settings = {
     ui_language: 'zh',
     theme: 'system',
@@ -66,7 +76,7 @@ function mountModal(initialTab: SettingsTab = 'general', initialProviders: LLMPr
       return { ...settings }
     }
     if (path === '/api/llm/providers') return { items: initialProviders }
-    if (path === '/api/llm/presets') return { items: defaultPresets }
+    if (path === '/api/llm/presets') return { items: presets }
     if (path.endsWith('/models') && init?.method === 'POST') {
       return { items: ['deepseek-chat', 'deepseek-reasoner', 'deepseek-v3'] }
     }
@@ -227,6 +237,39 @@ it('adds from preset, discovers models, tests connection, saves, clears API key,
       expect.objectContaining({ method: 'DELETE' }),
     ),
   )
+})
+
+it('offers the ModelBest preset (also when the server omits it) with pre-filled Base URL, model and a newcomer hint', async () => {
+  mountModal('llm')
+  const user = userEvent.setup()
+  expect(await screen.findByRole('button', { name: /OpenAI/ })).toBeInTheDocument()
+
+  await user.click(screen.getByLabelText('服务预设'))
+  await user.click(await screen.findByRole('menuitem', { name: 'ModelBest (面壁智能)' }))
+  await user.click(screen.getByRole('button', { name: '添加服务商' }))
+
+  expect(screen.getByLabelText('名称')).toHaveValue('ModelBest (面壁智能)')
+  expect(screen.getByLabelText('服务地址 (Base URL)')).toHaveValue('https://api.modelbest.cn/v1')
+  expect(screen.getByLabelText('默认模型')).toHaveValue('MiniCPM5-2B')
+  expect(screen.getByText(/已预填服务地址和推荐模型/)).toBeInTheDocument()
+})
+
+it('uses the server-provided ModelBest preset and hides the newcomer hint for Custom and saved providers', async () => {
+  mountModal('llm', [openaiProvider], [...defaultPresets, modelbestPreset, { id: 'custom', name: 'Custom', protocol: 'openai', base_url: '', default_model: '', models: [], requires_api_key: true }])
+  const user = userEvent.setup()
+  expect(await screen.findByRole('button', { name: /OpenAI/ })).toBeInTheDocument()
+  expect(screen.queryByText(/已预填服务地址和推荐模型/)).not.toBeInTheDocument()
+
+  await user.click(screen.getByLabelText('服务预设'))
+  await user.click(await screen.findByRole('menuitem', { name: 'ModelBest (面壁智能)' }))
+  await user.click(screen.getByRole('button', { name: '添加服务商' }))
+  expect(screen.getByLabelText('服务地址 (Base URL)')).toHaveValue('https://api.modelbest.cn/v1')
+  expect(screen.getByText(/已预填服务地址和推荐模型/)).toBeInTheDocument()
+
+  await user.click(screen.getByLabelText('服务预设'))
+  await user.click(await screen.findByRole('menuitem', { name: 'Custom' }))
+  expect(screen.getByLabelText('服务地址 (Base URL)')).toHaveValue('')
+  expect(screen.queryByText(/已预填服务地址和推荐模型/)).not.toBeInTheDocument()
 })
 
 it('renders desktop version & update controls in the General tab across check, progress, ready, and error states', async () => {

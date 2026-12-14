@@ -1,12 +1,12 @@
 import { Children, Fragment, isValidElement, type ReactNode } from 'react'
 import type { MenuItem } from './harness-primitives'
 
-type Option = { value?: string | number; children?: ReactNode; disabled?: boolean }
+type Option = { value?: string | number; children?: ReactNode; disabled?: boolean; title?: string }
 export function childrenItems(children: ReactNode): MenuItem[] {
   return Children.toArray(children).flatMap(child => {
     if (!isValidElement<Option>(child)) return []
     if (child.type === Fragment || child.type === 'optgroup') return childrenItems(child.props.children)
-    return [{ id: String(child.props.value ?? child.props.children ?? ''), label: child.props.children, disabled: child.props.disabled }]
+    return [{ id: String(child.props.value ?? child.props.children ?? ''), label: child.props.children, disabled: child.props.disabled, title: child.props.title }]
   })
 }
 /** The Menu wrapper participates in the field layout; visual classes belong to its button. */

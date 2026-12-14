@@ -155,7 +155,7 @@ def test_local_lmstudio_and_loopback_providers_do_not_require_api_key_and_active
     with TestClient(app) as client:
         client.post("/api/setup", json={"action": "configure", "path": str(tmp_path / "ws1")})
         presets = {p["id"] for p in client.get("/api/llm/presets").json()["items"]}
-        assert {"lmstudio", "dashscope", "zhipu", "moonshot", "ollama"} <= presets
+        assert {"lmstudio", "dashscope", "zhipu", "moonshot", "modelbest", "ollama"} <= presets
 
         monkeypatch.setattr(app.state.runner, "has_active_runs", lambda: True)
         blocked = client.patch("/api/settings", json={"data_dir": str(tmp_path / "ws2")})
