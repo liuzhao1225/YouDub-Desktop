@@ -4,7 +4,6 @@ import type { ClientBindings } from '../sdk'
 import { useText } from '@/lib/i18n'
 import { Button } from '@/components/ui/button'
 import { InlineAlert } from '@/components/inline-alert'
-import layout from '../../components/ui/surfaces.module.css'
 
 export function useUnsavedChanges(blockNavigation: ClientBindings['blockNavigation'], dirty: boolean, save?: () => Promise<void>, allow?: (path: string) => boolean, onDiscard?: () => void) {
   const tx = useText()
@@ -25,8 +24,8 @@ export function useUnsavedChanges(blockNavigation: ClientBindings['blockNavigati
   function finish(value: boolean) { pending?.resolve(value); setPending(null); setError('') }
   return {
     bypass: () => { bypass.current = true },
-    dialog: pending ? <Modal open onClose={() => { if (!busy) finish(false) }} title={tx("workflow.guard.unsaved.changes")} headless className={layout.dialogContent}>
-      <div className="flex min-h-0 flex-col gap-5">
+    dialog: pending ? <Modal open onClose={() => { if (!busy) finish(false) }} title={tx("workflow.guard.unsaved.changes")} headless>
+      <div className="flex min-h-0 flex-col gap-5 px-6 pt-6" data-testid="workflow-guard-content">
         <h2 className="m-0 text-base leading-6 font-medium">{tx("workflow.guard.unsaved.changes")}</h2>
         {error && <InlineAlert>{error}</InlineAlert>}
         <div className="flex flex-wrap gap-2">

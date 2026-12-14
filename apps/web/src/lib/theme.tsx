@@ -1,3 +1,4 @@
+import { getDesktopBridge } from '@/lib/desktop-bridge'
 import { createContext, useContext, useEffect, useState, useSyncExternalStore, type ReactNode } from 'react'
 
 export type ThemePreference = 'system' | 'light' | 'dark'
@@ -68,6 +69,11 @@ export function ThemeProvider({ children, source, onChangeTheme }: {
   useEffect(() => {
     applyThemeAttributes(resolvedTheme === 'dark')
   }, [resolvedTheme])
+
+  // Keep Electron's nativeTheme (vibrancy, title bar overlay) aligned with the UI preference.
+  useEffect(() => {
+    getDesktopBridge()?.setTheme?.(theme)
+  }, [theme])
 
   const setTheme = (next: ThemePreference) => {
     if (source) {

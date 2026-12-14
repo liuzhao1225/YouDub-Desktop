@@ -110,17 +110,18 @@
 :global([data-platform='darwin']) .sidebarCol {
   /* A blue wash over the top of the translucent tint, gone by a third of the
      column; a faint blue-grey-violet rises through the bottom third; and a
-     faint blue cast is mixed into the tint itself. Every layer stays
-     transparent so vibrancy shows. */
+     faint blue cast is mixed into the tint itself. The tint is 80% opaque so a
+     dark wallpaper behind the light sidebar cannot wash out the secondary
+     labels and bottom icons, while the washes keep vibrancy visible. */
   background:
     linear-gradient(
       to bottom,
       rgb(122 155 240 / 0.1),
       rgb(122 155 240 / 0) 35%,
       rgb(143 137 184 / 0) 68%,
-      rgb(143 137 184 / 0.09)
+      rgb(143 137 184 / 0.05)
     ),
-    color-mix(in srgb, color-mix(in srgb, var(--dsw-specific-sidebar-fill) 97%, rgb(122 155 240)) 40%, transparent);
+    color-mix(in srgb, color-mix(in srgb, var(--dsw-specific-sidebar-fill) 97%, rgb(122 155 240)) 80%, transparent);
   border-right: none;
 }
 

@@ -1,4 +1,4 @@
-import { useState, type ComponentProps, type ReactNode } from 'react'
+import { useId, useState, type ComponentProps, type ReactNode } from 'react'
 import { ChevronDown as IconChevronDown } from '@/lib/icons'
 import { Button, Checkbox, Menu } from './harness-primitives'
 import { childrenItems, layoutClasses } from './menu-options'
@@ -22,6 +22,23 @@ export function NativeSelect({ children, value, onChange, disabled, size, classN
   }} className={cn('yd-select', layoutClasses(className))} anchor={<Button {...props} type="button" size={size} variant="outline" disabled={disabled} className={cn('min-w-0 justify-between gap-2 [&_svg]:size-4 [&_svg]:shrink-0', className)} aria-haspopup="menu" aria-expanded={open} onClick={() => setOpen(!open)} onKeyDown={event => {
     if (event.key === 'ArrowDown' || event.key === 'ArrowUp') { event.preventDefault(); setOpen(true) }
   }}><span className="min-w-0 flex-1 truncate text-left">{selected?.label ?? items[0]?.label ?? '—'}</span><IconChevronDown aria-hidden="true" /></Button>} />
+}
+
+type SelectFieldProps = Omit<ComponentProps<typeof NativeSelect>, 'id' | 'aria-label' | 'aria-labelledby'> & {
+  label: ReactNode
+  /** Classes for the wrapper that stacks the caption above the select. */
+  fieldClassName?: string
+}
+/**
+ * Captioned NativeSelect. The caption is a non-labelable span tied by aria-labelledby: wrapping the select in a
+ * <label> would forward clicks on the caption row or empty space to the select button and open its menu.
+ */
+export function SelectField({ label, fieldClassName, className, ...props }: SelectFieldProps) {
+  const labelId = useId()
+  return <div className={cn('grid gap-2 text-sm', fieldClassName)}>
+    <span id={labelId}>{label}</span>
+    <NativeSelect {...props} aria-labelledby={labelId} className={cn('w-full min-w-0', className)} />
+  </div>
 }
 
 type ChoiceProps = Omit<ComponentProps<typeof Checkbox>, 'label' | 'onChange'> & {

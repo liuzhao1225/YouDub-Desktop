@@ -1,4 +1,4 @@
-import { NativeSelect, Choice } from '@/components/ui/native-select'
+import { NativeSelect, SelectField, Choice } from '@/components/ui/native-select'
 import type { Bindings } from '../sdk'
 import { Component, type ReactNode } from 'react'
 import { Copy, ExternalLink, Plus, Trash2, X } from '@/lib/icons'
@@ -33,11 +33,11 @@ export function SynthesizeNodeEditor({ node, definition, readOnly, onChange, use
   const properties = Object.fromEntries(Object.entries(definition.configSchema.properties ?? {}).filter(([name]) => name !== 'voice'))
   return <div className="space-y-4">
     <ConfigEditor model={nodeModel(node, definition)} useSlot={useSlot} ownerId="youdub.synthesize.options" value={node.config} schema={{ ...definition.configSchema, properties, required: definition.configSchema.required?.filter((name) => name !== 'voice') }} diagnostics={[]} readOnly={readOnly} onChange={(config) => onChange({ ...node, config })} />
-    <label className="grid gap-2 text-sm">{tx("workflow.settings.voice.mode")}<NativeSelect className="min-w-0" disabled={readOnly || !modes.length} value={voice?.mode ?? ''} onChange={(event) => onChange({ ...node, config: { ...node.config, voice: { mode: event.target.value } } })}>
+    <SelectField label={tx("workflow.settings.voice.mode")} disabled={readOnly || !modes.length} value={voice?.mode ?? ''} onChange={(event) => onChange({ ...node, config: { ...node.config, voice: { mode: event.target.value } } })}>
       {!modes.includes(voice?.mode ?? '') && <option value={voice?.mode ?? ''}>{voice?.mode === 'source_clone' ? tx("workflow.settings.source.voice.clone") : tx("workflow.settings.choose.a.model.first")}</option>}
       {modes.map((mode) => <option key={mode} value={mode}>{mode === 'source_clone' ? tx("workflow.settings.source.voice.clone") : mode === 'preset' ? tx("workflow.settings.preset.voice") : mode}</option>)}
-    </NativeSelect></label>
-    {voice?.mode === 'preset' && <label className="grid gap-2 text-sm">{tx("workflow.settings.voice")}<NativeSelect disabled={readOnly} className="min-w-0" value={voice.id ?? ''} onChange={(event) => onChange({ ...node, config: { ...node.config, voice: { mode: 'preset', id: event.target.value } } })}><option value="">{tx("workflow.settings.choose.voice")}</option>{voices.map((voice) => <option key={voice.id} value={voice.id}>{text(voice.label, language) || voice.id}</option>)}</NativeSelect></label>}
+    </SelectField>
+    {voice?.mode === 'preset' && <SelectField label={tx("workflow.settings.voice")} disabled={readOnly} value={voice.id ?? ''} onChange={(event) => onChange({ ...node, config: { ...node.config, voice: { mode: 'preset', id: event.target.value } } })}><option value="">{tx("workflow.settings.choose.voice")}</option>{voices.map((voice) => <option key={voice.id} value={voice.id}>{text(voice.label, language) || voice.id}</option>)}</SelectField>}
   </div>
 }
 export function NodeSettings({ document, node, types, onChange, onClose, onOpen, onDelete, readOnly, useSlot }: {
@@ -56,23 +56,23 @@ export function NodeSettings({ document, node, types, onChange, onClose, onOpen,
     <div className="flex items-center gap-2"><h2 className="min-w-0 flex-1 truncate font-semibold">{node.label || text(definition?.label, language) || node.type}</h2>{onClose && <Button disabled={readOnly} variant="ghost" size="icon-sm" aria-label={tx("workflow.settings.close.settings")} onClick={onClose}><X /></Button>}</div>
     {!definition && <InlineAlert>{tx("workflow.settings.the.required.node.plugin.or.version.is.unavailable")}</InlineAlert>}
     <label className="grid gap-2 text-sm">{tx("workflow.settings.name")}<Input disabled={readOnly} value={node.label ?? ''} placeholder={text(definition?.label, language) || node.type} onChange={(event) => replace({ ...node, label: event.target.value })} /></label>
-    <label className="grid gap-2 text-sm">{tx("workflow.settings.provider")}<NativeSelect className="min-w-0" disabled={readOnly} value={node.provider.id} onChange={(event) => {
+    <SelectField label={tx("workflow.settings.provider")} disabled={readOnly} value={node.provider.id} onChange={(event) => {
       const nextDef = compatibleProviders.find((type) => type.providerId === event.target.value)
       const firstModel = nextDef?.provider.models?.find((item) => typeof item === 'string' || item.available !== false) ?? nextDef?.provider.models?.[0]
       const modelId = firstModel ? (typeof firstModel === 'string' ? firstModel : firstModel.id) : undefined
       const device = modelId ? (nextDef?.provider.execution === 'remote' ? 'remote' : 'auto') : undefined
       replace({ ...node, provider: { id: event.target.value, ...(modelId ? { model: modelId, device } : {}) } })
-    }}>{!compatibleProviders.length && <option>{node.provider.id}</option>}{compatibleProviders.map((type) => <option key={type.providerId} value={type.providerId}>{text(type.provider.label, language) || type.providerId}</option>)}</NativeSelect></label>
-    {models.length > 0 && <label className="grid gap-2 text-sm">{tx("workflow.settings.model")}<NativeSelect className="min-w-0" disabled={readOnly} value={node.provider.model ?? ''} onChange={(event) => {
+    }}>{!compatibleProviders.length && <option>{node.provider.id}</option>}{compatibleProviders.map((type) => <option key={type.providerId} value={type.providerId}>{text(type.provider.label, language) || type.providerId}</option>)}</SelectField>
+    {models.length > 0 && <SelectField label={tx("workflow.settings.model")} disabled={readOnly} value={node.provider.model ?? ''} onChange={(event) => {
       const selected = models.find(item => typeof item !== 'string' && item.id === event.target.value)
       const device = node.provider.device === 'auto' || selected && typeof selected !== 'string' && selected.devices?.includes(node.provider.device ?? '')
         ? node.provider.device : definition?.provider.execution === 'remote' ? 'remote' : 'auto'
       replace({ ...node, provider: { ...node.provider, model: event.target.value, device } })
-    }}><option value="">{tx("workflow.settings.choose.model")}</option>{models.map((item) => <option key={typeof item === 'string' ? item : item.id} value={typeof item === 'string' ? item : item.id} disabled={typeof item !== 'string' && item.available === false}>{typeof item === 'string' ? item : `${item.name || item.id}${item.available === false ? tx("workflow.settings.unavailable") : ''}`}</option>)}</NativeSelect></label>}
+    }}><option value="">{tx("workflow.settings.choose.model")}</option>{models.map((item) => <option key={typeof item === 'string' ? item : item.id} value={typeof item === 'string' ? item : item.id} disabled={typeof item !== 'string' && item.available === false}>{typeof item === 'string' ? item : `${item.name || item.id}${item.available === false ? tx("workflow.settings.unavailable") : ''}`}</option>)}</SelectField>}
     {model && typeof model !== 'string' && model.available === false && <InlineAlert>{model.unavailableReason}</InlineAlert>}
     {definition?.provider.capability === 'translation' && !models.length && <Link href="/settings/models" className="text-xs text-link">{tx("workflow.settings.add.model.provider")}</Link>}
     {definition?.provider.capability === 'cover_translation' && !definition.provider.available && <Link href="/settings/models?section=volcengine" className="text-xs text-link hover:underline">{tx("workflow.settings.configure.volcengine")}</Link>}
-    {model && typeof model !== 'string' && model.devices?.length && <label className="grid gap-2 text-sm">{tx("workflow.settings.device")}<NativeSelect disabled={readOnly} value={node.provider.device ?? ''} onChange={(event) => replace({ ...node, provider: { ...node.provider, device: event.target.value } })}><option value="">—</option>{definition?.provider.execution !== 'remote' && <option value="auto">{tx("workflow.settings.auto.device")}</option>}{model.devices.map((device) => <option key={device}>{device}</option>)}</NativeSelect></label>}
+    {model && typeof model !== 'string' && model.devices?.length && <SelectField label={tx("workflow.settings.device")} disabled={readOnly} value={node.provider.device ?? ''} onChange={(event) => replace({ ...node, provider: { ...node.provider, device: event.target.value } })}><option value="">—</option>{definition?.provider.execution !== 'remote' && <option value="auto">{tx("workflow.settings.auto.device")}</option>}{model.devices.map((device) => <option key={device}>{device}</option>)}</SelectField>}
     {definition && (Custom ? <NodePluginBoundary key={node.type} fallback={<pre className="overflow-auto whitespace-pre-wrap text-xs">{JSON.stringify(node.config, null, 2)}</pre>}><Custom node={node} definition={definition} diagnostics={[]} readOnly={readOnly} onChange={replace} /></NodePluginBoundary> : definition.ui?.editorId ? <InlineAlert>{tx("workflow.settings.node.editor.plugin.is.unavailable")} {definition.ui.editorId}</InlineAlert> : generic)}
     <Choice className="flex items-center gap-2 text-sm" label={tx("workflow.settings.auto.continue")} disabled={readOnly} checked={node.autoContinue} onChange={(event) => replace({ ...node, autoContinue: event.target.checked })} />
     {!node.autoContinue && <p className="text-xs text-muted-foreground">{tx("workflow.settings.pause.after.this.node.until.its.result.is.approved")}</p>}
@@ -80,10 +80,10 @@ export function NodeSettings({ document, node, types, onChange, onClose, onOpen,
       {definition.inputs.map((input) => {
         const current = document.edges.find((edge) => edge.target.nodeId === node.id && edge.target.portId === input.id)
         const choices = sources(document, types, language).filter((source) => canConnect(document, types, source.source, { nodeId: node.id, portId: input.id }))
-        return <label key={input.id} className="grid gap-1.5 text-xs">{text(input.label, language)}{input.required ? ' *' : ''}<NativeSelect disabled={readOnly} className="min-w-0" value={current ? endpointKey(current.source) : ''} onChange={(event) => {
+        return <SelectField key={input.id} fieldClassName="gap-1.5 text-xs" label={<>{text(input.label, language)}{input.required ? ' *' : ''}</>} disabled={readOnly} value={current ? endpointKey(current.source) : ''} onChange={(event) => {
           if (!event.target.value) onChange({ ...document, edges: document.edges.filter((edge) => edge !== current) })
           else { const [nodeId, portId] = JSON.parse(event.target.value) as [string, string]; onChange(connect(document, { nodeId, portId }, { nodeId: node.id, portId: input.id })) }
-        }}><option value="">{tx("workflow.settings.not.connected")}</option>{choices.map((choice) => <option key={endpointKey(choice.source)} value={endpointKey(choice.source)}>{choice.label}</option>)}</NativeSelect></label>
+        }}><option value="">{tx("workflow.settings.not.connected")}</option>{choices.map((choice) => <option key={endpointKey(choice.source)} value={endpointKey(choice.source)}>{choice.label}</option>)}</SelectField>
       })}
     </section>}
     <div className="flex flex-wrap gap-2 border-t border-border pt-4">

@@ -27,6 +27,7 @@ import {
   type DesktopUpdateState,
 } from './update-manager'
 import { DesktopUpdateDialogCoordinator } from './update-ui'
+import { parseThemeSource } from './theme-source'
 
 const MAX_BACKEND_RESTARTS = 3
 const WIN_TITLEBAR_HEIGHT = 40
@@ -633,6 +634,13 @@ function registerCoreIpcHandlers(): void {
     }
     const err = await shell.openPath(targetPath)
     if (err) throw new Error(err)
+  })
+
+  ipcMain.on('youdub:set-theme', (_event, theme: unknown) => {
+    const nextTheme = parseThemeSource(theme)
+    if (!nextTheme) return
+    nativeTheme.themeSource = nextTheme
+    if (process.platform === 'win32') getLiveWindow()?.setTitleBarOverlay(titleBarOverlayOptions())
   })
 
   ipcMain.on('youdub:set-language', (_event, nextLanguage: unknown) => {

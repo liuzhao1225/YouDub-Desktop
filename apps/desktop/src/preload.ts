@@ -58,6 +58,7 @@ contextBridge.exposeInMainWorld('youdubDesktop', {
   checkForUpdates: (): Promise<DesktopUpdateState> => ipcRenderer.invoke('youdub:check-updates'),
   quitAndInstall: (): Promise<void> => ipcRenderer.invoke('youdub:quit-and-install'),
   setLanguage: (language: string): void => ipcRenderer.send('youdub:set-language', language),
+  setTheme: (theme: 'system' | 'light' | 'dark'): void => ipcRenderer.send('youdub:set-theme', theme),
   onOpenSettings: (listener: () => void): (() => void) => onChannel('youdub:open-settings', listener),
   onUpdateState: (listener: (state: DesktopUpdateState) => void): (() => void) =>
     onChannel<[DesktopUpdateState]>('youdub:update-state', listener),

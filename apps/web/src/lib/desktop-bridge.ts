@@ -19,6 +19,7 @@ export interface YoudubDesktopBridge {
   checkForUpdates: () => Promise<DesktopUpdateState>
   quitAndInstall: () => Promise<void>
   setLanguage?: (language: string) => void
+  setTheme?: (theme: 'system' | 'light' | 'dark') => void
   onOpenSettings?: (listener: () => void) => () => void
   onUpdateState: (listener: (state: DesktopUpdateState) => void) => () => void
 }
