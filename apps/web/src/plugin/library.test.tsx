@@ -139,18 +139,38 @@ it('releases audio reads before allowing task deletion', async () => {
   expect(load).toHaveBeenCalledOnce()
 })
 
-it('shows graph results before a collapsed step list and uses the workflow title', async () => {
+it('shows graph results, then an expanded step list with direct step actions, and uses the workflow title', async () => {
   const graph = { format: 'youdub.workflow', formatVersion: 1, id: 'graph', title: '字幕校对', nodes: [], edges: [], inputs: [], outputs: [], presentation: { positions: {}, viewport: { x: 0, y: 0, zoom: 1 } } }
-  mount(vi.fn(async () => ({ ...task, sourceName: 'youdub.graph', workflowId: 'youdub.graph', graphSnapshot: graph, outputs: [{ id: 'subtitle', label: '中文字幕', mimeType: 'application/x-subrip', url: '/subtitle.srt' }], steps: [{ id: 'translate', label: '翻译', status: 'completed', progress: 1 }] })))
+  const push = mount(vi.fn(async () => ({ ...task, status: 'paused', sourceName: 'youdub.graph', workflowId: 'youdub.graph', graphSnapshot: graph, outputs: [{ id: 'subtitle', label: '中文字幕', mimeType: 'application/x-subrip', url: '/subtitle.srt' }], steps: [{ id: 'recognize', label: '识别', status: 'completed', progress: 1 }, { id: 'translate', label: '翻译', status: 'awaiting_review', progress: 1 }, { id: 'export', label: '导出', status: 'pending' }] })))
   await screen.findByRole('heading', { name: '字幕校对', level: 1 })
   expect(screen.queryByText(/youdub.graph/)).not.toBeInTheDocument()
   const results = screen.getByRole('heading', { name: '生成文件' })
   const steps = screen.getByRole('button', { name: /步骤列表/ })
-  expect(steps).toHaveAttribute('aria-expanded', 'false')
-  expect(results.compareDocumentPosition(steps) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
-  await userEvent.setup().click(screen.getByText(/步骤列表/))
   expect(steps).toHaveAttribute('aria-expanded', 'true')
+  expect(results.compareDocumentPosition(steps) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
   expect(screen.getByRole('link', { name: '翻译' })).toHaveAttribute('href', '/tasks/original/nodes/translate')
+  const user = userEvent.setup()
+  await user.click(screen.getByRole('button', { name: '前往校对 / 确认结果' }))
+  expect(push).toHaveBeenCalledWith('/tasks/original/nodes/translate')
+  await user.click(screen.getByRole('button', { name: '查看结果' }))
+  expect(push).toHaveBeenCalledWith('/tasks/original/nodes/recognize')
+  expect(screen.getAllByRole('button', { name: /前往校对 \/ 确认结果|查看结果/ })).toHaveLength(2)
+  await user.click(steps)
+  expect(steps).toHaveAttribute('aria-expanded', 'false')
+})
+
+it('places the workflow graph panel after the step list', async () => {
+  const graph = { format: 'youdub.workflow', formatVersion: 1, id: 'graph', title: '字幕校对', nodes: [], edges: [], inputs: [], outputs: [], presentation: { positions: {}, viewport: { x: 0, y: 0, zoom: 1 } } }
+  const request = vi.fn(async () => ({ ...task, workflowId: 'youdub.graph', graphSnapshot: graph, steps: [{ id: 'translate', label: '翻译', status: 'completed', progress: 1 }] }))
+  const context = {
+    apiClient: { request }, navigation: { push: vi.fn() },
+    slots: { subscribe: () => () => {}, getSnapshot: () => 0, list: (slot: string) => slot === 'task.detail.panels' ? [{ id: 'panel', component: () => <section aria-label="graph-panel" /> }] : [] },
+    effect: (effect: () => unknown) => effect(),
+  } as unknown as TestContext
+  render(<TestFeatureProvider context={context}><LanguageProvider><TaskPage params={{ id: task.id }} /></LanguageProvider></TestFeatureProvider>)
+  const steps = await screen.findByRole('button', { name: /步骤列表/ })
+  const panel = screen.getByLabelText('graph-panel')
+  expect(steps.compareDocumentPosition(panel) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
 })
 
 it('previews subtitle cues in a dialog instead of opening the raw file', async () => {

@@ -56,6 +56,22 @@ def test_setup_auth_and_seeded_workflows(tmp_path):
         assert next(n for n in sub_doc["nodes"] if n["id"] == "recognize")["provider"]["model"] == "large-v3-turbo"
 
 
+def test_builtin_templates_default_to_auto_continue(tmp_path):
+    """Built-in templates run straight through; manual review is an explicit opt-in."""
+    _, client = _make_client(tmp_path)
+    with client:
+        client.post("/api/setup", json={"action": "configure", "path": str(tmp_path / "data")})
+        docs = client.get("/api/workflow-documents").json()["items"]
+        assert docs
+        for item in docs:
+            assert all(node["autoContinue"] is True for node in item["document"]["nodes"]), item["id"]
+        for template_id in ("youdub.subtitles", "youdub.subtitles-dubbing", "youdub.audio-subtitles"):
+            doc = next(d["document"] for d in docs if d["id"] == template_id)
+            reviewable = [n for n in doc["nodes"] if n["id"] in {"recognize", "translate"}]
+            assert len(reviewable) == 2, template_id
+            assert all(n["autoContinue"] is True for n in reviewable), template_id
+
+
 def _use_audio_download(doc):
     doc["inputs"] = []
     doc["nodes"].insert(0, {
@@ -185,6 +201,9 @@ def test_dag_pause_correction_approve_rerun_and_log_tail(monkeypatch, tmp_path):
         monkeypatch.setattr("backend.app.server.dag.translate_transcript", fake_translate)
 
         doc = client.get("/api/workflow-documents/youdub.subtitles").json()["document"]
+        for node in doc["nodes"]:
+            if node["id"] in {"recognize", "translate"}:
+                node["autoContinue"] = False  # opt in to manual review (UI: 人工校对)
         req_payload = {
             "id": "task-1",
             "workflowId": "youdub.graph",
@@ -199,7 +218,7 @@ def test_dag_pause_correction_approve_rerun_and_log_tail(monkeypatch, tmp_path):
         )
         assert created.status_code == 200
 
-        # Wait until DAG pauses at 'recognize' (autoContinue: false)
+        # Wait until DAG pauses at 'recognize' (manual review opted in via autoContinue: false)
         task = {}
         for _ in range(400):
             task = client.get("/api/tasks/task-1").json()

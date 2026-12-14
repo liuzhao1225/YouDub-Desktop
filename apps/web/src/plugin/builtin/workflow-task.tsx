@@ -9,7 +9,7 @@ import { NativeSelect } from '@/components/ui/native-select'
 import type { Bindings } from '../sdk'
 import { useEffect, useId, useLayoutEffect, useRef, useState, type ComponentProps, type SyntheticEvent } from 'react'
 import { cn } from '@/lib/utils'
-import { ArrowLeft, Check, Copy, Download, GitBranch, ImageIcon, Loader2, RotateCw, Save, Search } from '@/lib/icons'
+import { ArrowLeft, Check, ChevronDown, ChevronRight, Copy, Download, GitBranch, ImageIcon, Loader2, RotateCw, Save, Search } from '@/lib/icons'
 import { Link, text, type GraphNode, type JsonObject, type JsonSchema, type NodeDetailProps, type NodeTypeDefinition, type PanelProps, type RouteProps, type TaskNodeDetail, type TaskView, type WorkflowDocumentRecord } from '../sdk'
 import type { StudioDraftStore } from '@/runtime/studio-draft'
 import { useActiveView, useObservableSource, usePendingUnload } from '../view-hooks'
@@ -85,26 +85,45 @@ function SegmentTextArea({ value, ...props }: ComponentProps<'textarea'>) {
   return <Textarea {...props} ref={ref} rows={1} value={value}  />
 }
 
-export function TaskWorkflowPanel({ task, request, navigate, useQuery }: PanelProps & Bindings<'request' | 'navigate' | 'useQuery'>) {
-  if (!task.graphSnapshot) return null
-  return <TaskGraph request={request} navigate={navigate} useQuery={useQuery} task={task} />
+export const TASK_WORKFLOW_GRAPH_STORAGE_KEY = 'youdub-task-workflow-graph-open'
+function readGraphOpen() {
+  try { return window.localStorage.getItem(TASK_WORKFLOW_GRAPH_STORAGE_KEY) === 'true' } catch { return false }
 }
-function TaskGraph({ task, request, navigate, useQuery }: { task: TaskView } & Bindings<'request' | 'navigate' | 'useQuery'>) {
+function writeGraphOpen(open: boolean) {
+  try { window.localStorage.setItem(TASK_WORKFLOW_GRAPH_STORAGE_KEY, String(open)) } catch { /* preference is best-effort */ }
+}
+
+/** Advanced view: the node graph stays collapsed unless the user opened it before. */
+export function TaskWorkflowPanel({ task, request, navigate, useQuery }: PanelProps & Bindings<'request' | 'navigate' | 'useQuery'>) {
   const tx = useText()
-  const { data, error, refresh } = useQuery<{ items: NodeTypeDefinition[] }>('/api/node-types')
-  const [failure, setFailure] = useState(''), [busy, setBusy] = useState(false)
+  const [open, setOpen] = useState(readGraphOpen), [failure, setFailure] = useState(''), [busy, setBusy] = useState(false)
+  const bodyId = useId()
+  if (!task.graphSnapshot) return null
   return <Surface as="section" className="overflow-hidden">
-    <header className="flex flex-wrap items-center justify-between gap-3 border-b border-border p-4"><h2 className="font-semibold">{tx("workflow.task.workflow")}</h2><div className="flex flex-wrap gap-2">
+    <header className="flex flex-wrap items-center justify-between gap-3 p-4">
+      <button type="button" aria-expanded={open} aria-controls={bodyId} onClick={() => { const next = !open; setOpen(next); writeGraphOpen(next) }} className="flex min-w-0 items-center gap-2 rounded-md text-left font-semibold">
+        {open ? <ChevronDown aria-hidden="true" className="size-4 shrink-0" /> : <ChevronRight aria-hidden="true" className="size-4 shrink-0" />}
+        <h2 className="truncate font-semibold">{tx("workflow.task.graph.view")}</h2>
+        <Tag>{tx("workflow.task.graph.advanced")}</Tag>
+      </button>
       <Button variant="outline" size="sm" disabled={busy} onClick={() => {
         setBusy(true); setFailure('')
         const copy = copyWorkflowLabels(task.graphSnapshot!, tx)
         const document = { ...copy, id: crypto.randomUUID(), title: `${copy.title} · ${tx("workflow.task.copy")}` }
         void request<WorkflowDocumentRecord>('/api/workflow-documents', { method: 'POST', body: JSON.stringify({ document }) }).then((record) => navigate(`/workflows/${record.id}?sourceTask=${task.id}`)).catch((failure: Error) => setFailure(failure.message)).finally(() => setBusy(false))
       }}><Copy />{tx("workflow.task.edit.workflow.copy")}</Button>
-    </div></header>
-    {(error || failure) && <div className="space-y-2 p-4"><InlineAlert>{error || failure}</InlineAlert>{error && <Button variant="outline" size="sm" onClick={refresh}><RotateCw />{tx("workflow.task.reload")}</Button>}</div>}
-    <div className="h-[min(60dvh,36rem)] min-h-80">{data && <WorkflowCanvas document={task.graphSnapshot!} types={data.items} steps={task.steps} readOnly onOpen={(id) => navigate(`/tasks/${task.id}/nodes/${id}`)} />}</div>
+    </header>
+    {failure && <div className="px-4 pb-4"><InlineAlert>{failure}</InlineAlert></div>}
+    <div id={bodyId} hidden={!open}>{open && <TaskGraph task={task} navigate={navigate} useQuery={useQuery} />}</div>
   </Surface>
+}
+function TaskGraph({ task, navigate, useQuery }: { task: TaskView } & Bindings<'navigate' | 'useQuery'>) {
+  const tx = useText()
+  const { data, error, refresh } = useQuery<{ items: NodeTypeDefinition[] }>('/api/node-types')
+  return <div className="border-t border-border">
+    {error && <div className="space-y-2 p-4"><InlineAlert>{error}</InlineAlert><Button variant="outline" size="sm" onClick={refresh}><RotateCw />{tx("workflow.task.reload")}</Button></div>}
+    <div className="h-[min(60dvh,36rem)] min-h-80">{data && <WorkflowCanvas document={task.graphSnapshot!} types={data.items} steps={task.steps} readOnly onOpen={(id) => navigate(`/tasks/${task.id}/nodes/${id}`)} />}</div>
+  </div>
 }
 
 export function TaskNodePage({ submissionStore, params, request, navigate, blockNavigation, useQuery, useSlot }: RouteProps & { submissionStore: StudioDraftStore } & Bindings<'request' | 'navigate' | 'blockNavigation' | 'useQuery' | 'useSlot'>) {

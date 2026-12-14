@@ -200,6 +200,42 @@ it('counts review nodes even while their independent branch is running', async (
   expect(screen.getByRole('progressbar', { name: '生成配音 进度' })).toHaveAttribute('aria-valuenow', '50')
 })
 
+it('runs straight through for an auto-continue template and the review-mode pill toggles manual review on reviewable nodes', async () => {
+  const template = makeWorkflow()
+  template.nodes.forEach((node) => { node.autoContinue = true })
+  const definitions = [{ ...baseDefinitions[0], corrections: { outputPorts: ['transcript'], schemaIds: [] } }]
+  const request = vi.fn(async (path: string, init?: RequestInit) => {
+    if (path.startsWith('/api/workflow-documents?')) return { items: [{ id: template.id, revision: 1, origin: 'builtin', document: template }] }
+    if (path === '/api/node-types') return { items: definitions }
+    if (path.includes('/resources/check')) return { status: 'ready', requirements: [] }
+    if (path.includes('/validate')) return { valid: true, diagnostics: [] }
+    if (path.startsWith('/api/tasks?')) return { items: [] }
+    if (path === '/api/tasks' && init?.method === 'POST') throw new Error('Connection interrupted')
+    throw new Error(`Unexpected request ${path}`)
+  })
+  mount(request, true)
+  await screen.findByText('拖入视频，或点击选择文件')
+  const user = userEvent.setup()
+  const pill = await screen.findByLabelText('校对模式')
+  expect(pill).toHaveTextContent('自动完成')
+  await user.click(pill)
+  await user.click(await screen.findByRole('menuitem', { name: '人工校对' }))
+  expect(screen.getByLabelText('校对模式')).toHaveTextContent('人工校对')
+  await user.click(screen.getByLabelText('校对模式'))
+  await user.click(await screen.findByRole('menuitem', { name: '自动完成' }))
+  expect(screen.getByLabelText('校对模式')).toHaveTextContent('自动完成')
+  await user.click(screen.getByLabelText('校对模式'))
+  await user.click(await screen.findByRole('menuitem', { name: '人工校对' }))
+  fireEvent.drop(screen.getByLabelText('视频 *').parentElement!, { dataTransfer: { files: [new File(['video'], 'clip.mp4', { type: 'video/mp4' })] } })
+  await waitFor(() => expect(screen.getByRole('button', { name: '开始处理' })).toBeEnabled())
+  await user.click(screen.getByRole('button', { name: '开始处理' }))
+  await screen.findByText('Connection interrupted')
+  const body = request.mock.calls.find(([path, init]) => path === '/api/tasks' && init?.method === 'POST')![1]!.body as FormData
+  const submitted = JSON.parse(String(body.get('request')))
+  expect(submitted.graphDocument.nodes.map((node: { autoContinue: boolean }) => node.autoContinue)).toEqual([false, false])
+  expect(template.nodes.every((node) => node.autoContinue)).toBe(true)
+})
+
 it('keeps active tasks separate from recent results and links to their detail pages', async () => {
   const task = (id: string, status: TaskView['status']): TaskView => ({
     id,

@@ -1255,8 +1255,8 @@ def builtin_workflow_templates() -> list[dict[str, Any]]:
         "title": "字幕翻译",
         "nodes": [
             {"id": "prepare", "type": "youdub.prepare", "typeVersion": "1.0.0", "provider": {"id": "youdub.media"}, "config": {}, "autoContinue": True},
-            {"id": "recognize", "type": "youdub.transcribe", "typeVersion": "1.0.0", "provider": {"id": "whisper", "model": "large-v3-turbo", "device": "auto"}, "config": {"sourceLanguage": "auto"}, "autoContinue": False},
-            {"id": "translate", "type": "youdub.translate", "typeVersion": "1.0.0", "provider": {"id": "openai"}, "config": {"sourceLanguage": "auto", "targetLanguage": "zh"}, "autoContinue": False},
+            {"id": "recognize", "type": "youdub.transcribe", "typeVersion": "1.0.0", "provider": {"id": "whisper", "model": "large-v3-turbo", "device": "auto"}, "config": {"sourceLanguage": "auto"}, "autoContinue": True},
+            {"id": "translate", "type": "youdub.translate", "typeVersion": "1.0.0", "provider": {"id": "openai"}, "config": {"sourceLanguage": "auto", "targetLanguage": "zh"}, "autoContinue": True},
             {"id": "export", "type": "youdub.export", "typeVersion": "1.0.0", "provider": {"id": "youdub.media"}, "config": {"sourceLanguage": "auto", "targetLanguage": "zh", "renderSubtitles": True}, "autoContinue": True},
         ],
         "edges": [
@@ -1351,8 +1351,6 @@ def builtin_workflow_templates() -> list[dict[str, Any]]:
     both_doc["id"] = "youdub.subtitles-dubbing"
     both_doc["title"] = "字幕＋配音"
     for node in both_doc["nodes"]:
-        if node["id"] in {"recognize", "translate"}:
-            node["autoContinue"] = False
         if node["id"] == "export":
             node["config"]["renderSubtitles"] = True
     both_doc["nodes"].insert(

@@ -110,8 +110,37 @@ it.each(['queued', 'running', 'waiting', 'paused'] as TaskStatus[])('reviews the
 it('does not expose a single task-level approval button for several waiting nodes', async () => {
   const data = fixture(); data.task.steps[1].status = 'awaiting_review'
   mount(data, undefined, true)
+  await userEvent.setup().click(screen.getByRole('button', { name: /工作流节点视图/ }))
   await screen.findByText('Workflow canvas')
   expect(screen.queryByRole('button', { name: '确认结果' })).not.toBeInTheDocument()
+})
+
+it('keeps the workflow graph collapsed by default, never mounts the canvas, and still offers the workflow copy action', async () => {
+  const request = mount(fixture(), undefined, true)
+  const toggle = screen.getByRole('button', { name: /工作流节点视图/ })
+  expect(toggle).toHaveAttribute('aria-expanded', 'false')
+  expect(within(toggle).getByText('高级')).toBeInTheDocument()
+  expect(screen.getByRole('button', { name: '编辑工作流副本' })).toBeEnabled()
+  expect(screen.queryByText('Workflow canvas')).not.toBeInTheDocument()
+  expect(request).not.toHaveBeenCalledWith('/api/node-types')
+  expect(window.localStorage.getItem('youdub-task-workflow-graph-open')).toBeNull()
+})
+
+it('expands the workflow graph on click and persists the choice for later visits', async () => {
+  const user = userEvent.setup()
+  const first = mount(fixture(), undefined, true)
+  await user.click(screen.getByRole('button', { name: /工作流节点视图/ }))
+  expect(screen.getByRole('button', { name: /工作流节点视图/ })).toHaveAttribute('aria-expanded', 'true')
+  await screen.findByText('Workflow canvas')
+  expect(window.localStorage.getItem('youdub-task-workflow-graph-open')).toBe('true')
+  first.unmount()
+  cleanup()
+  mount(fixture(), undefined, true)
+  expect(screen.getByRole('button', { name: /工作流节点视图/ })).toHaveAttribute('aria-expanded', 'true')
+  await screen.findByText('Workflow canvas')
+  await user.click(screen.getByRole('button', { name: /工作流节点视图/ }))
+  expect(screen.queryByText('Workflow canvas')).not.toBeInTheDocument()
+  expect(window.localStorage.getItem('youdub-task-workflow-graph-open')).toBe('false')
 })
 
 it('keeps completed-node history read-only while another node awaits review', async () => {

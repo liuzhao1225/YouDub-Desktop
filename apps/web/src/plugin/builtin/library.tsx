@@ -197,6 +197,7 @@ export function TaskDetail({ params, request, navigate, useQuery, useSlot }: Rou
   const stepList = <ol className="space-y-4">{task.steps.map((step) => <li key={step.id} className="flex gap-3">
     <span className="flex size-9 shrink-0 items-center justify-center rounded-xl bg-accent">{step.status === 'completed' ? <Check className="size-4 text-status-success-fg" /> : step.status === 'running' ? <Loader2 className="size-4 animate-spin" /> : <FileText className="size-4 text-muted-foreground" />}</span>
     <div className="min-w-0 flex-1"><div className="flex items-center justify-between gap-2">{task.graphSnapshot ? <Link href={`/tasks/${task.id}/nodes/${step.id}`} className="text-sm font-medium text-link">{text(step.label, language)}</Link> : <span className="text-sm font-medium">{text(step.label, language)}</span>}<TaskState status={step.status} /></div>
+      {task.graphSnapshot && (step.status === 'awaiting_review' || step.status === 'completed') && <Button size="sm" variant={step.status === 'awaiting_review' ? 'default' : 'outline'} className="mt-2" onClick={() => navigate(`/tasks/${task.id}/nodes/${step.id}`)}>{tx(step.status === 'awaiting_review' ? 'library.step.review' : 'library.step.viewResult')}</Button>}
       {step.progress != null && step.status === 'running' && <Progress label={`${text(step.label, language)} ${tx("library.progress")}`} value={step.progress} />}
       {!step.error && step.message && <p className="mt-1 break-words text-xs text-muted-foreground">{taskProgressMessage(step.message, tx, text(step.label, language))}</p>}{step.error && <p className="mt-1 text-xs text-status-danger-fg">{taskErrorSummary(step.error, tx)}</p>}
     </div>
@@ -233,8 +234,8 @@ export function TaskDetail({ params, request, navigate, useQuery, useSlot }: Rou
         <a href={outputUrl} download className={buttonVariants({ variant: 'ghost', size: 'icon' })} title={`${tx("library.download")} ${displayLabel}`} aria-label={`${tx("library.download")} ${displayLabel}`}><Download className="size-4" /></a>
       </li>
     })}</Surface></section>}
+    {task.graphSnapshot ? <Disclosure open={true} contained={true} title={`${tx("library.step.list")} · ${completed}/${task.steps.length}`}><div className="mt-4">{stepList}</div></Disclosure> : <Surface as="section" className="p-4"><h2 className="mb-4 font-semibold">{tx("library.steps")} · {completed}/{task.steps.length}</h2>{stepList}</Surface>}
     {panels.map(({ id, component: Component }) => <Component key={id} task={task} refresh={refresh} />)}
-    {task.graphSnapshot ? <Disclosure open={['running', 'waiting', 'paused', 'failed'].includes(task.status)} contained={true} title={`${tx("library.step.list")} · ${completed}/${task.steps.length}`}><div className="mt-4">{stepList}</div></Disclosure> : <Surface as="section" className="p-4"><h2 className="mb-4 font-semibold">{tx("library.steps")} · {completed}/{task.steps.length}</h2>{stepList}</Surface>}
     <Disclosure onOpenChange={setShowLog} contained={true} title={tx("library.task.log")}>{showLog && <TaskLog taskId={task.id} active={taskNeedsPolling(task)} request={request} />}</Disclosure>
   </Page>
 }
