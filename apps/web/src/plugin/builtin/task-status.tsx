@@ -24,6 +24,17 @@ export function taskDisplayName(task: TaskSummary & Pick<TaskView, 'graphSnapsho
 }
 
 const progressMessages: Record<string, MessageKey> = {
+  "Done": "status_labels.completed",
+  "Approved": "workflow.task.approved",
+  "Awaiting review": "status_labels.awaiting_review",
+  "Reused": "task.progress.reused",
+  "Starting workflow...": "task.progress.starting",
+  "Continuing workflow...": "task.progress.continuing",
+  "Awaiting human review": "task.progress.humanReview",
+  "Completed": "status_labels.completed",
+  "Resuming task...": "task.progress.resuming",
+  "Cancelling task...": "task.progress.cancelling",
+  "Cancelled": "status_labels.cancelled",
   "解析视频链接": "task.progress.download.parse",
   "下载视频": "task.progress.download.active",
   "合并并检查视频": "task.progress.download.check",
@@ -51,8 +62,10 @@ const progressMessages: Record<string, MessageKey> = {
 }
 
 // Keep persisted provider messages and raw logs unchanged; localize their display.
-export function taskProgressMessage(message: string, tx: Text): string {
+export function taskProgressMessage(message: string, tx: Text, nodeLabel?: string): string {
   if (progressMessages[message]) return tx(progressMessages[message])
+  const running = /^Running (.+)\.\.\.$/.exec(message)
+  if (running) return tx('task.progress.running', { node: nodeLabel || running[1] })
   const batch = /^(?:翻译|Translating batch|Translated) (\d+)\/(\d+)$/.exec(message)
   if (batch) return tx('task.progress.translation.batch', { current: batch[1], total: batch[2] })
   const adjusted = /^Adjusted (\d+)\/(\d+) speech clips$/.exec(message)

@@ -10,6 +10,7 @@ import re
 import time
 import urllib.parse
 from collections.abc import Awaitable, Callable
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +20,11 @@ from .errors import AppError
 from .settings import LLMProviderConfig, provider_requires_api_key
 
 _COMPLETION_TIMEOUT = 180.0
+_RETRY_BASE_DELAY_SECONDS = 1.0
+_TRANSLATION_ATTEMPTS = 3
+_RETRYABLE_ERRORS = {
+    "LLM_TIMEOUT", "LLM_NETWORK_ERROR", "LLM_QUOTA_EXCEEDED", "LLM_REQUEST_FAILED", "INVALID_PROVIDER_RESULT",
+}
 
 PRESETS: dict[str, dict[str, Any]] = {
     "deepseek": {
@@ -161,13 +167,18 @@ def _build_client(
     timeout: float = _COMPLETION_TIMEOUT,
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> httpx.AsyncClient:
-    effective_proxy = None if (not proxy_url.strip() or _is_loopback_url(base_url)) else proxy_url.strip()
-    return httpx.AsyncClient(
-        proxy=effective_proxy,
-        timeout=httpx.Timeout(connect=20.0, read=timeout, write=30.0, pool=20.0),
-        trust_env=False,
-        transport=transport,
-    )
+    local = _is_loopback_url(base_url)
+    proxy = None if local else proxy_url.strip() or None
+    try:
+        return httpx.AsyncClient(
+            proxy=proxy,
+            timeout=httpx.Timeout(connect=20.0, read=timeout, write=30.0, pool=20.0),
+            trust_env=not local and proxy is None,
+            transport=transport,
+        )
+    except (ValueError, httpx.InvalidURL, ImportError, OSError) as exc:
+        # HTTPX may include proxy credentials in configuration exceptions.
+        raise AppError(502, "LLM_NETWORK_ERROR", f"Check proxy and TLS settings ({type(exc).__name__}).") from None
 
 
 def _normalize_openai_base(base_url: str) -> str:
@@ -201,7 +212,8 @@ def _extract_error_message(response: httpx.Response) -> str:
         if isinstance(payload, dict):
             err = payload.get("error")
             if isinstance(err, dict) and err.get("message"):
-                return str(err["message"])
+                # Providers may identify auth or quota failures only in code/type.
+                return " ".join(str(err[key]) for key in ("type", "code", "message") if err.get(key))
             if isinstance(err, str) and err:
                 return err
             if payload.get("message"):
@@ -210,6 +222,36 @@ def _extract_error_message(response: httpx.Response) -> str:
         pass
     text = response.text.strip()
     return text[:400] or f"HTTP {response.status_code}"
+
+
+def _completion_data(response: httpx.Response) -> dict[str, Any]:
+    status = response.status_code
+    if status >= 400:
+        message = _extract_error_message(response)
+        if status in (401, 403):
+            code = "LLM_AUTH_ERROR"
+        elif status == 429 or re.search(
+            r"quota|rate[ _-]*limit|too many requests|insufficient[ _-]*(balance|credit)", message, re.I
+        ):
+            code = "LLM_QUOTA_EXCEEDED"
+        elif re.search(
+            r"(invalid|incorrect)[ _-]*api[ _-]*key|api[ _-]*key[ _-]*invalid|authentication[ _-]*(fail|error)|unauthorized",
+            message, re.I,
+        ):
+            code = "LLM_AUTH_ERROR"
+        elif status < 500:
+            code = "TRANSLATION_FAILED"
+        else:
+            code = "LLM_REQUEST_FAILED"
+        raise AppError(502, code, f"HTTP {status}: {message}" if response.content else message)
+
+    try:
+        data = response.json()
+    except ValueError as exc:
+        raise AppError(502, "INVALID_PROVIDER_RESULT", "Expected JSON from the model provider.") from exc
+    if not isinstance(data, dict):
+        raise AppError(502, "INVALID_PROVIDER_RESULT", "Expected an object from the model provider.")
+    return data
 
 
 def _extract_json_object(raw: str) -> dict[str, Any]:
@@ -257,11 +299,13 @@ async def _complete_chat_with_client(
             body["response_format"] = {"type": "json_object"}
         response = await client.post(f"{base}/chat/completions", headers=headers, json=body)
         if response.status_code == 400 and json_mode:
-            body.pop("response_format", None)
-            response = await client.post(f"{base}/chat/completions", headers=headers, json=body)
-        if response.status_code >= 400:
-            raise AppError(502, "LLM_REQUEST_FAILED", _extract_error_message(response))
-        data = response.json()
+            message = _extract_error_message(response).lower()
+            if re.search(r"response_format|json_object|json mode", message) and re.search(
+                r"unsupported|not support|doesn't support|unknown parameter|unrecognized", message
+            ):
+                body.pop("response_format")
+                response = await client.post(f"{base}/chat/completions", headers=headers, json=body)
+        data = _completion_data(response)
         try:
             content = data["choices"][0]["message"]["content"]
         except (KeyError, IndexError, TypeError) as exc:
@@ -283,9 +327,7 @@ async def _complete_chat_with_client(
         if system:
             body["system"] = system
         response = await client.post(f"{base}/v1/messages", headers=headers, json=body)
-        if response.status_code >= 400:
-            raise AppError(502, "LLM_REQUEST_FAILED", _extract_error_message(response))
-        data = response.json()
+        data = _completion_data(response)
         blocks = data.get("content")
         if not isinstance(blocks, list) or not blocks:
             raise AppError(502, "INVALID_PROVIDER_RESULT", "Anthropic response contained no content blocks.")
@@ -319,9 +361,7 @@ async def _complete_chat_with_client(
             headers=headers,
             json=body,
         )
-        if response.status_code >= 400:
-            raise AppError(502, "LLM_REQUEST_FAILED", _extract_error_message(response))
-        data = response.json()
+        data = _completion_data(response)
         try:
             parts = data["candidates"][0]["content"]["parts"]
             return "".join(str(part.get("text", "")) for part in parts if isinstance(part, dict))
@@ -353,28 +393,25 @@ async def complete_chat(
     if requires_key and not api_key.strip():
         raise AppError(422, "PROVIDER_NOT_CONFIGURED", f"API key is missing for provider {provider.name}.")
 
-    if client is not None:
-        return await _complete_chat_with_client(
-            client,
-            provider,
-            api_key,
-            system=system,
-            messages=messages,
-            chosen_model=chosen_model,
-            json_mode=json_mode,
-            max_tokens=max_tokens,
-        )
-    async with _build_client(provider.base_url, proxy_url=proxy_url, timeout=timeout, transport=transport) as managed:
-        return await _complete_chat_with_client(
-            managed,
-            provider,
-            api_key,
-            system=system,
-            messages=messages,
-            chosen_model=chosen_model,
-            json_mode=json_mode,
-            max_tokens=max_tokens,
-        )
+    context = nullcontext(client) if client is not None else _build_client(
+        provider.base_url, proxy_url=proxy_url, timeout=timeout, transport=transport
+    )
+    try:
+        async with context as active_client:
+            return await _complete_chat_with_client(
+                active_client,
+                provider,
+                api_key,
+                system=system,
+                messages=messages,
+                chosen_model=chosen_model,
+                json_mode=json_mode,
+                max_tokens=max_tokens,
+            )
+    except httpx.TimeoutException as exc:
+        raise AppError(502, "LLM_TIMEOUT", f"{type(exc).__name__}: {exc}") from exc
+    except (httpx.NetworkError, httpx.RemoteProtocolError, httpx.ProxyError) as exc:
+        raise AppError(502, "LLM_NETWORK_ERROR", f"{type(exc).__name__}: {exc}") from exc
 
 
 async def discover_models(
@@ -541,8 +578,7 @@ async def translate_transcript(
                     translated_text = None
 
             if translated_text is None:
-                last_error: Exception | None = None
-                for attempt in range(1, 4):
+                for attempt in range(1, _TRANSLATION_ATTEMPTS + 1):
                     if check_cancel is not None:
                         check_cancel()
                     try:
@@ -568,21 +604,19 @@ async def translate_transcript(
                             raise ValueError(f"Missing translated string for {target_language!r}: {raw_reply[:200]}")
                         translated_text = candidate.strip()
                         break
-                    except Exception as exc:
-                        last_error = exc
-                        if attempt < 3:
-                            await asyncio.sleep(0.25 * attempt)
-                if translated_text is None:
-                    detail = (
-                        f"{type(last_error).__name__}: {last_error}"
-                        if str(last_error)
-                        else type(last_error).__name__
-                    )
-                    raise AppError(
-                        502,
-                        "TRANSLATION_FAILED",
-                        f"Failed translating segment {seg_id} after 3 attempts: {detail}",
-                    ) from last_error
+                    except (AppError, ValueError) as exc:
+                        code = exc.code if isinstance(exc, AppError) else "INVALID_PROVIDER_RESULT"
+                        if code in _RETRYABLE_ERRORS and attempt < _TRANSLATION_ATTEMPTS:
+                            await asyncio.sleep(_RETRY_BASE_DELAY_SECONDS * 2 ** (attempt - 1))
+                            continue
+                        if code in {"LLM_REQUEST_FAILED", "INVALID_PROVIDER_RESULT"}:
+                            code = "TRANSLATION_FAILED"
+                        attempts = "1 attempt" if attempt == 1 else f"{attempt} attempts"
+                        raise AppError(
+                            exc.status_code if isinstance(exc, AppError) else 502,
+                            code,
+                            f"Failed translating segment {seg_id} after {attempts}: {exc}",
+                        ) from exc
 
                 cp_tmp = checkpoint_dir / f".{index:06d}.tmp"
                 cp_tmp.write_text(

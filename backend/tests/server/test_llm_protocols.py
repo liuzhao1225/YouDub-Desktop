@@ -7,6 +7,8 @@ import json
 import httpx
 import pytest
 
+from backend.app.server import llm
+from backend.app.server.errors import AppError, TaskCancelledError
 from backend.app.server.llm import (
     CHINESE_SUBTITLE_PUNCTUATION_RULES,
     discover_models,
@@ -142,3 +144,158 @@ async def test_translate_rolling_context_and_checkpoint_resume(tmp_path, monkeyp
     )
     assert resumed == result
     assert len(calls) == before_count
+
+
+@pytest.fixture
+def provider():
+    return LLMProviderConfig(
+        id="test", name="Test", protocol="openai", preset="openai",
+        base_url="https://model.example/v1", default_model="test-model",
+    )
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("host", ["localhost", "127.0.0.1", "[::1]"])
+async def test_loopback_ignores_both_proxies(monkeypatch, host):
+    monkeypatch.setenv("http_proxy", "invalid://system")
+    async with llm._build_client(f"http://{host}/v1", proxy_url="invalid://app") as client:
+        assert not client.trust_env
+
+
+@pytest.mark.anyio
+async def test_remote_proxy_precedence_and_transport(monkeypatch):
+    monkeypatch.setenv("https_proxy", "invalid://user:secret@proxy")
+    url = "https://model.example/v1"
+    with pytest.raises(AppError) as error:
+        llm._build_client(url, proxy_url="  ")
+    assert error.value.code == "LLM_NETWORK_ERROR"
+    assert "secret" not in error.value.message
+    async with llm._build_client(url, proxy_url=" http://proxy.example:8080 ") as client:
+        assert not client.trust_env
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, text="mock"))
+    async with llm._build_client(url, transport=transport) as client:
+        assert client.trust_env
+        assert (await client.get(url)).text == "mock"
+
+
+async def translate_one(tmp_path, provider, handler, **kwargs):
+    return await translate_transcript(
+        {"segments": [{"id": "seg-1", "text": "Hello"}]},
+        source_language="en", target_language="zh", provider=provider, api_key="test",
+        checkpoint_root=tmp_path, transport=httpx.MockTransport(handler), **kwargs,
+    )
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("failure,code,attempts", [
+    (401, "LLM_AUTH_ERROR", 1),
+    (403, "LLM_AUTH_ERROR", 1),
+    (400, "TRANSLATION_FAILED", 1),
+    (404, "TRANSLATION_FAILED", 1),
+    (422, "TRANSLATION_FAILED", 1),
+    (429, "LLM_QUOTA_EXCEEDED", 3),
+    (503, "TRANSLATION_FAILED", 3),
+    ("invalid API key", "LLM_AUTH_ERROR", 1),
+    ("insufficient_quota", "LLM_QUOTA_EXCEEDED", 3),
+    ("rate limit exceeded", "LLM_QUOTA_EXCEEDED", 3),
+    (httpx.ReadTimeout, "LLM_TIMEOUT", 3),
+    (httpx.ConnectTimeout, "LLM_TIMEOUT", 3),
+    (httpx.ConnectError, "LLM_NETWORK_ERROR", 3),
+    (httpx.ReadError, "LLM_NETWORK_ERROR", 3),
+    (httpx.RemoteProtocolError, "LLM_NETWORK_ERROR", 3),
+    (httpx.ProxyError, "LLM_NETWORK_ERROR", 3),
+    (200, "TRANSLATION_FAILED", 3),
+    ({"choices": []}, "TRANSLATION_FAILED", 3),
+    ({"choices": [{"message": {"content": "not JSON"}}]}, "TRANSLATION_FAILED", 3),
+])
+async def test_translation_error_policy(tmp_path, provider, monkeypatch, failure, code, attempts):
+    delays = []
+    requests = []
+
+    async def record_sleep(delay):
+        delays.append(delay)
+
+    def handler(request):
+        requests.append(request)
+        if isinstance(failure, int):
+            return httpx.Response(failure, text="invalid response")
+        if isinstance(failure, str):
+            return httpx.Response(400, json={"error": {"message": failure}})
+        if isinstance(failure, dict):
+            return httpx.Response(200, json=failure)
+        raise failure("connection failed")
+
+    monkeypatch.setattr(llm.asyncio, "sleep", record_sleep)
+    with pytest.raises(AppError) as error:
+        await translate_one(tmp_path, provider, handler)
+    assert error.value.code == code
+    assert f"seg-1 after {attempts} attempt" in error.value.message
+    assert len(requests) == attempts
+    assert delays == ([1.0, 2.0] if attempts == 3 else [])
+
+
+@pytest.mark.anyio
+async def test_only_unsupported_json_mode_retries_without_format(tmp_path, provider):
+    bodies = []
+
+    def handler(request):
+        bodies.append(json.loads(request.content))
+        if len(bodies) == 1:
+            return httpx.Response(400, text="response_format is not supported")
+        return httpx.Response(200, json={"choices": [{"message": {"content": '{"zh":"你好"}'}}]})
+
+    result = await translate_one(tmp_path, provider, handler)
+    assert result["segments"][0]["text"] == "你好"
+    assert [body.get("response_format") for body in bodies] == [{"type": "json_object"}, None]
+
+
+@pytest.mark.anyio
+async def test_cancel_during_retry_stops_before_next_request(tmp_path, provider, monkeypatch):
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        raise httpx.ReadTimeout("timed out")
+
+    def check_cancel():
+        if requests:
+            raise TaskCancelledError()
+
+    monkeypatch.setattr(llm, "_RETRY_BASE_DELAY_SECONDS", 0)
+    with pytest.raises(TaskCancelledError):
+        await translate_one(tmp_path, provider, handler, check_cancel=check_cancel)
+    assert len(requests) == 1
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("protocol", ["openai", "anthropic", "gemini"])
+async def test_connection_probe_classifies_auth_without_retry(provider, protocol):
+    provider.protocol = protocol
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        return httpx.Response(403, text="denied")
+
+    with pytest.raises(AppError) as error:
+        await probe_connection(provider, "test", transport=httpx.MockTransport(handler))
+    assert error.value.code == "LLM_AUTH_ERROR"
+    assert len(requests) == 1
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("failure,code", [
+    ({"type": "authentication_error"}, "LLM_AUTH_ERROR"),
+    ({"code": "insufficient_quota"}, "LLM_QUOTA_EXCEEDED"),
+    (httpx.ProxyError, "LLM_NETWORK_ERROR"),
+    (httpx.ReadTimeout, "LLM_TIMEOUT"),
+])
+async def test_probe_reports_provider_and_transport_errors(provider, failure, code):
+    def handler(request):
+        if isinstance(failure, dict):
+            return httpx.Response(400, json={"error": {**failure, "message": "Request rejected"}})
+        raise failure("Request failed")
+
+    with pytest.raises(AppError) as error:
+        await probe_connection(provider, "test", transport=httpx.MockTransport(handler))
+    assert error.value.code == code

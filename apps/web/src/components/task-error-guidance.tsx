@@ -25,6 +25,8 @@ export interface TaskErrorGuidance {
     | 'imageAuth'
     | 'llmAuth'
     | 'llmQuota'
+    | 'llmNetwork'
+    | 'llmTimeout'
   title: string
   summary: string
   steps: string[]
@@ -40,6 +42,9 @@ const VIDEO_UNAVAILABLE_RE =
   /video(?: is)? unavailable|private video|this video is private|this video has been removed|no longer available|not available in your country|not made this video available|geo-restricted|account associated with this video has been terminated/i
 const DOWNLOAD_NETWORK_RE =
   /unable to download webpage|cannot connect to proxy|proxy error|timed out|connection reset|connection refused|getaddrinfo|name resolution|http error 429|too many requests/i
+const LLM_NETWORK_RE =
+  /all connection attempts failed|ConnectError|ConnectTimeout|NetworkError|RemoteProtocolError|ProxyError|failed translating segment.*(?:connection|proxy|dns|ssl|tls|refused|reset|unreachable)/i
+const LLM_TIMEOUT_RE = /failed translating segment.*(?:timed out|\btimeout|ReadTimeout|WriteTimeout|PoolTimeout)/i
 const LLM_AUTH_RE = /(?:invalid|incorrect)\s+api[\s_-]*key|authentication\s+fail|401\s+unauthorized/i
 const LLM_QUOTA_RE = /insufficient[\s_-]*(?:quota|balance|credit)|quota[\s_-]*exceeded|rate[\s_-]*limit/i
 
@@ -137,7 +142,31 @@ export function resolveTaskErrorGuidance(
     }
   }
 
-  if (code === 'DOWNLOAD_NETWORK_ERROR' || DOWNLOAD_NETWORK_RE.test(message)) {
+  // Older tasks only have the provider exception in the segment message.
+  const auth = codeLower === 'llm_auth' || code === 'LLM_AUTH_ERROR'
+  const quota = codeLower === 'llm_quota' || codeLower === 'llm_rate_limit' || code === 'LLM_QUOTA_EXCEEDED'
+  const network = codeLower === 'llm_network_error' || codeLower === 'llm_network'
+  const legacy = !auth && !quota && !network && code !== 'DOWNLOAD_NETWORK_ERROR'
+  const timeout = codeLower === 'llm_timeout' || (legacy && LLM_TIMEOUT_RE.test(message))
+  if (network || timeout || (legacy && LLM_NETWORK_RE.test(message))) {
+    const category = timeout ? 'llmTimeout' : 'llmNetwork'
+    return {
+      category,
+      title: tx(`task.error.${category}.title`),
+      summary: tx(`task.error.${category}.summary`),
+      steps: [
+        tx(`task.error.${category}.step1`),
+        tx('task.error.llmConnection.proxy'),
+        tx('task.error.llmConnection.test'),
+      ],
+      actions: [
+        { kind: 'settings', label: tx('task.error.llmAuth.action'), tab: 'llm' },
+        { kind: 'settings', label: tx('task.error.downloadNetwork.action'), tab: 'general', section: 'proxy' },
+      ],
+    }
+  }
+
+  if (code === 'DOWNLOAD_NETWORK_ERROR' || (legacy && DOWNLOAD_NETWORK_RE.test(message))) {
     return {
       category: 'downloadNetwork',
       title: tx('task.error.downloadNetwork.title'),
@@ -174,7 +203,7 @@ export function resolveTaskErrorGuidance(
     }
   }
 
-  if (codeLower === 'llm_auth' || code === 'LLM_AUTH_ERROR' || LLM_AUTH_RE.test(message)) {
+  if (auth || LLM_AUTH_RE.test(message)) {
     return {
       category: 'llmAuth',
       title: tx('task.error.llmAuth.title'),
@@ -190,12 +219,7 @@ export function resolveTaskErrorGuidance(
     }
   }
 
-  if (
-    codeLower === 'llm_quota' ||
-    codeLower === 'llm_rate_limit' ||
-    code === 'LLM_QUOTA_EXCEEDED' ||
-    LLM_QUOTA_RE.test(message)
-  ) {
+  if (quota || LLM_QUOTA_RE.test(message)) {
     return {
       category: 'llmQuota',
       title: tx('task.error.llmQuota.title'),

@@ -1,3 +1,4 @@
+import { taskErrorSummary } from '@/components/task-error-guidance'
 import { Surface } from '@/components/ui/surface'
 import { Progress } from '@/components/ui/progress'
 import { Input } from '@/components/ui/input'
@@ -63,8 +64,8 @@ const NodeCard = memo(function NodeCard({ data, selected }: NodeProps<FlowNode>)
       </div>
     </>}
     {data.virtual && !data.readOnly && <div className="nodrag flex justify-end border-t border-border px-4 py-2.5 text-xs"><Button variant="link" size="sm" disabled={data.disabled} onClick={data.open}>{tx("workflow.canvas.full.settings")}<ExternalLink className="size-3" /></Button></div>}
-    {data.status?.status !== 'completed' && data.status?.status !== 'awaiting_review' && data.status?.message && <p className="truncate px-4 pb-3 text-xs text-muted-foreground">{taskProgressMessage(data.status.message, tx)}</p>}
-    {data.status?.error && <p className="px-4 pb-3 text-xs text-status-danger-fg">{data.status.error.message}</p>}
+    {!data.status?.error && data.status?.status !== 'completed' && data.status?.status !== 'awaiting_review' && data.status?.message && <p className="truncate px-4 pb-3 text-xs text-muted-foreground">{taskProgressMessage(data.status.message, tx, data.label)}</p>}
+    {data.status?.error && <p className="px-4 pb-3 text-xs text-status-danger-fg">{taskErrorSummary(data.status.error, tx)}</p>}
     {data.status?.status === 'running' && data.status.progress != null && <Progress value={data.status.progress} label={data.label} />}
   </div>
 })

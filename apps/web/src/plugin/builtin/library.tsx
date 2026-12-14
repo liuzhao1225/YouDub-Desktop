@@ -198,7 +198,7 @@ export function TaskDetail({ params, request, navigate, useQuery, useSlot }: Rou
     <span className="flex size-9 shrink-0 items-center justify-center rounded-xl bg-accent">{step.status === 'completed' ? <Check className="size-4 text-status-success-fg" /> : step.status === 'running' ? <Loader2 className="size-4 animate-spin" /> : <FileText className="size-4 text-muted-foreground" />}</span>
     <div className="min-w-0 flex-1"><div className="flex items-center justify-between gap-2">{task.graphSnapshot ? <Link href={`/tasks/${task.id}/nodes/${step.id}`} className="text-sm font-medium text-link">{text(step.label, language)}</Link> : <span className="text-sm font-medium">{text(step.label, language)}</span>}<TaskState status={step.status} /></div>
       {step.progress != null && step.status === 'running' && <Progress label={`${text(step.label, language)} ${tx("library.progress")}`} value={step.progress} />}
-      {step.message && <p className="mt-1 break-words text-xs text-muted-foreground">{taskProgressMessage(step.message, tx)}</p>}{step.error && <p className="mt-1 text-xs text-status-danger-fg">{taskErrorSummary(step.error, tx)}</p>}
+      {!step.error && step.message && <p className="mt-1 break-words text-xs text-muted-foreground">{taskProgressMessage(step.message, tx, text(step.label, language))}</p>}{step.error && <p className="mt-1 text-xs text-status-danger-fg">{taskErrorSummary(step.error, tx)}</p>}
     </div>
   </li>)}</ol>
   return <Page>

@@ -91,3 +91,45 @@ describe('resolveTaskErrorGuidance', () => {
     expect(taskErrorSummary({ code: 'FAILED', message: 'Fifth node unavailable' }, tx)).toBe('Fifth node unavailable')
   })
 })
+
+describe('translation connection failures', () => {
+  it.each([
+    ['LLM_NETWORK_ERROR', 'connection refused', 'llmNetwork'],
+    ['llm_network', 'proxy error', 'llmNetwork'],
+    ['LLM_REQUEST_FAILED', 'RemoteProtocolError', 'llmNetwork'],
+    ['LLM_NETWORK_ERROR', 'Failed translating segment s1: timed out', 'llmNetwork'],
+    ['LLM_TIMEOUT', 'ConnectTimeout', 'llmTimeout'],
+    ['llm_timeout', 'timed out', 'llmTimeout'],
+    ['TRANSLATION_FAILED', 'Failed translating segment s1: connection reset', 'llmNetwork'],
+    ['TRANSLATION_FAILED', 'Failed translating segment s1: ConnectTimeout', 'llmNetwork'],
+    ['TRANSLATION_FAILED', 'Failed translating segment s1: ReadTimeout', 'llmTimeout'],
+    ['TRANSLATION_FAILED', 'Failed translating segment s1: timed out', 'llmTimeout'],
+    ['STAGE_FAILED', 'All connection attempts failed', 'llmNetwork'],
+    ['DOWNLOAD_NETWORK_ERROR', 'ProxyError: connection reset', 'downloadNetwork'],
+    ['LLM_QUOTA_EXCEEDED', 'Too many requests', 'llmQuota'],
+  ])('classifies %s with %s', (code, message, category) => {
+    expect(resolveTaskErrorGuidance({ code, message }, key => key)?.category).toBe(category)
+  })
+
+  it.each([
+    ['TRANSLATION_FAILED', 'All connection attempts failed', '无法连接翻译服务'],
+    ['LLM_TIMEOUT', 'ReadTimeout', '翻译服务响应超时'],
+  ])('links %s to model and proxy settings and keeps diagnostics collapsed', async (code, reason, title) => {
+    const openSettings = vi.fn()
+    const message = 'Failed translating segment segment-000001 after 3 attempts: ' + reason
+    render(
+      <SettingsActionContext.Provider value={openSettings}>
+        <LanguageProvider><TaskErrorAlert error={{ code, message }} /></LanguageProvider>
+      </SettingsActionContext.Provider>,
+    )
+    expect(screen.getByText(title)).toBeVisible()
+    expect(screen.queryByText(message)).not.toBeInTheDocument()
+    const user = userEvent.setup()
+    await user.click(screen.getByRole('button', { name: '打开模型设置' }))
+    expect(openSettings).toHaveBeenCalledWith('llm', undefined)
+    await user.click(screen.getByRole('button', { name: '检查代理设置' }))
+    expect(openSettings).toHaveBeenCalledWith('general', 'proxy')
+    await user.click(screen.getByRole('button', { name: '查看原始错误信息' }))
+    expect(screen.getByText(message)).toBeVisible()
+  })
+})

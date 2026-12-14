@@ -185,3 +185,17 @@ it('retains unrecognized subtitle blocks alongside formatted cues', async () => 
   expect(dialog).toHaveTextContent('损坏的时间轴')
   expect(dialog).toHaveTextContent('这段文字不能消失')
 })
+
+it('shows localized step results and hides stale progress and raw translation errors on failure', async () => {
+  const error = { code: 'TRANSLATION_FAILED', message: 'Failed translating segment s1: All connection attempts failed' }
+  mount(vi.fn(async () => ({
+    ...task, status: 'failed', error,
+    steps: [
+      { id: 'asr', label: '识别', status: 'completed', message: 'Approved' },
+      { id: 'translate', label: '大模型翻译', status: 'failed', message: 'Running translate...', error },
+    ],
+  })))
+  expect(await screen.findByText('已确认')).toBeVisible()
+  expect(screen.getAllByText('无法连接翻译服务')).toHaveLength(2)
+  expect(screen.queryByText(/Running translate|正在执行|All connection attempts failed/)).not.toBeInTheDocument()
+})
