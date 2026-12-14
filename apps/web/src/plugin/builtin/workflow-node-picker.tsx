@@ -24,6 +24,8 @@ export function WorkflowNodePicker<T extends NodePickerItem>({ type, items, anch
 }) {
   const tx = useText(), id = useId()
   const root = useRef<HTMLDivElement>(null)
+  const optionRefs = useRef<(HTMLLIElement | null)[]>([])
+  const scrollActive = useRef(false)
   const [query, setQuery] = useState(''), [active, setActive] = useState(0)
   const [size, setSize] = useState({ width: 0, height: 0 })
   const visible = useMemo(() => {
@@ -35,6 +37,11 @@ export function WorkflowNodePicker<T extends NodePickerItem>({ type, items, anch
     const element = root.current
     if (element) setSize({ width: element.offsetWidth, height: element.offsetHeight })
   }, [visible.length])
+  useEffect(() => {
+    if (!scrollActive.current) return
+    scrollActive.current = false
+    optionRefs.current[current]?.scrollIntoView?.({ block: 'nearest' })
+  }, [current])
   const close = useRef(onClose)
   useEffect(() => { close.current = onClose })
   useEffect(() => {
@@ -50,7 +57,10 @@ export function WorkflowNodePicker<T extends NodePickerItem>({ type, items, anch
       if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); onClose() }
       else if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
         event.preventDefault()
-        if (visible.length) setActive((current + (event.key === 'ArrowDown' ? 1 : visible.length - 1)) % visible.length)
+        if (visible.length) {
+          scrollActive.current = true
+          setActive((current + (event.key === 'ArrowDown' ? 1 : visible.length - 1)) % visible.length)
+        }
       } else if (event.key === 'Enter' && visible[current]) { event.preventDefault(); onPick(visible[current]) }
     }}>
     <div className="flex items-center gap-2 border-b border-border px-3 py-2">
@@ -63,7 +73,7 @@ export function WorkflowNodePicker<T extends NodePickerItem>({ type, items, anch
         onChange={(event) => { setQuery(event.target.value); setActive(0) }} />
     </div>
     {visible.length ? <ul id={listId} role="listbox" aria-label={title} className="max-h-64 overflow-auto px-1 pb-1">
-      {visible.map((item, index) => <li key={item.id} id={`${id}-${index}`} role="option" aria-selected={index === current}
+      {visible.map((item, index) => <li key={item.id} id={`${id}-${index}`} ref={(el) => { optionRefs.current[index] = el }} role="option" aria-selected={index === current}
         className={cn('workflow-node-picker-option', index === current && 'workflow-node-picker-option-active')}
         onMouseDown={(event) => event.preventDefault()} onMouseMove={() => { if (index !== current) setActive(index) }} onClick={() => onPick(item)}>
         <span className="flex min-w-0 items-baseline gap-2">

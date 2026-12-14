@@ -248,12 +248,19 @@ it('moves through recommendations with arrow keys and dismisses with Escape or a
   const { change } = renderPorts()
   const user = userEvent.setup()
   dragToPane({ nodeId: 't', handleId: 'transcript', handleType: 'source' })
-  const options = () => screen.getAllByRole('option').map((option) => option.getAttribute('aria-selected'))
+  const optionElements = () => screen.getAllByRole('option')
+  const scrolled: string[] = []
+  for (const el of optionElements()) {
+    el.scrollIntoView = vi.fn(() => { scrolled.push(el.textContent ?? '') })
+  }
+  const options = () => optionElements().map((option) => option.getAttribute('aria-selected'))
   expect(options()).toEqual(['true', 'false', 'false'])
   await user.keyboard('{ArrowUp}')
   expect(options()).toEqual(['false', 'false', 'true'])
+  expect(scrolled.at(-1)).toContain('字幕对齐')
   await user.keyboard('{ArrowDown}{ArrowDown}')
   expect(options()).toEqual(['false', 'true', 'false'])
+  expect(scrolled.at(-1)).toContain('DeepSeek')
   await user.keyboard('{Escape}')
   expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
   dragToPane({ nodeId: 't', handleId: 'transcript', handleType: 'source' })
