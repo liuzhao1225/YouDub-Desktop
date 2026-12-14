@@ -27,13 +27,17 @@ const flow = vi.hoisted(() => ({
   getNodesBounds: vi.fn(() => ({ x: -320, y: 0, width: 2000, height: 400 })),
   getViewport: vi.fn(() => ({ x: -500, y: 30, zoom: 0.75 })),
 }))
+const flowProps = vi.hoisted(() => ({ current: {} as Record<string, any> }))
 vi.mock('@xyflow/react', () => ({
-  Position: { Left: 'left', Right: 'right' }, Handle: () => null, Background: () => null,
+  Position: { Left: 'left', Right: 'right' }, Background: () => null,
+  Handle: ({ type, id, 'aria-label': label, 'data-port-type': portType }: { type: string; id: string; 'aria-label': string; 'data-port-type': string }) => <span data-testid={`handle:${type}:${id}`} aria-label={label} data-port-type={portType} />,
   Controls: ({ fitViewOptions }: { fitViewOptions: object }) => <button onClick={() => flow.fitView(fitViewOptions)}>适应画布</button>,
-  ReactFlow: ({ nodes, nodeTypes, onInit, children }: { nodes: { id: string; type: string; data: unknown; position: { x: number; y: number } }[]; nodeTypes: Record<string, React.ComponentType<Record<string, unknown>>>; onInit(value: unknown): void; children?: React.ReactNode }) => {
+  ReactFlow: (props: { nodes: { id: string; type: string; data: unknown; position: { x: number; y: number } }[]; nodeTypes: Record<string, React.ComponentType<Record<string, unknown>>>; onInit(value: unknown): void; children?: React.ReactNode }) => {
+    const { nodes, nodeTypes, onInit, children } = props
+    flowProps.current = props
     const initialize = useRef(onInit)
     useEffect(() => { initialize.current(flow) }, [])
-    return <div>{nodes.map((node) => { const Node = nodeTypes[node.type]; return <div key={node.id} data-testid={node.id} data-position={JSON.stringify(node.position)}><Node data={node.data} /></div> })}{children}</div>
+    return <div className="react-flow__pane" data-testid="pane">{nodes.map((node) => { const Node = nodeTypes[node.type]; return <div key={node.id} className="react-flow__node" data-testid={node.id} data-position={JSON.stringify(node.position)}><Node data={node.data} /></div> })}{children}</div>
   },
 }))
 const type: NodeTypeDefinition = { type: 'test.node', version: '1', providerId: 'test', operation: 'test', label: '测试节点', category: 'test', provider: { id: 'test', operations: [] }, inputs: [], outputs: [], configSchema: { type: 'object', properties: { language: { type: 'string', title: '语言', enum: ['zh', 'en'] } } }, defaults: { language: 'zh' }, ui: { quickFields: ['language'] } }
@@ -158,4 +162,133 @@ it('keeps saved task labels and unique output ports when a node plugin is unavai
   expect(screen.getAllByText('translation')).toHaveLength(1)
   expect(screen.queryByText('正在翻译')).not.toBeInTheDocument()
   expect(screen.getByText('等待服务响应')).toBeInTheDocument()
+})
+
+function portNode(type: string, providerId: string, label: string, providerLabel: string, inputs: NodeTypeDefinition['inputs'], outputs: NodeTypeDefinition['outputs']): NodeTypeDefinition {
+  return { type, version: '1', providerId, operation: type, label, category: 'test', provider: { id: providerId, label: providerLabel, operations: [] }, inputs, outputs, configSchema: {}, defaults: {} }
+}
+const transcribe = portNode('speech.transcribe', 'whisper', '语音识别', 'Whisper', [{ id: 'audio', label: '音频', kind: 'artifact', acceptedSchemaIds: ['audio/wav/v1'], required: true }], [{ name: 'transcript', label: '转写', kind: 'json', schemaId: 'youdub.transcript/v1', required: true }])
+const translateA = portNode('text.translate', 'openai', '文本翻译', 'OpenAI', [{ id: 'transcript', label: '原文', kind: 'json', acceptedSchemaIds: ['youdub.transcript/v1'], required: true }], [{ name: 'translation', label: '译文', kind: 'json', schemaId: 'youdub.translation/v1', required: true }])
+const translateB = { ...translateA, providerId: 'deepseek', provider: { id: 'deepseek', label: 'DeepSeek', operations: [] } }
+const translateLegacy = { ...translateA, providerId: 'legacy', provider: { id: 'legacy', label: '旧翻译', operations: [], legacy: true } }
+const align = portNode('subtitles.align', 'align', '字幕对齐', 'Align', [{ id: 'transcript', label: '文稿', kind: 'json', acceptedSchemaIds: ['youdub.transcript/v1'], required: true }], [{ name: 'subtitles', label: '字幕', kind: 'artifact', schemaId: 'application/x-subrip/v1', required: true }])
+const separate = portNode('audio.separate', 'demucs', '人声分离', 'Demucs', [{ id: 'video', label: '视频', kind: 'artifact', acceptedSchemaIds: ['file/v1', 'video/mp4/v1'], required: true }], [{ name: 'vocals', label: '人声', kind: 'artifact', schemaId: 'audio/wav/v1', required: true }])
+const portTypes = [transcribe, translateA, translateB, translateLegacy, align, separate]
+function portGraph(): WorkflowDocument {
+  return {
+    format: 'youdub.workflow', formatVersion: 1, id: 'ports', title: 'Ports',
+    inputs: [{ id: 'video', label: '视频', kind: 'artifact', schemaId: 'file/v1', required: true, acceptedMimeTypes: ['video/*'] }],
+    outputs: [{ id: 'srt', label: '字幕文件', kind: 'artifact', schemaId: 'application/x-subrip/v1', required: true, source: { nodeId: 's', portId: 'subtitles' } }],
+    nodes: [
+      { id: 't', type: transcribe.type, typeVersion: '1', provider: { id: 'whisper' }, config: {}, autoContinue: true },
+      { id: 's', type: align.type, typeVersion: '1', provider: { id: 'align' }, config: {}, autoContinue: true },
+    ],
+    edges: [{ id: 'ts', source: { nodeId: 't', portId: 'transcript' }, target: { nodeId: 's', portId: 'transcript' } }],
+    presentation: { positions: {}, viewport: { x: 0, y: 0, zoom: 1 } },
+  }
+}
+function renderPorts(document = portGraph(), props: { readOnly?: boolean } = {}) {
+  const change = vi.fn(), select = vi.fn()
+  render(<LanguageProvider><WorkflowCanvas document={document} types={portTypes} onChange={change} onSelect={select} onOpen={() => {}} {...props} /></LanguageProvider>)
+  return { change, select }
+}
+function dragToPane(origin: { nodeId: string; handleId: string; handleType: 'source' | 'target' }, target: Element = screen.getByTestId('pane')) {
+  act(() => flowProps.current.onConnectStart(new MouseEvent('mousedown'), origin))
+  const release = new MouseEvent('mouseup', { clientX: 300, clientY: 200 })
+  Object.defineProperty(release, 'target', { value: target })
+  act(() => flowProps.current.onConnectEnd(release, { isValid: null, toNode: null }))
+}
+
+it('colors handles and edges by the data type of their port', () => {
+  renderPorts()
+  expect(screen.getByTestId('handle:source:transcript')).toHaveAttribute('data-port-type', 'transcript')
+  expect(screen.getByTestId('handle:target:audio')).toHaveAttribute('data-port-type', 'audio')
+  expect(screen.getByTestId('handle:source:subtitles')).toHaveAttribute('data-port-type', 'subtitles')
+  expect(screen.getByTestId('handle:source:video')).toHaveAttribute('data-port-type', 'video')
+  expect(screen.getByTestId('handle:target:srt')).toHaveAttribute('data-port-type', 'subtitles')
+  expect(screen.getByTestId('handle:source:transcript')).toHaveAttribute('aria-label', '语音识别 转写')
+  expect(screen.getByTestId('t')).toHaveTextContent('音频 *')
+  expect(flowProps.current.edges.map((edge: { id: string; style: Record<string, string> }) => [edge.id, edge.style['--xy-edge-stroke']])).toEqual([
+    ['ts', 'var(--workflow-port-transcript)'], ['output:srt', 'var(--workflow-port-subtitles)'],
+  ])
+})
+
+it('opens compatible nodes for a wire released on the canvas, filters them and connects the chosen node', async () => {
+  const { change, select } = renderPorts()
+  dragToPane({ nodeId: 't', handleId: 'transcript', handleType: 'source' })
+  const dialog = screen.getByRole('dialog', { name: '推荐节点' })
+  expect(dialog).toHaveTextContent('转写文稿')
+  expect(screen.getByRole('combobox', { name: '搜索节点' })).toHaveFocus()
+  expect(screen.getAllByRole('option').map((option) => option.textContent)).toEqual(['文本翻译OpenAI连接到 原文', '文本翻译DeepSeek连接到 原文', '字幕对齐连接到 文稿'])
+  const user = userEvent.setup()
+  await user.keyboard('deepseek')
+  expect(screen.getAllByRole('option')).toHaveLength(1)
+  await user.keyboard('{Enter}')
+  const next = change.mock.calls[0][0] as WorkflowDocument
+  const added = next.nodes.at(-1)!
+  expect(added).toMatchObject({ type: 'text.translate', provider: { id: 'deepseek' } })
+  expect(next.presentation.positions[added.id]).toEqual({ x: 1200, y: -300 })
+  expect(next.edges.at(-1)).toMatchObject({ source: { nodeId: 't', portId: 'transcript' }, target: { nodeId: added.id, portId: 'transcript' } })
+  expect(Object.keys(next.edges.at(-1)!.source)).toEqual(['nodeId', 'portId'])
+  expect(select).toHaveBeenCalledWith(added.id)
+  expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+})
+
+it('connects a new upstream node when the wire starts from an input', async () => {
+  const { change } = renderPorts()
+  dragToPane({ nodeId: 't', handleId: 'audio', handleType: 'target' })
+  expect(screen.getByRole('dialog', { name: '推荐节点' })).toHaveTextContent('音频')
+  await userEvent.setup().click(screen.getByRole('option', { name: /人声分离/ }))
+  const next = change.mock.calls[0][0] as WorkflowDocument
+  const added = next.nodes.at(-1)!
+  expect(next.edges.at(-1)).toMatchObject({ source: { nodeId: added.id, portId: 'vocals' }, target: { nodeId: 't', portId: 'audio' } })
+})
+
+it('moves through recommendations with arrow keys and dismisses with Escape or an outside click', async () => {
+  const { change } = renderPorts()
+  const user = userEvent.setup()
+  dragToPane({ nodeId: 't', handleId: 'transcript', handleType: 'source' })
+  const options = () => screen.getAllByRole('option').map((option) => option.getAttribute('aria-selected'))
+  expect(options()).toEqual(['true', 'false', 'false'])
+  await user.keyboard('{ArrowUp}')
+  expect(options()).toEqual(['false', 'false', 'true'])
+  await user.keyboard('{ArrowDown}{ArrowDown}')
+  expect(options()).toEqual(['false', 'true', 'false'])
+  await user.keyboard('{Escape}')
+  expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+  dragToPane({ nodeId: 't', handleId: 'transcript', handleType: 'source' })
+  await user.click(screen.getByTestId('pane'))
+  expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+  dragToPane({ nodeId: 't', handleId: 'transcript', handleType: 'source' })
+  act(() => flowProps.current.onMoveStart())
+  expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+  expect(change).not.toHaveBeenCalled()
+})
+
+it('shows empty states for ports without compatible nodes and for unmatched searches', async () => {
+  renderPorts()
+  dragToPane({ nodeId: 's', handleId: 'subtitles', handleType: 'source' })
+  expect(screen.getByRole('dialog', { name: '推荐节点' })).toHaveTextContent('字幕')
+  expect(screen.getByRole('status')).toHaveTextContent('没有可连接此端口的节点')
+  await userEvent.setup().keyboard('{Escape}')
+  dragToPane({ nodeId: 't', handleId: 'transcript', handleType: 'source' })
+  await userEvent.setup().keyboard('nothing')
+  expect(screen.getByRole('status')).toHaveTextContent('没有匹配的节点')
+})
+
+it('does not open the picker after a completed connection, a release on a node, or in read-only canvases', () => {
+  const { change } = renderPorts()
+  act(() => flowProps.current.onConnectStart(new MouseEvent('mousedown'), { nodeId: 't', handleId: 'transcript', handleType: 'source' }))
+  act(() => flowProps.current.onConnect({ source: 't', sourceHandle: 'transcript', target: 's', targetHandle: 'transcript' }))
+  const release = new MouseEvent('mouseup')
+  Object.defineProperty(release, 'target', { value: screen.getByTestId('pane') })
+  act(() => flowProps.current.onConnectEnd(release, { isValid: true }))
+  expect(change).toHaveBeenCalledOnce()
+  expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+  dragToPane({ nodeId: 't', handleId: 'transcript', handleType: 'source' }, screen.getByTestId('s'))
+  expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+  cleanup()
+  renderPorts(portGraph(), { readOnly: true })
+  expect(flowProps.current.onConnectStart).toBeUndefined()
+  expect(flowProps.current.onConnectEnd).toBeUndefined()
 })

@@ -76,6 +76,21 @@ export function canConnect(document: WorkflowDocument, types: NodeTypeDefinition
   }
   return !visit(target.nodeId)
 }
+export type PortOrigin = Endpoint & { handleType: 'source' | 'target' }
+export type NodeRecommendation = { definition: NodeTypeDefinition; portId: string }
+const CANDIDATE_ID = '\0candidate'
+/** Node types that can attach to a dragged port. Each candidate is probed as a
+ * hypothetical new node with `canConnect`, so the picker follows the same
+ * rules as manual connections. */
+export function recommendNodes(document: WorkflowDocument, types: NodeTypeDefinition[], origin: PortOrigin): NodeRecommendation[] {
+  return types.filter((definition) => !definition.provider.legacy).flatMap((definition) => {
+    const probe = { ...document, nodes: [...document.nodes, { id: CANDIDATE_ID, type: definition.type, typeVersion: definition.version, provider: { id: definition.providerId }, config: {}, autoContinue: true }] }
+    const portIds = origin.handleType === 'source' ? definition.inputs.map((port) => port.id) : definition.outputs.map((port) => port.name)
+    return portIds.filter((portId) => origin.handleType === 'source'
+      ? canConnect(probe, types, origin, { nodeId: CANDIDATE_ID, portId })
+      : canConnect(probe, types, { nodeId: CANDIDATE_ID, portId }, origin)).map((portId) => ({ definition, portId }))
+  })
+}
 export function connect(document: WorkflowDocument, source: Endpoint, target: Endpoint): WorkflowDocument {
   if (target.nodeId === OUTPUTS_ID) return { ...document, outputs: document.outputs.map((port) => port.id === target.portId ? { ...port, source } : port) }
   return { ...document, edges: [...document.edges.filter((edge) => endpointKey(edge.target) !== endpointKey(target)), { id: crypto.randomUUID(), source, target }] }

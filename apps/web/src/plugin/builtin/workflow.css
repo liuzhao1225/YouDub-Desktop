@@ -9,7 +9,36 @@
   --xy-controls-button-border-color: var(--border);
   --workflow-node-width: 17rem;
   --workflow-panel-width: 21rem;
+  /* Port and edge colors by data type. Labels always accompany the color. */
+  --workflow-port-video: #6366f1;
+  --workflow-port-audio: #059669;
+  --workflow-port-references: #65a30d;
+  --workflow-port-transcript: #7c3aed;
+  --workflow-port-translation: #d97706;
+  --workflow-port-subtitles: #db2777;
+  --workflow-port-image: #0284c7;
+  --workflow-port-mediaInfo: #64748b;
+  --workflow-port-file: var(--subtle-foreground);
 }
+:is(.dark, [data-ds-dark-theme]) .workflow-canvas {
+  --workflow-port-video: #818cf8;
+  --workflow-port-audio: #34d399;
+  --workflow-port-references: #a3e635;
+  --workflow-port-transcript: #a78bfa;
+  --workflow-port-translation: #fbbf24;
+  --workflow-port-subtitles: #f472b6;
+  --workflow-port-image: #38bdf8;
+  --workflow-port-mediaInfo: #94a3b8;
+}
+.workflow-canvas [data-port-type="video"] { --workflow-port-color: var(--workflow-port-video); }
+.workflow-canvas [data-port-type="audio"] { --workflow-port-color: var(--workflow-port-audio); }
+.workflow-canvas [data-port-type="references"] { --workflow-port-color: var(--workflow-port-references); }
+.workflow-canvas [data-port-type="transcript"] { --workflow-port-color: var(--workflow-port-transcript); }
+.workflow-canvas [data-port-type="translation"] { --workflow-port-color: var(--workflow-port-translation); }
+.workflow-canvas [data-port-type="subtitles"] { --workflow-port-color: var(--workflow-port-subtitles); }
+.workflow-canvas [data-port-type="image"] { --workflow-port-color: var(--workflow-port-image); }
+.workflow-canvas [data-port-type="mediaInfo"] { --workflow-port-color: var(--workflow-port-mediaInfo); }
+.workflow-canvas [data-port-type="file"] { --workflow-port-color: var(--workflow-port-file); }
 .workflow-node {
   width: var(--workflow-node-width);
   border: 1px solid var(--border);
@@ -21,10 +50,16 @@
 .workflow-node-selected { border-color: var(--ring); box-shadow: 0 0 0 2px color-mix(in srgb, var(--ring) 25%, transparent); }
 .workflow-node-review { border-color: var(--status-warning); box-shadow: 0 0 0 2px color-mix(in srgb, var(--status-warning) 35%, transparent), var(--shadow-card); }
 .workflow-node-missing { border-color: var(--status-danger); }
-.workflow-node .react-flow__handle { width: 10px; height: 10px; border: 2px solid var(--card); background: var(--subtle-foreground); }
+.workflow-node .react-flow__handle { width: 10px; height: 10px; border: 2px solid var(--card); background: var(--workflow-port-color, var(--subtle-foreground)); }
 .workflow-node .react-flow__handle.connectingto { background: var(--ring); }
 .workflow-node-drag { cursor: grab; }
 .workflow-canvas .react-flow__edge-path { stroke-width: 1.5; }
+.workflow-port-dot { display: inline-block; flex: none; width: .5rem; height: .5rem; border-radius: 999px; background: var(--workflow-port-color, var(--subtle-foreground)); }
+.workflow-port-badge { display: inline-flex; flex: none; align-items: center; gap: .375rem; padding: .125rem .5rem; border-radius: 999px; font-size: 11px; color: var(--foreground); background: color-mix(in srgb, var(--workflow-port-color, var(--subtle-foreground)) 14%, transparent); }
+.workflow-node-picker { position: absolute; z-index: 10; display: flex; flex-direction: column; width: min(18rem, calc(100% - 1rem)); max-height: calc(100% - 1rem); border: 1px solid var(--border); border-radius: var(--radius); background: var(--popover); color: var(--popover-foreground); box-shadow: var(--shadow-float); }
+.workflow-node-picker > ul { min-height: 0; }
+.workflow-node-picker-option { display: grid; gap: .125rem; padding: .375rem .5rem; border-radius: calc(var(--radius) - 2px); cursor: pointer; }
+.workflow-node-picker-option-active { background: var(--accent); color: var(--accent-foreground); }
 .workflow-canvas .react-flow__controls { border: 1px solid var(--border); border-radius: .75rem; overflow: hidden; box-shadow: var(--shadow-card); }
 .workflow-canvas .react-flow__attribution { background: var(--card); color: var(--muted-foreground); }
 .workflow-editor-layout { display: grid; grid-template-columns: minmax(0, 1fr); position: relative; min-height: 0; }

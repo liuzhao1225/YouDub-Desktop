@@ -4,26 +4,29 @@ import { Progress } from '@/components/ui/progress'
 import { Input } from '@/components/ui/input'
 import { NativeSelect, Choice } from '@/components/ui/native-select'
 import { Button } from '@/components/ui/button'
-import { memo, useEffect, useMemo, useRef, useState, type RefObject } from 'react'
-import { Background, Controls, Handle, Position, ReactFlow, type Connection, type Node, type NodeProps, type ReactFlowInstance } from '@xyflow/react'
+import { memo, useEffect, useMemo, useRef, useState, type CSSProperties, type RefObject } from 'react'
+import { Background, Controls, Handle, Position, ReactFlow, type Connection, type Node, type NodeProps, type OnConnectEnd, type OnConnectStart, type ReactFlowInstance } from '@xyflow/react'
 import { ExternalLink, FileInput, FileOutput, Workflow, X } from '@/lib/icons'
-import { text, type GraphNode, type NodeTypeDefinition, type TaskStep, type WorkflowDocument } from '../sdk'
+import { text, type Endpoint, type GraphNode, type NodeTypeDefinition, type TaskStep, type WorkflowDocument } from '../sdk'
 import { useI18n, useText } from '@/lib/i18n'
 import { cn } from '@/lib/utils'
 import { TaskState, taskProgressMessage } from './task-status'
 import { fieldOptions, fieldType, fieldValue, nodeModel } from '@/runtime/schema-fields'
-import { canConnect, connect, INPUTS_ID, nodeDefinition, OUTPUTS_ID, removeNodes, workflowPortLabel } from './workflow-utils'
+import { canConnect, connect, INPUTS_ID, nodeDefinition, OUTPUTS_ID, recommendNodes, removeNodes, workflowPortLabel, type NodeRecommendation, type PortOrigin } from './workflow-utils'
+import { portColor, portType, portTypeLabels, type PortType } from './workflow-port-colors'
+import { WorkflowNodePicker, type NodePickerItem } from './workflow-node-picker'
 import '@xyflow/react/dist/style.css'
 import './workflow.css'
 
 type CardData = {
   label: string; node?: GraphNode; definition?: NodeTypeDefinition; status?: TaskStep
-  inputs: { id: string; label: string; required: boolean; connected: boolean }[]
-  outputs: { id: string; label: string }[]
+  inputs: { id: string; label: string; type: PortType; required: boolean; connected: boolean }[]
+  outputs: { id: string; label: string; type: PortType }[]
   readOnly: boolean; disabled: boolean; missing: boolean; virtual?: 'input' | 'output'
   change?(node: GraphNode): void; open?(): void
 }
 type FlowNode = Node<CardData, 'workflow'>
+type PickerItem = NodePickerItem & { recommendation: NodeRecommendation }
 const NODE_COLUMN_SPACING = 320
 
 const NodeCard = memo(function NodeCard({ data, selected }: NodeProps<FlowNode>) {
@@ -38,11 +41,11 @@ const NodeCard = memo(function NodeCard({ data, selected }: NodeProps<FlowNode>)
     {data.missing && <p className="px-4 pt-3 text-xs text-status-danger-fg">{tx("workflow.canvas.missing.node.plugin")}</p>}
     <div className="grid grid-cols-2 gap-x-3 py-3 text-[11px]">
       <div className="space-y-2">{data.inputs.map((port) => <div className="relative min-h-5 pr-1 pl-4" key={port.id}>
-        <Handle type="target" position={Position.Left} id={port.id} isConnectable={!data.readOnly && !data.disabled} aria-label={`${data.label} ${port.label}`} />
+        <Handle type="target" position={Position.Left} id={port.id} data-port-type={port.type} isConnectable={!data.readOnly && !data.disabled} aria-label={`${data.label} ${port.label}`} />
         <span className={cn(port.required && !port.connected && !data.readOnly && 'text-status-warning-fg')}>{port.label}{port.required ? ' *' : ''}</span>
       </div>)}</div>
       <div className="space-y-2">{data.outputs.map((port) => <div className="relative min-h-5 pr-4 pl-1 text-right" key={port.id}>
-        <span>{port.label}</span><Handle type="source" position={Position.Right} id={port.id} isConnectable={!data.readOnly && !data.disabled} aria-label={`${data.label} ${port.label}`} />
+        <span>{port.label}</span><Handle type="source" position={Position.Right} id={port.id} data-port-type={port.type} isConnectable={!data.readOnly && !data.disabled} aria-label={`${data.label} ${port.label}`} />
       </div>)}</div>
     </div>
     {node && <>
@@ -85,6 +88,11 @@ export function WorkflowCanvas({ document, types, readOnly = false, disabled = f
   // Controlled nodes must retain React Flow's measurements. Rebuilding their
   // data after an edit without these values resets visibility and port bounds.
   const [measurements, setMeasurements] = useState<Record<string, { width: number; height: number }>>({})
+  const editable = !readOnly && !disabled
+  // A drag that ends without `onConnect` keeps its origin for the node picker.
+  const pendingConnection = useRef<PortOrigin | null>(null)
+  const [connecting, setConnecting] = useState<PortType>()
+  const [picker, setPicker] = useState<{ origin: PortOrigin; type: PortType; anchor: { x: number; y: number }; bounds: { width: number; height: number }; position: { x: number; y: number } }>()
   const nodes: FlowNode[] = useMemo(() => {
     const stepsById = new Map<string, TaskStep>()
     for (const step of steps) if (!stepsById.has(step.id)) stepsById.set(step.id, step)
@@ -104,8 +112,8 @@ export function WorkflowCanvas({ document, types, readOnly = false, disabled = f
         data: {
           label: node.label || text(definition?.label, language) || text(status?.label, language) || node.type, node, definition,
           status, readOnly, disabled, missing: !definition,
-          inputs: definition?.inputs.map((port) => ({ id: port.id, label: text(port.label, language), required: port.required, connected: connectedTargetPorts.has(`${node.id}\0${port.id}`) })) ?? (incomingByNode.get(node.id) ?? []).map((edge) => ({ id: edge.target.portId, label: edge.target.portId, required: false, connected: true })),
-          outputs: definition?.outputs.map((port) => ({ id: port.name, label: text(port.label, language) || port.name })) ?? [...new Set((outgoingByNode.get(node.id) ?? []).map((edge) => edge.source.portId))].map((id) => ({ id, label: id })),
+          inputs: definition?.inputs.map((port) => ({ id: port.id, label: text(port.label, language), type: portType(port), required: port.required, connected: connectedTargetPorts.has(`${node.id}\0${port.id}`) })) ?? (incomingByNode.get(node.id) ?? []).map((edge) => ({ id: edge.target.portId, label: edge.target.portId, type: 'file' as const, required: false, connected: true })),
+          outputs: definition?.outputs.map((port) => ({ id: port.name, label: text(port.label, language) || port.name, type: portType(port) })) ?? [...new Set((outgoingByNode.get(node.id) ?? []).map((edge) => edge.source.portId))].map((id) => ({ id, label: id, type: 'file' as const })),
           change: (next: GraphNode) => onChange?.({ ...document, nodes: document.nodes.map((item) => item.id === next.id ? next : item) }),
           open: () => onOpen(node.id),
         },
@@ -117,8 +125,8 @@ export function WorkflowCanvas({ document, types, readOnly = false, disabled = f
     const inputPosition = { x: xs.length ? Math.min(...xs) - NODE_COLUMN_SPACING : 0, y: centerY }
     const outputPosition = { x: xs.length ? Math.max(...xs) + NODE_COLUMN_SPACING : NODE_COLUMN_SPACING, y: centerY }
     const virtual: FlowNode[] = []
-    if (document.inputs.length) virtual.push({ id: INPUTS_ID, selected: selected === INPUTS_ID, type: 'workflow', dragHandle: '.workflow-node-drag', position: viewPositions[INPUTS_ID] ?? document.presentation.positions[INPUTS_ID] ?? inputPosition, data: { label: tx("workflow.canvas.inputs"), inputs: [], outputs: document.inputs.map((input) => ({ id: input.id, label: workflowPortLabel(document, input, tx) })), readOnly, disabled, missing: false, virtual: 'input', open: () => onOpen(INPUTS_ID) } })
-    if (document.outputs.length) virtual.push({ id: OUTPUTS_ID, selected: selected === OUTPUTS_ID, type: 'workflow', dragHandle: '.workflow-node-drag', position: viewPositions[OUTPUTS_ID] ?? document.presentation.positions[OUTPUTS_ID] ?? outputPosition, data: { label: tx("workflow.canvas.outputs"), outputs: [], inputs: document.outputs.map((output) => ({ id: output.id, label: workflowPortLabel(document, output, tx), required: output.required, connected: true })), readOnly, disabled, missing: false, virtual: 'output', open: () => onOpen(OUTPUTS_ID) } })
+    if (document.inputs.length) virtual.push({ id: INPUTS_ID, selected: selected === INPUTS_ID, type: 'workflow', dragHandle: '.workflow-node-drag', position: viewPositions[INPUTS_ID] ?? document.presentation.positions[INPUTS_ID] ?? inputPosition, data: { label: tx("workflow.canvas.inputs"), inputs: [], outputs: document.inputs.map((input) => ({ id: input.id, label: workflowPortLabel(document, input, tx), type: portType(input) })), readOnly, disabled, missing: false, virtual: 'input', open: () => onOpen(INPUTS_ID) } })
+    if (document.outputs.length) virtual.push({ id: OUTPUTS_ID, selected: selected === OUTPUTS_ID, type: 'workflow', dragHandle: '.workflow-node-drag', position: viewPositions[OUTPUTS_ID] ?? document.presentation.positions[OUTPUTS_ID] ?? outputPosition, data: { label: tx("workflow.canvas.outputs"), outputs: [], inputs: document.outputs.map((output) => ({ id: output.id, label: workflowPortLabel(document, output, tx), type: portType(output), required: output.required, connected: true })), readOnly, disabled, missing: false, virtual: 'output', open: () => onOpen(OUTPUTS_ID) } })
     return [...virtual, ...execution].map((node) => ({ ...node, measured: measurements[node.id] }))
   }, [document, types, language, readOnly, disabled, steps, selected, viewPositions, measurements, onChange, onOpen, tx])
   useEffect(() => {
@@ -134,10 +142,62 @@ export function WorkflowCanvas({ document, types, readOnly = false, disabled = f
     }
     return () => { addNodeRef.current = null }
   }, [addNodeRef, flow, readOnly, disabled, document, nodes, onChange, onSelect])
-  const edges = useMemo(() => [
-    ...document.edges.map((edge) => ({ id: edge.id, source: edge.source.nodeId, sourceHandle: edge.source.portId, target: edge.target.nodeId, targetHandle: edge.target.portId, selected: selectedEdge === edge.id })),
-    ...document.outputs.map((port) => ({ id: `output:${port.id}`, source: port.source.nodeId, sourceHandle: port.source.portId, target: OUTPUTS_ID, targetHandle: port.id, selected: selectedEdge === `output:${port.id}` })),
-  ], [document.edges, document.outputs, selectedEdge])
+  const portTypes = useMemo(() => new Map(nodes.flatMap((node) => [
+    ...node.data.inputs.map((port) => [`${node.id}\0target\0${port.id}`, port.type] as const),
+    ...node.data.outputs.map((port) => [`${node.id}\0source\0${port.id}`, port.type] as const),
+  ])), [nodes])
+  const typeOf = ({ nodeId, portId, handleType }: PortOrigin) => portTypes.get(`${nodeId}\0${handleType}\0${portId}`) ?? 'file'
+  const edges = useMemo(() => {
+    // Edges take the color of the data they carry; selection keeps React Flow's selected stroke.
+    const style = ({ nodeId, portId }: Endpoint) => ({ '--xy-edge-stroke': portColor(portTypes.get(`${nodeId}\0source\0${portId}`) ?? 'file') }) as CSSProperties
+    return [
+      ...document.edges.map((edge) => ({ id: edge.id, source: edge.source.nodeId, sourceHandle: edge.source.portId, target: edge.target.nodeId, targetHandle: edge.target.portId, selected: selectedEdge === edge.id, style: style(edge.source) })),
+      ...document.outputs.map((port) => ({ id: `output:${port.id}`, source: port.source.nodeId, sourceHandle: port.source.portId, target: OUTPUTS_ID, targetHandle: port.id, selected: selectedEdge === `output:${port.id}`, style: style(port.source) })),
+    ]
+  }, [document.edges, document.outputs, selectedEdge, portTypes])
+  const pickerItems = useMemo((): PickerItem[] => {
+    if (!picker) return []
+    const providers = new Map<string, Set<string>>()
+    for (const type of types) if (!type.provider.legacy) providers.set(type.type, (providers.get(type.type) ?? new Set()).add(type.providerId))
+    return recommendNodes(document, types, picker.origin).map((recommendation) => {
+      const { definition, portId } = recommendation
+      const port = picker.origin.handleType === 'source' ? definition.inputs.find((item) => item.id === portId)! : definition.outputs.find((item) => item.name === portId)!
+      const title = text(definition.label, language) || definition.type, type = portType(port)
+      const provider = (providers.get(definition.type)?.size ?? 0) > 1 ? text(definition.provider.label, language) || definition.providerId : undefined
+      const label = text(port.label, language) || portId
+      return { id: `${definition.providerId}\0${definition.type}\0${definition.version}\0${portId}`, title, provider, port: { label, type }, recommendation,
+        keywords: [title, provider, label, definition.type, definition.category, tx(portTypeLabels[type])].join(' ').toLowerCase() }
+    })
+  }, [picker, document, types, language, tx])
+  function pick({ recommendation: { definition, portId } }: PickerItem) {
+    if (!picker) return
+    const { origin, position: drop } = picker
+    const node = createNode(definition), size = nodes.find((item) => item.measured)?.measured
+    // The matched port faces the drop point: inputs on the left edge, outputs on the right.
+    const position = { x: origin.handleType === 'source' ? drop.x : drop.x - (size?.width ?? 0), y: drop.y - (size?.height ?? 0) / 2 }
+    const added = { ...document, nodes: [...document.nodes, node], presentation: { ...document.presentation, positions: { ...document.presentation.positions, [node.id]: position } } }
+    const dragged = { nodeId: origin.nodeId, portId: origin.portId }, matched = { nodeId: node.id, portId }
+    onChange?.(origin.handleType === 'source' ? connect(added, dragged, matched) : connect(added, matched, dragged))
+    onSelect?.(node.id)
+    setPicker(undefined)
+  }
+  const connectStart: OnConnectStart = (_, { nodeId, handleId, handleType }) => {
+    setPicker(undefined)
+    pendingConnection.current = nodeId && handleId && handleType ? { nodeId, portId: handleId, handleType } : null
+    setConnecting(pendingConnection.current ? typeOf(pendingConnection.current) : undefined)
+  }
+  const connectEnd: OnConnectEnd = (event) => {
+    const origin = pendingConnection.current
+    pendingConnection.current = null
+    setConnecting(undefined)
+    if (!origin || !flow || !container.current) return
+    const point = 'changedTouches' in event ? event.changedTouches[0] : event
+    const element = 'changedTouches' in event ? window.document.elementFromPoint(point.clientX, point.clientY) : event.target
+    // Only a release on empty canvas offers new nodes.
+    if (!(element instanceof Element) || !element.closest('.react-flow__pane') || element.closest('.react-flow__node')) return
+    const bounds = container.current.getBoundingClientRect()
+    setPicker({ origin, type: typeOf(origin), anchor: { x: point.clientX - bounds.left, y: point.clientY - bounds.top }, bounds: { width: bounds.width, height: bounds.height }, position: flow.screenToFlowPosition({ x: point.clientX, y: point.clientY }) })
+  }
   function valid(connection: Connection | { source: string; target: string; sourceHandle?: string | null; targetHandle?: string | null }) {
     return !readOnly && !disabled && !!connection.sourceHandle && !!connection.targetHandle && canConnect(document, types, { nodeId: connection.source, portId: connection.sourceHandle }, { nodeId: connection.target, portId: connection.targetHandle })
   }
@@ -165,7 +225,9 @@ export function WorkflowCanvas({ document, types, readOnly = false, disabled = f
       nodesDraggable={!disabled} nodesConnectable={!readOnly && !disabled} edgesReconnectable={false} deleteKeyCode={readOnly || disabled ? null : ['Backspace', 'Delete']} panOnScroll panOnDrag zoomOnDoubleClick={false}
       onNodeClick={(_, node) => { onSelect?.(node.id); setSelectedEdge(undefined) }} onPaneClick={() => { onSelect?.(); setSelectedEdge(undefined) }} onNodeDoubleClick={(_, node) => { if (!readOnly || !node.id.startsWith('$')) onOpen(node.id) }}
       onEdgeClick={(_, edge) => { setSelectedEdge(edge.id); onSelect?.() }} isValidConnection={valid}
-      onConnect={(connection) => { if (valid(connection)) onChange?.(connect(document, { nodeId: connection.source, portId: connection.sourceHandle! }, { nodeId: connection.target, portId: connection.targetHandle! })) }}
+      onConnectStart={editable ? connectStart : undefined} onConnectEnd={editable ? connectEnd : undefined} connectionLineStyle={connecting ? { stroke: portColor(connecting) } : undefined}
+      onMoveStart={() => setPicker(undefined)}
+      onConnect={(connection) => { pendingConnection.current = null; if (valid(connection)) onChange?.(connect(document, { nodeId: connection.source, portId: connection.sourceHandle! }, { nodeId: connection.target, portId: connection.targetHandle! })) }}
       onNodeDragStart={() => { if (!readOnly && !disabled) onCheckpoint?.() }}
       onNodesChange={(changes) => {
         const dimensions = changes.flatMap((change) => change.type === 'dimensions' && change.dimensions ? [[change.id, change.dimensions] as const] : [])
@@ -184,6 +246,7 @@ export function WorkflowCanvas({ document, types, readOnly = false, disabled = f
       ariaLabelConfig={{ 'controls.zoomIn.ariaLabel': tx("workflow.canvas.zoom.in"), 'controls.zoomOut.ariaLabel': tx("workflow.canvas.zoom.out"), 'controls.fitView.ariaLabel': tx("workflow.canvas.fit.view") }}>
       <Background gap={24} size={1} /><Controls showInteractive={false} fitViewOptions={{ padding: 0.12, maxZoom: 1 }} />
     </ReactFlow>
+    {picker && editable && <WorkflowNodePicker type={picker.type} items={pickerItems} anchor={picker.anchor} bounds={picker.bounds} onPick={pick} onClose={() => setPicker(undefined)} />}
     {selectedEdge && !readOnly && !disabled && <Surface as="div" className="absolute top-3 left-1/2 z-10 flex max-w-[90%] -translate-x-1/2 items-center gap-3 px-4 py-2"><span className="truncate text-xs">{edges.find((edge) => edge.id === selectedEdge)?.sourceHandle} → {edges.find((edge) => edge.id === selectedEdge)?.targetHandle}</span><Button variant="ghost" size="icon-xs" type="button" aria-label={tx("workflow.canvas.delete.connection")} onClick={() => { onChange?.({ ...document, edges: document.edges.filter((edge) => edge.id !== selectedEdge), outputs: document.outputs.filter((port) => `output:${port.id}` !== selectedEdge) }); setSelectedEdge(undefined) }}><X className="size-4" /></Button></Surface>}
   </div>
 }
