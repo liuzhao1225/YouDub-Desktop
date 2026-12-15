@@ -70,6 +70,8 @@ export function taskProgressMessage(message: string, tx: Text, nodeLabel?: strin
   if (batch) return tx('task.progress.translation.batch', { current: batch[1], total: batch[2] })
   const adjusted = /^Adjusted (\d+)\/(\d+) speech clips$/.exec(message)
   if (adjusted) return tx('task.progress.mix.adjusted', { current: adjusted[1], total: adjusted[2] })
+  const unmatched = /^Unmatched source subtitles \((\d+)\)$/.exec(message)
+  if (unmatched) return tx('task.progress.subtitles.unmatched', { count: unmatched[1] })
   const aligned = /^Mapped (\d+) final word intervals within Qwen's (\d+) ms grid to audio endpoints$/.exec(message)
   return aligned ? tx('task.progress.align.complete', { count: aligned[1] }) : message
 }

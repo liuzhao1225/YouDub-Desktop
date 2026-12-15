@@ -330,6 +330,17 @@ def run(context: StageContext, progress: Callable[[float | None, str], None], *,
     video = _input_file(context, "video") if "video" in context.input_files else None
     info = _read_json(context, "media_info")
     transcript = read_transcript(_input_file(context, "transcript"), stage="export")
+    unmatched = transcript.unmatched_segment_ids()
+    if unmatched:
+        preview = ", ".join(unmatched[:5])
+        suffix = f" (+{len(unmatched) - 5} more)" if len(unmatched) > 5 else ""
+        raise ApiError(
+            422,
+            "UNMATCHED_SOURCE_SUBTITLES",
+            f"Transcript contains {len(unmatched)} unmatched source subtitle segment(s) ({preview}{suffix}); "
+            "review and resolve them before export.",
+            stage="export",
+        )
     translation = (
         read_translation(_input_file(context, "translation"), transcript, stage="export")
         if "translation" in context.input_files

@@ -43,6 +43,7 @@ it.each([
   ['Cancelling task...', '正在取消任务…', 'タスクをキャンセルしています…'],
   ['Cancelled', '已取消', 'キャンセル済み'],
   ['Running translate...', '正在执行「翻译」…', '「翻訳」を実行しています…'],
+  ['Unmatched source subtitles (2)', '有 2 条译文字幕未匹配到原文，请人工确认', '2 件の翻訳字幕に対応する原文がありません。確認が必要です'],
   ['custom progress', 'custom progress', 'custom progress'],
 ])('localizes the DAG message %s without changing custom messages', (message, zh, ja) => {
   expect(taskProgressMessage(message, (key, params) => translateMessage('zh', key, params), '翻译')).toBe(zh)

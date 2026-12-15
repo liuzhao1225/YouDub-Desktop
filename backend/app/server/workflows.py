@@ -291,7 +291,10 @@ def build_node_types(settings: SettingsStore, resources: ResourceManager) -> lis
             },
             "defaults": {"sourceLanguage": "en", "targetLanguage": "none", "includeAutoSubtitles": False, "proxyPort": 0},
             "ui": {"quickFields": ["sourceLanguage", "targetLanguage", "includeAutoSubtitles"]},
-            "corrections": {"outputPorts": ["transcript"], "schemaIds": ["youdub.transcript/v1"]},
+            "corrections": {
+                "outputPorts": ["transcript", "translation"],
+                "schemaIds": ["youdub.transcript/v1", "youdub.translation/v1"],
+            },
         },
         {
             "type": "youdub.importSubtitles",

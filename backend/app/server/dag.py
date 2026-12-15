@@ -58,6 +58,58 @@ def _verify_image_file(path: Path) -> None:
         img.verify()
 
 
+def _unmatched_transcript_ids(outputs: dict[str, Any] | None) -> list[str]:
+    if not isinstance(outputs, dict):
+        return []
+    transcript = outputs.get("transcript")
+    if not isinstance(transcript, dict):
+        return []
+    segments = transcript.get("segments")
+    if not isinstance(segments, list):
+        return []
+    return [
+        str(seg.get("id") or "")
+        for seg in segments
+        if isinstance(seg, dict) and seg.get("source_unmatched")
+    ]
+
+
+def _format_unmatched_ids(unmatched_ids: list[str]) -> str:
+    preview = ", ".join(unmatched_ids[:5])
+    suffix = f" (+{len(unmatched_ids) - 5} more)" if len(unmatched_ids) > 5 else ""
+    return f"{preview}{suffix}"
+
+
+def _node_has_downstream_transcript_consumer(graph: dict[str, Any], node_id: str) -> bool:
+    return any(
+        (edge.get("source") or {}).get("nodeId") == node_id
+        and (edge.get("source") or {}).get("portId") == "transcript"
+        for edge in (graph.get("edges") or [])
+    )
+
+
+def _normalize_correction_outputs(outputs: dict[str, Any]) -> dict[str, Any]:
+    transcript = outputs.get("transcript")
+    if not isinstance(transcript, dict) or not isinstance(transcript.get("segments"), list):
+        return outputs
+    changed = False
+    next_segments: list[Any] = []
+    for seg in transcript["segments"]:
+        if (
+            isinstance(seg, dict)
+            and seg.get("source_unmatched")
+            and isinstance(seg.get("text"), str)
+            and seg["text"].strip()
+        ):
+            next_segments.append({k: v for k, v in seg.items() if k != "source_unmatched"})
+            changed = True
+        else:
+            next_segments.append(seg)
+    if not changed:
+        return outputs
+    return {**outputs, "transcript": {**transcript, "segments": next_segments}}
+
+
 _GPU_OPERATIONS = frozenset(
     {
         "audio.separate/v1",
@@ -565,9 +617,10 @@ class TaskRunner:
         node_id: str,
         merged_outputs: dict[str, Any],
     ) -> None:
+        parsed_transcript: Transcript | None = None
         if "transcript" in merged_outputs and merged_outputs["transcript"] is not None:
             try:
-                Transcript.model_validate(merged_outputs["transcript"])
+                parsed_transcript = Transcript.model_validate(merged_outputs["transcript"])
             except Exception as exc:
                 raise AppError(422, "INVALID_CORRECTION", f"Invalid transcript correction: {exc}") from exc
         if "translation" in merged_outputs and merged_outputs["translation"] is not None:
@@ -575,13 +628,35 @@ class TaskRunner:
                 translation = Translation.model_validate(merged_outputs["translation"])
             except Exception as exc:
                 raise AppError(422, "INVALID_CORRECTION", f"Invalid translation correction: {exc}") from exc
-            inputs = self._gather_node_inputs_for_detail(task_id, graph, node_id)
-            if isinstance(inputs.get("transcript"), dict):
+            if parsed_transcript is not None:
                 try:
-                    transcript = Transcript.model_validate(inputs["transcript"])
-                    translation.match(transcript)
+                    translation.match(parsed_transcript)
                 except Exception as exc:
                     raise AppError(422, "INVALID_CORRECTION", f"Translation correction mismatch: {exc}") from exc
+            else:
+                inputs = self._gather_node_inputs_for_detail(task_id, graph, node_id)
+                if isinstance(inputs.get("transcript"), dict):
+                    try:
+                        transcript = Transcript.model_validate(inputs["transcript"])
+                        translation.match(transcript)
+                    except Exception as exc:
+                        raise AppError(422, "INVALID_CORRECTION", f"Translation correction mismatch: {exc}") from exc
+
+    def _assert_can_continue_with_outputs(
+        self,
+        graph: dict[str, Any],
+        node_id: str,
+        outputs: dict[str, Any],
+    ) -> None:
+        unmatched_ids = _unmatched_transcript_ids(outputs)
+        if unmatched_ids and _node_has_downstream_transcript_consumer(graph, node_id):
+            raise AppError(
+                422,
+                "UNMATCHED_SOURCE_SUBTITLES",
+                f"Cannot continue with {len(unmatched_ids)} unmatched source subtitle segment(s) "
+                f"({_format_unmatched_ids(unmatched_ids)}). Fill in the missing source text or remove "
+                "the unmatched row(s) before continuing.",
+            )
 
     async def approve_node(self, task_id: str, node_id: str, body: dict[str, Any]) -> dict[str, Any]:
         action_id = str(body.get("actionId") or "")
@@ -594,6 +669,8 @@ class TaskRunner:
         if not revs:
             raise AppError(409, "NO_RESULT", "Node has no computed output to approve.")
         latest_rev = int(body.get("expectedOutputRevision") or revs[-1]["revision"])
+        target_rev = next((r for r in revs if r["revision"] == latest_rev), revs[-1])
+        self._assert_can_continue_with_outputs(task["graphSnapshot"], node_id, target_rev["outputs"])
         self.db.mark_node_approved(task_id, node_id, latest_rev, action_id=action_id or None)
         return self._complete_node_review_and_resume(task, node_id)
 
@@ -609,10 +686,12 @@ class TaskRunner:
             raise AppError(409, "NO_RESULT", "Node has no result to correct.")
         parent_rev = revs[-1]["revision"]
         patch = body.get("patch") or {}
-        merged = {**revs[-1]["outputs"], **patch}
+        merged = _normalize_correction_outputs({**revs[-1]["outputs"], **patch})
         self._validate_correction_patch(task_id, task["graphSnapshot"], node_id, merged)
 
         should_continue = bool(body.get("continue", False))
+        if should_continue:
+            self._assert_can_continue_with_outputs(task["graphSnapshot"], node_id, merged)
         self.db.add_node_result(
             task_id,
             node_id,
@@ -798,6 +877,22 @@ class TaskRunner:
                 step["progress"] = 1.0
                 step["message"] = "Reused"
 
+        reused_results: list[tuple[str, str, dict[str, Any]]] = []
+        for nid in preview["reusedSteps"]:
+            revs = self.db.get_node_results(source_task_id, nid)
+            if not revs:
+                continue
+            outputs = copy.deepcopy(revs[-1]["outputs"])
+            if nid in corrections:
+                patch = corrections[nid].get("patch") or {}
+                outputs = _normalize_correction_outputs({**outputs, **patch})
+                self._validate_correction_patch(source_task_id, next_doc, nid, outputs)
+                self._assert_can_continue_with_outputs(next_doc, nid, outputs)
+                reused_results.append((nid, "correction", outputs))
+            else:
+                self._assert_can_continue_with_outputs(next_doc, nid, outputs)
+                reused_results.append((nid, "computed", outputs))
+
         derived = self.db.create_task(
             {
                 "id": new_id,
@@ -846,18 +941,8 @@ class TaskRunner:
                 self.db.update_task(new_id, cover_path="cover.jpg")
 
         # Carry over reused node result revisions + apply correction patches cleanly
-        for nid in preview["reusedSteps"]:
-            revs = self.db.get_node_results(source_task_id, nid)
-            if not revs:
-                continue
-            outputs = copy.deepcopy(revs[-1]["outputs"])
-            if nid in corrections:
-                patch = corrections[nid].get("patch") or {}
-                outputs = {**outputs, **patch}
-                self._validate_correction_patch(source_task_id, next_doc, nid, outputs)
-                self.db.add_node_result(new_id, nid, source="correction", outputs=outputs, approved=True)
-            else:
-                self.db.add_node_result(new_id, nid, source="computed", outputs=outputs, approved=True)
+        for nid, result_source, outputs in reused_results:
+            self.db.add_node_result(new_id, nid, source=result_source, outputs=outputs, approved=True)
 
         self.append_log(new_id, f"Derived task created from {source_task_id} (reused: {len(preview['reusedSteps'])}, rerun: {len(preview['dirtySteps'])}).")
         self.events.publish("task.updated", {"taskId": new_id, "status": "queued"})
@@ -1166,6 +1251,19 @@ class TaskRunner:
         work_dir = self.task_dir(task_id) / "nodes" / node_id
         work_dir.mkdir(parents=True, exist_ok=True)
         in_files = self._collect_node_inputs_for_exec(task_id, graph, node_id)
+        if "transcript" in in_files:
+            try:
+                raw_transcript = json.loads(Path(in_files["transcript"]).read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                raw_transcript = None
+            unmatched_ids = _unmatched_transcript_ids({"transcript": raw_transcript})
+            if unmatched_ids:
+                raise AppError(
+                    422,
+                    "UNMATCHED_SOURCE_SUBTITLES",
+                    f"Cannot run step '{node_id}' with {len(unmatched_ids)} unmatched source subtitle segment(s) "
+                    f"({_format_unmatched_ids(unmatched_ids)}). Review and resolve them before continuing.",
+                )
 
         resolved_types = node_types if node_types is not None else self._node_types()
         ndef = next(
@@ -1635,7 +1733,8 @@ class TaskRunner:
                 for nid, outputs in succeeded_nodes:
                     self._check_not_cancelled(task_id)
                     node = node_map[nid]
-                    auto_continue = bool(node.get("autoContinue", True))
+                    unmatched_ids = _unmatched_transcript_ids(outputs)
+                    auto_continue = bool(node.get("autoContinue", True)) and not unmatched_ids
                     self.db.add_node_result(
                         task_id,
                         nid,
@@ -1644,14 +1743,26 @@ class TaskRunner:
                         approved=auto_continue,
                     )
                     if not auto_continue:
+                        review_msg = (
+                            f"Unmatched source subtitles ({len(unmatched_ids)})"
+                            if unmatched_ids
+                            else "Awaiting review"
+                        )
                         self._update_step_status(
                             task_id,
                             nid,
                             status="awaiting_review",
                             progress=1.0,
-                            message="Awaiting review",
+                            message=review_msg,
                         )
-                        self.append_log(task_id, f"Paused at step '{nid}' for human review.")
+                        if unmatched_ids:
+                            self.append_log(
+                                task_id,
+                                f"Paused at step '{nid}' for human review: {len(unmatched_ids)} translated cue(s) "
+                                f"had no overlapping source subtitle ({_format_unmatched_ids(unmatched_ids)}).",
+                            )
+                        else:
+                            self.append_log(task_id, f"Paused at step '{nid}' for human review.")
                     else:
                         self._update_step_status(task_id, nid, status="completed", progress=1.0, message="Done")
                         self.append_log(task_id, f"Completed step: {nid}")

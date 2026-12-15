@@ -497,3 +497,110 @@ it('renders sticky source video player with seek, audio-only toggle, and live SR
     URL.revokeObjectURL = origRevoke
   }
 })
+
+it('flags unmatched downloaded subtitle rows, blocks continuing to downstream dubbing, and resolves via fill or remove', async () => {
+  expect(
+    detectSegmentAnomalies({
+      id: 'segment-000002',
+      start_ms: 7000,
+      end_ms: 8500,
+      text: '',
+      source_unmatched: true,
+    }),
+  ).toEqual(['unmatched'])
+
+  const makeDownloadSubtitlesFixture = () => {
+    const data = fixture('transcript')
+    const transcript = {
+      detected_language: 'en',
+      segments: [
+        { id: 'segment-000001', start_ms: 0, end_ms: 2000, text: 'Hello everyone.' },
+        { id: 'segment-000002', start_ms: 7000, end_ms: 8500, text: '', source_unmatched: true },
+      ],
+    }
+    const translation = {
+      source_language: 'en',
+      target_language: 'zh',
+      segments: [
+        { segment_id: 'segment-000001', text: '大家好。' },
+        { segment_id: 'segment-000002', text: '感谢观看，记得点赞订阅！' },
+      ],
+    }
+    data.definition = {
+      ...data.definition,
+      type: 'youdub.downloadSubtitles',
+      label: '下载视频字幕',
+      operation: 'subtitles.download/v1',
+      ui: undefined,
+      outputs: [
+        { name: 'transcript', label: '识别文稿', kind: 'json', schemaId: 'youdub.transcript/v1', required: true },
+        { name: 'translation', label: '译文文稿', kind: 'json', schemaId: 'youdub.translation/v1', required: false },
+      ],
+      corrections: {
+        outputPorts: ['transcript', 'translation'],
+        schemaIds: ['youdub.transcript/v1', 'youdub.translation/v1'],
+      },
+    }
+    data.task.graphSnapshot!.nodes[0] = {
+      ...data.task.graphSnapshot!.nodes[0],
+      type: 'youdub.downloadSubtitles',
+    }
+    data.task.graphSnapshot!.edges = [
+      {
+        id: 'e-tr',
+        source: { nodeId: 'node-primary', portId: 'transcript' },
+        target: { nodeId: 'node-export', portId: 'transcript' },
+      },
+    ]
+    const outputs = { transcript, translation }
+    data.detail.step.outputs = outputs
+    data.detail.resultRevisions = [{ revision: 1, source: 'computed', outputs, createdAt: '2026-10-21T00:00:00Z' }]
+    return data
+  }
+
+  // Path 1: typing missing source text clears unmatched state and enables Save & Continue.
+  const fillData = makeDownloadSubtitlesFixture()
+  mount(fillData, undefined, false, [])
+  expect(await screen.findByText(/有 1 条译文字幕在原文轨中无重叠片段，进入下游配音前请补齐对应原文或移除未匹配行/)).toBeInTheDocument()
+  expect(screen.getByText('原文未匹配')).toBeInTheDocument()
+  expect(screen.getByText('对应译文：感谢观看，记得点赞订阅！')).toBeInTheDocument()
+  expect(screen.getByRole('button', { name: '确认并继续' })).toBeDisabled()
+
+  const unmatchedField = screen.getByLabelText('原文 2')
+  fireEvent.change(unmatchedField, { target: { value: 'Thanks for watching!' } })
+  expect(screen.queryByText('原文未匹配')).not.toBeInTheDocument()
+  expect(screen.getByRole('button', { name: '保存并继续' })).toBeEnabled()
+
+  // Reverting back to empty restores unmatched state and re-blocks continuing.
+  fireEvent.change(unmatchedField, { target: { value: '' } })
+  expect(screen.getByText('原文未匹配')).toBeInTheDocument()
+  expect(screen.getByRole('button', { name: '确认并继续' })).toBeDisabled()
+
+  cleanup()
+
+  // Path 2: removing unmatched row removes it from both transcript and translation in one patch.
+  const removeData = makeDownloadSubtitlesFixture()
+  const postedBodies: Record<string, unknown>[] = []
+  mount(
+    removeData,
+    (path, init) => {
+      if (path.endsWith('/corrections')) {
+        postedBodies.push(JSON.parse(String(init?.body ?? '{}')))
+        return Promise.resolve({ ...removeData.task, status: 'running' })
+      }
+      return undefined
+    },
+    false,
+    [],
+  )
+  await screen.findByText('原文未匹配')
+  await userEvent.click(screen.getByRole('button', { name: '移除此行 2' }))
+  expect(screen.queryByText('原文未匹配')).not.toBeInTheDocument()
+  const saveContinue = screen.getByRole('button', { name: '保存并继续' })
+  expect(saveContinue).toBeEnabled()
+  await userEvent.click(saveContinue)
+  await waitFor(() => expect(postedBodies).toHaveLength(1))
+  const patch = postedBodies[0].patch as { transcript: { segments: { id: string }[] }; translation: { segments: { segment_id: string }[] } }
+  expect(patch.transcript.segments.map((s) => s.id)).toEqual(['segment-000001'])
+  expect(patch.translation.segments.map((s) => s.segment_id)).toEqual(['segment-000001'])
+})

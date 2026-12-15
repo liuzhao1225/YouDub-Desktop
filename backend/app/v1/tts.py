@@ -39,11 +39,26 @@ def _reference_error(message: str) -> ApiError:
     return ApiError(422, "INVALID_MEDIA", message, field="tts.voice.mode", stage="tts")
 
 
+def _reject_unmatched_segments(transcript: Transcript) -> None:
+    unmatched = transcript.unmatched_segment_ids()
+    if unmatched:
+        preview = ", ".join(unmatched[:5])
+        suffix = f" (+{len(unmatched) - 5} more)" if len(unmatched) > 5 else ""
+        raise ApiError(
+            422,
+            "UNMATCHED_SOURCE_SUBTITLES",
+            f"Transcript contains {len(unmatched)} unmatched source subtitle segment(s) ({preview}{suffix}); "
+            "review and resolve them before dubbing.",
+            stage="tts",
+        )
+
+
 def prepare_reference_audio(context: StageContext, transcript: Transcript, progress: Callable) -> dict:
     """Prepare cloning inputs independently of a speech model invocation."""
     from ..config import ffmpeg_binary
     from .media import _run_media
 
+    _reject_unmatched_segments(transcript)
     vocals = context.input_files["vocals"]
     source_info = audio_info(vocals, stage=context.stage)
     source_duration_ms = round(source_info.frames * 1000 / source_info.samplerate)
@@ -129,6 +144,7 @@ def run(context: StageContext, progress: Callable[[float | None, str], None], *,
         if path is None or not path.is_file() or path.stat().st_size == 0:
             raise ApiError(500, "INPUT_MISSING", f"The {name} input is missing or empty.", stage="tts")
     transcript = read_transcript(context.input_files["transcript"], stage="tts")
+    _reject_unmatched_segments(transcript)
     translation = read_translation(context.input_files["translation"], transcript, stage="tts")
     if transcript.detected_language not in LANGUAGES or context.config.target_language not in LANGUAGES:
         raise ApiError(422, "UNSUPPORTED_LANGUAGE", "VoxCPM2 supports English, Chinese and Japanese in this pipeline.",

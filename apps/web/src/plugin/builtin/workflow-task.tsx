@@ -38,7 +38,7 @@ import {
   type SegmentAnomaly,
 } from './transcript-utils'
 
-type Transcript = { detected_language: string; segments: { id: string | number; start_ms: number; end_ms: number; text: string; words?: unknown; speaker_id?: string }[] }
+type Transcript = { detected_language: string; segments: { id: string | number; start_ms: number; end_ms: number; text: string; words?: unknown; speaker_id?: string; source_unmatched?: boolean }[] }
 type Translation = { source_language: string; target_language: string; segments: { segment_id: string | number; text: string }[] }
 type SpeechAudio = { segments: { id: string; audio: { id: string; schemaId: string }; sampleRate: number; channels: number; sampleCount: number }[] }
 type RerunPreview = { reusedSteps: string[]; dirtySteps: string[]; expectedAttempt: number; expectedTaskRevision: number; sourceRevisions: Record<string, number> }
@@ -165,6 +165,17 @@ function NodeDetail({ submissionStore, task, detail, types, error, refresh, requ
   const editable = (canReview || canDerive) && !!definition?.corrections && !busy && !pending && !newTaskId
   const baseline = useRef({ revision, taskRevision: detail.taskRevision, outputs })
   const displayed = { ...(dirty ? baseline.current.outputs : outputs), ...patch }
+  const displayedTranscript = displayed.transcript as Transcript | undefined
+  const displayedTranslation = displayed.translation as Translation | undefined
+  const baselineTranscript = (dirty ? baseline.current.outputs : outputs).transcript as Transcript | undefined
+  const initialUnmatchedIds = new Set(
+    baselineTranscript?.segments.filter((segment) => Boolean(segment.source_unmatched)).map((segment) => String(segment.id)) ?? [],
+  )
+  const unmatchedCount = displayedTranscript?.segments.filter((segment) => Boolean(segment.source_unmatched)).length ?? 0
+  const hasDownstreamTranscript = Boolean(
+    task.graphSnapshot?.edges.some((edge) => edge.source.nodeId === detail.nodeId && edge.source.portId === 'transcript'),
+  )
+  const blockedByUnmatched = unmatchedCount > 0 && hasDownstreamTranscript
   const transcript = (historical ? undefined : detail.inputs.transcript ?? displayed.transcript) as Transcript | undefined
   const displayedDetail = historical ? { ...detail, inputs: Object.fromEntries(Object.entries(detail.inputs).filter(([name]) => name !== 'transcript')) } : detail
   const changesDownstream = dirty && task.graphSnapshot?.edges.some((edge) => edge.source.nodeId === detail.nodeId)
@@ -230,11 +241,11 @@ function NodeDetail({ submissionStore, task, detail, types, error, refresh, requ
   const additionalOutputs = hasEditor && Object.entries(displayed).filter(([name]) => !editedPorts.includes(name)).map(([name, value]) => <Disclosure key={name} contained={true} title={text(definition?.outputs.find((port) => port.name === name)?.label, language) || (name === 'raw' ? tx("workflow.task.original.response") : name)}><div className="mt-2"><ResultViewer taskId={task.id} value={value} /></div></Disclosure>)
   const reviewActions = canReview ? <>
       {!!definition?.corrections && (hasEditor || dirty) && <Button size={windowHeader ? "sm" : "default"} variant="outline" disabled={!dirty || busy || !!pending} onClick={() => void submit(false).catch(() => undefined)}><Save />{tx("workflow.task.save.correction")}</Button>}
-      <Button size={windowHeader ? "sm" : "default"} disabled={busy || !!pending} onClick={() => void submit(true).catch(() => undefined)}>{busy ? <Loader2 className="animate-spin" /> : <Check />}{finishesTask ? dirty ? tx("workflow.task.save.and.complete") : tx("workflow.task.approve.and.complete") : dirty ? tx("workflow.task.save.and.continue") : tx("workflow.task.approve.and.continue")}</Button>
+      <Button size={windowHeader ? "sm" : "default"} disabled={busy || !!pending || blockedByUnmatched} onClick={() => void submit(true).catch(() => undefined)}>{busy ? <Loader2 className="animate-spin" /> : <Check />}{finishesTask ? dirty ? tx("workflow.task.save.and.complete") : tx("workflow.task.approve.and.complete") : dirty ? tx("workflow.task.save.and.continue") : tx("workflow.task.approve.and.continue")}</Button>
   </> : undefined
-  const shortcutRef = useRef({ canReview, dirty, busy, pending: Boolean(pending), submit })
+  const shortcutRef = useRef({ canReview, dirty, busy, pending: Boolean(pending), blockedByUnmatched, submit })
   useEffect(() => {
-    shortcutRef.current = { canReview, dirty, busy, pending: Boolean(pending), submit }
+    shortcutRef.current = { canReview, dirty, busy, pending: Boolean(pending), blockedByUnmatched, submit }
   })
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -244,7 +255,7 @@ function NodeDetail({ submissionStore, task, detail, types, error, refresh, requ
       if (event.key.toLowerCase() === 's' && cur.dirty) {
         event.preventDefault()
         void cur.submit(false).catch(() => undefined)
-      } else if (event.key === 'Enter') {
+      } else if (event.key === 'Enter' && !cur.blockedByUnmatched) {
         event.preventDefault()
         void cur.submit(true).catch(() => undefined)
       }
@@ -274,7 +285,15 @@ function NodeDetail({ submissionStore, task, detail, types, error, refresh, requ
     {dirty && <div className="flex flex-wrap items-center justify-between gap-2"><span className="text-xs text-muted-foreground">{tx("workflow.task.unsaved.correction")}</span><Button variant="ghost" size="sm" disabled={busy || !!pending || !!newTaskId} onClick={discardDraft}>{tx("workflow.task.discard.correction.and.reload")}</Button></div>}
     {tab === 'result' && <section className="flex flex-col gap-4">
       {!Object.keys(outputs).length && <p className="text-sm text-muted-foreground">{tx("workflow.task.no.result.yet")}</p>}
-      {Custom ? <NodePluginBoundary key={definition!.ui!.detailId} fallback={generic}><Custom detail={displayedDetail} outputs={dirty ? baseline.current.outputs : outputs} draft={patch} readOnly={!editable} onDraftChange={changeDraft} />{additionalOutputs}</NodePluginBoundary> : <>{definition?.ui?.detailId ? <><InlineAlert>{tx("workflow.task.the.node.detail.plugin.is.unavailable")}</InlineAlert>{generic}</> : definition?.corrections?.outputPorts.includes('transcript') && displayed.transcript ? <TranscriptEditor value={displayed.transcript as Transcript} readOnly={!editable} exportFilename={transcriptSrtFilename(detail.sourceVideo?.name, task.id)} onChange={(value) => changeDraft({ ...patch, transcript: value })} /> : definition?.corrections?.outputPorts.includes('translation') && displayed.translation ? <TranslationEditor value={displayed.translation as Translation} transcript={transcript} readOnly={!editable} onChange={(value) => changeDraft({ ...patch, translation: value })} /> : generic}{additionalOutputs}</>}
+      {unmatchedCount > 0 && <InlineAlert tone="warning">{tx(hasDownstreamTranscript ? "workflow.task.unmatched.source.blocking" : "workflow.task.unmatched.source.warning", { count: unmatchedCount })}</InlineAlert>}
+      {Custom ? <NodePluginBoundary key={definition!.ui!.detailId} fallback={generic}><Custom detail={displayedDetail} outputs={dirty ? baseline.current.outputs : outputs} draft={patch} readOnly={!editable} onDraftChange={changeDraft} />{additionalOutputs}</NodePluginBoundary> : <>{definition?.ui?.detailId ? <><InlineAlert>{tx("workflow.task.the.node.detail.plugin.is.unavailable")}</InlineAlert>{generic}</> : definition?.corrections?.outputPorts.includes('transcript') && displayedTranscript ? <TranscriptEditor value={displayedTranscript} pairedTranslation={displayedTranslation} initialUnmatchedIds={initialUnmatchedIds} readOnly={!editable} exportFilename={transcriptSrtFilename(detail.sourceVideo?.name, task.id)} onChange={(value) => changeDraft({ ...patch, transcript: value })} onRemoveSegment={(segmentId) => {
+        const nextTranscript: Transcript = { ...displayedTranscript, segments: displayedTranscript.segments.filter((item) => item.id !== segmentId) }
+        const nextDraft: JsonObject = { ...patch, transcript: nextTranscript }
+        if (displayedTranslation) {
+          nextDraft.translation = { ...displayedTranslation, segments: displayedTranslation.segments.filter((item) => item.segment_id !== segmentId) }
+        }
+        changeDraft(nextDraft)
+      }} /> : definition?.corrections?.outputPorts.includes('translation') && displayedTranslation ? <TranslationEditor value={displayedTranslation} transcript={transcript} readOnly={!editable} onChange={(value) => changeDraft({ ...patch, translation: value })} /> : generic}{additionalOutputs}</>}
     </section>}
     {tab === 'inputs' && <ResultViewer taskId={task.id} value={detail.inputs} labels={Object.fromEntries((definition?.inputs ?? []).map(port => [port.id, text(port.label, language)]))} />}
     {tab === 'config' && <NodeConfiguration node={node} definition={definition} raw={node ?? detail.spec} />}
@@ -324,6 +343,7 @@ const ANOMALY_LABEL_KEYS = {
   overlong: 'workflow.task.anomaly.overlong',
   repetitive: 'workflow.task.anomaly.repetitive',
   short: 'workflow.task.anomaly.short',
+  unmatched: 'workflow.task.anomaly.unmatched',
 } as const satisfies Record<SegmentAnomaly, string>
 
 function downloadTextFile(filename: string, content: string, mimeType: string) {
@@ -339,23 +359,41 @@ function downloadTextFile(filename: string, content: string, mimeType: string) {
   window.setTimeout(() => URL.revokeObjectURL(url), 1000)
 }
 
-function TranscriptEditor({ value, readOnly, activeTimeMs = null, exportFilename, onChange, onSeek }: { value: Transcript; readOnly: boolean; activeTimeMs?: number | null; exportFilename?: string; onChange(value: Transcript): void; onSeek?(seconds: number, endSeconds?: number): void }) {
+function TranscriptEditor({ value, pairedTranslation, initialUnmatchedIds, readOnly, activeTimeMs = null, exportFilename, onChange, onRemoveSegment, onSeek }: { value: Transcript; pairedTranslation?: Translation; initialUnmatchedIds?: ReadonlySet<string>; readOnly: boolean; activeTimeMs?: number | null; exportFilename?: string; onChange(value: Transcript): void; onRemoveSegment?(segmentId: string | number): void; onSeek?(seconds: number, endSeconds?: number): void }) {
   const tx = useText(), [search, setSearch] = useState(''), [onlyAnomalies, setOnlyAnomalies] = useState(false)
   const cursorOffsetsRef = useRef<Map<string, number>>(new Map())
+  const translationById = new Map<string, string>(
+    pairedTranslation?.segments.map((item) => [String(item.segment_id), item.text]) ?? [],
+  )
   const annotated = value.segments.map((segment, index) => ({
     segment,
     index,
     anomalies: detectSegmentAnomalies(segment),
+    pairedText: translationById.get(String(segment.id)) ?? '',
   }))
   const anomalyCount = annotated.filter((item) => item.anomalies.length > 0).length
   const showOnlyAnomalies = onlyAnomalies && anomalyCount > 0
-  const visible = annotated.filter(({ segment, anomalies }) => {
+  const visible = annotated.filter(({ segment, anomalies, pairedText }) => {
     if (showOnlyAnomalies && anomalies.length === 0) return false
-    return !search || segment.text.toLowerCase().includes(search.toLowerCase())
+    return !search || `${segment.text} ${pairedText}`.toLowerCase().includes(search.toLowerCase())
   })
   const hasExportableText = value.segments.some((segment) => segment.text.trim().length > 0)
   function update(index: number, patch: Partial<Transcript['segments'][number]>) {
-    onChange({ ...value, segments: value.segments.map((segment, i) => i === index ? { ...segment, ...patch, words: null } : segment) })
+    onChange({
+      ...value,
+      segments: value.segments.map((segment, i) => {
+        if (i !== index) return segment
+        const next = { ...segment, ...patch, words: null }
+        if (patch.text !== undefined) {
+          if (patch.text.trim().length > 0) {
+            delete next.source_unmatched
+          } else if (initialUnmatchedIds?.has(String(segment.id))) {
+            next.source_unmatched = true
+          }
+        }
+        return next
+      }),
+    })
   }
   function splitAt(index: number) {
     const nextSegments = splitTranscriptSegment(value.segments, index)
@@ -388,10 +426,11 @@ function TranscriptEditor({ value, readOnly, activeTimeMs = null, exportFilename
     </div>
     {!visible.length && <p className="py-4 text-sm text-muted-foreground" role="status">{tx("workflow.task.no.matching.text")}</p>}
     {visible.length > 0 && <Surface as="div" className="divide-y divide-border overflow-hidden">
-    {visible.map(({ segment, index, anomalies }) => {
+    {visible.map(({ segment, index, anomalies, pairedText }) => {
       const playingHere = activeTimeMs !== null && activeTimeMs >= segment.start_ms && activeTimeMs <= segment.end_ms
-      const splittable = !readOnly && canSplitSegment(segment)
-      const manuallySplittable = !readOnly && canSplitSegmentManually(segment)
+      const splittable = !readOnly && !pairedTranslation && canSplitSegment(segment)
+      const manuallySplittable = !readOnly && !pairedTranslation && canSplitSegmentManually(segment)
+      const removable = !readOnly && Boolean(segment.source_unmatched) && Boolean(onRemoveSegment) && value.segments.length > 1
       return <div key={segment.id} className={cn('grid grid-cols-[auto_minmax(0,1fr)] items-start gap-x-3 gap-y-2 p-3 transition-colors @min-[720px]/page:grid-cols-[auto_auto_minmax(0,1fr)]', playingHere && 'bg-accent/35')}>
         <span className="flex h-9 min-w-[2ch] items-center justify-end text-xs tabular-nums text-muted-foreground" title={String(segment.id)}>{index + 1}</span>
         <div className="flex min-w-0 flex-wrap items-center gap-1.5">
@@ -407,6 +446,7 @@ function TranscriptEditor({ value, readOnly, activeTimeMs = null, exportFilename
         <div className="col-start-2 min-w-0 space-y-1.5 @min-[720px]/page:col-start-auto">
           <SegmentTextArea
             aria-label={`${tx("workflow.task.transcript")} ${index + 1}`}
+            placeholder={segment.source_unmatched ? tx("workflow.task.unmatched.source.placeholder") : undefined}
             readOnly={readOnly}
             value={segment.text}
             onSelect={(event) => recordCursor(segment.id, event.currentTarget)}
@@ -417,9 +457,11 @@ function TranscriptEditor({ value, readOnly, activeTimeMs = null, exportFilename
               update(index, { text: event.target.value })
             }}
           />
-          {(anomalies.length > 0 || splittable) && <div className="flex flex-wrap items-center gap-1.5">
-            {anomalies.map((kind) => <Tag key={kind} tone="warning">{tx(ANOMALY_LABEL_KEYS[kind])}</Tag>)}
+          {segment.source_unmatched && pairedText && <p className="text-xs text-muted-foreground">{tx("workflow.task.unmatched.paired.translation", { text: pairedText })}</p>}
+          {(anomalies.length > 0 || splittable || removable) && <div className="flex flex-wrap items-center gap-1.5">
+            {anomalies.map((kind) => <Tag key={kind} tone={kind === 'unmatched' ? 'danger' : 'warning'}>{tx(ANOMALY_LABEL_KEYS[kind])}</Tag>)}
             {splittable && <Button type="button" size="sm" variant="ghost" className="h-6 px-2 text-xs text-muted-foreground hover:text-foreground" aria-label={`${tx("workflow.task.split.punctuation")} ${index + 1}`} onClick={() => splitAt(index)}>{tx("workflow.task.split.punctuation")}</Button>}
+            {removable && <Button type="button" size="sm" variant="ghost" className="h-6 px-2 text-xs text-muted-foreground hover:text-foreground" aria-label={`${tx("workflow.task.unmatched.remove")} ${index + 1}`} onClick={() => onRemoveSegment?.(segment.id)}>{tx("workflow.task.unmatched.remove")}</Button>}
           </div>}
         </div>
       </div>

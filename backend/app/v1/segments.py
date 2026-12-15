@@ -29,14 +29,21 @@ class Segment(Contract):
     id: NonEmptyString
     start_ms: Annotated[int, Field(ge=0)]
     end_ms: Annotated[int, Field(gt=0)]
-    text: NonEmptyString
+    text: str
     speaker_id: NonEmptyString | None = None
     words: list[TimedWord] | None = None
+    source_unmatched: bool = False
 
     @model_validator(mode="after")
     def validate_interval(self) -> Self:
         if self.end_ms <= self.start_ms:
             raise ValueError("Segment end must follow its start")
+        if self.source_unmatched:
+            if self.text.strip():
+                raise ValueError("Unmatched source segment must not have non-blank text")
+            if self.words is not None:
+                raise ValueError("Unmatched source segment must not have word timings")
+            return self
         if not self.text.strip():
             raise ValueError("Segment text must not be blank")
         if self.words is not None:
@@ -55,6 +62,9 @@ class Transcript(Contract):
         if len({item.id for item in segments}) != len(segments):
             raise ValueError("Transcript segment IDs must be unique")
         return segments
+
+    def unmatched_segment_ids(self) -> list[str]:
+        return [item.id for item in self.segments if item.source_unmatched]
 
 
 class TranslatedSegment(Contract):

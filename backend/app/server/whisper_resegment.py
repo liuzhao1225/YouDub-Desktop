@@ -307,10 +307,12 @@ def build_downloaded_subtitle_pair(
 ) -> tuple[dict[str, Any], dict[str, Any] | None]:
     """Convert downloaded subtitle cues into canonical Transcript and optional Translation objects.
 
-    When target cues are present and their cue count matches source cues, pairs them 1:1.
+    When target cues are present and their cue count and timing match source cues, pairs them 1:1.
     When YouTube's human-translated track uses different cue segmentation, aligns onto the
     target track's monotonic timeline and groups overlapping source cues so each translated
-    sentence stays intact for dubbing and review.
+    sentence stays intact for dubbing and review. Any target cue without an overlapping source
+    cue is explicitly marked ``source_unmatched=True`` with empty source text rather than copying
+    target text back into the source transcript.
     """
     if not source_cues:
         raise AppError(422, "INVALID_SUBTITLES", "Downloaded source subtitles contain no valid cues.")
@@ -374,10 +376,16 @@ def build_downloaded_subtitle_pair(
                 overlap = min(t_end, s_end) - max(t_start, s_start)
                 if overlap > 0:
                     overlapping.append(str(src["text"]).strip())
-            source_text = " ".join(part for part in overlapping if part).strip() or str(tgt["text"]).strip()
-            transcript_segments.append(
-                {"id": seg_id, "start_ms": t_start, "end_ms": t_end, "text": source_text}
-            )
+            source_text = " ".join(part for part in overlapping if part).strip()
+            seg_out: dict[str, Any] = {
+                "id": seg_id,
+                "start_ms": t_start,
+                "end_ms": t_end,
+                "text": source_text,
+            }
+            if not source_text:
+                seg_out["source_unmatched"] = True
+            transcript_segments.append(seg_out)
             translation_segments.append({"segment_id": seg_id, "text": str(tgt["text"]).strip()})
         transcript = {"detected_language": clean_src_lang, "segments": transcript_segments}
         translation = {

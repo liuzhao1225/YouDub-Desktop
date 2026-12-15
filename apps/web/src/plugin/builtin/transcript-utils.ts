@@ -5,9 +5,10 @@ export interface EditableTranscriptSegment {
   text: string
   words?: unknown
   speaker_id?: string
+  source_unmatched?: boolean
 }
 
-export type SegmentAnomaly = 'overlong' | 'repetitive' | 'short'
+export type SegmentAnomaly = 'overlong' | 'repetitive' | 'short' | 'unmatched'
 
 const OVERLONG_DURATION_MS = 15_000
 const OVERLONG_CHARS = 260
@@ -84,6 +85,9 @@ export function detectSegmentAnomalies(segment: EditableTranscriptSegment): Segm
   const trimmed = segment.text.trim()
   const wordCount = trimmed ? trimmed.split(/\s+/).length : 0
 
+  if (segment.source_unmatched) {
+    anomalies.push('unmatched')
+  }
   if (durationMs > OVERLONG_DURATION_MS || trimmed.length > OVERLONG_CHARS || wordCount > OVERLONG_WORDS) {
     anomalies.push('overlong')
   }
