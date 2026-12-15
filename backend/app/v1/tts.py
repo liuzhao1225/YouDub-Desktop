@@ -22,6 +22,11 @@ def model_directory() -> Path:
     return Path(configured).expanduser().resolve() if configured else data_directory() / "models" / "voxcpm" / "VoxCPM2"
 
 
+def mlx_model_directory() -> Path:
+    configured = os.getenv("YOUDUB_VOXCPM_MLX_MODEL_DIR", "").strip()
+    return Path(configured).expanduser().resolve() if configured else data_directory() / "models" / "voxcpm" / "VoxCPM2-8bit"
+
+
 def available_models() -> list[str]:
     """Inspect only local asset metadata; never import or download a model."""
     root = model_directory()
@@ -32,6 +37,19 @@ def available_models() -> list[str]:
 
     groups = (("config.json",), ("tokenizer_config.json",), ("tokenizer.json", "tokenizer.model"),
               ("model.safetensors", "pytorch_model.bin"), ("audiovae.safetensors", "audiovae.pth"))
+    return ["VoxCPM2"] if all(any(present(name) for name in choices) for choices in groups) else []
+
+
+def available_mlx_models() -> list[str]:
+    """Inspect only local MLX 8-bit asset metadata; never import or download a model."""
+    root = mlx_model_directory()
+
+    def present(name: str) -> bool:
+        path = root / name
+        return path.is_file() and path.stat().st_size > 0
+
+    groups = (("config.json",), ("tokenizer_config.json",), ("tokenizer.json", "tokenizer.model"),
+              ("model.safetensors",))
     return ["VoxCPM2"] if all(any(present(name) for name in choices) for choices in groups) else []
 
 
@@ -131,14 +149,20 @@ def run(context: StageContext, progress: Callable[[float | None, str], None], *,
     context.check_cancel()
     selection = context.config.tts
     if selection is None or selection.adapter != "voxcpm" or selection.model != "VoxCPM2" or selection.device == "remote":
-        raise ApiError(422, "INVALID_CONFIG", "TTS requires the local VoxCPM2 model and a CPU/CUDA/ROCm/MPS device.",
+        raise ApiError(422, "INVALID_CONFIG", "TTS requires the local VoxCPM2 model and a CPU/CUDA/ROCm/MPS/MLX device.",
                        field="tts", stage="tts")
     if selection.voice.mode != "source_clone":
         raise ApiError(422, "INVALID_CONFIG", "VoxCPM2 preset voice assets are not configured; select source_clone.",
                        field="tts.voice.mode", stage="tts")
-    if not available_models():
-        raise ApiError(503, "MODEL_NOT_READY", "The local VoxCPM2 model assets are missing or incomplete.",
-                       field="tts.model", stage="tts")
+    is_mlx = selection.device == "mlx"
+    if not (available_mlx_models() if is_mlx else available_models()):
+        message = (
+            "The local VoxCPM2 MLX 8-bit model assets are missing or incomplete."
+            if is_mlx
+            else "The local VoxCPM2 model assets are missing or incomplete."
+        )
+        raise ApiError(503, "MODEL_NOT_READY", message, field="tts.model", stage="tts")
+    selected_model_dir = mlx_model_directory() if is_mlx else model_directory()
     for name in ("transcript", "translation"):
         path = context.input_files.get(name)
         if path is None or not path.is_file() or path.stat().st_size == 0:
@@ -189,7 +213,7 @@ def run(context: StageContext, progress: Callable[[float | None, str], None], *,
 
     result = _run_media(
         [sys.executable, str(Path(__file__).with_name("tts_process.py")),
-         "--model-path", str(model_directory().resolve()), "--request-path", str(request_path.resolve()),
+         "--model-path", str(selected_model_dir.resolve()), "--request-path", str(request_path.resolve()),
          "--device", selection.device],
         check_cancel=context.check_cancel,
         on_stdout_line=_on_tts_stdout,

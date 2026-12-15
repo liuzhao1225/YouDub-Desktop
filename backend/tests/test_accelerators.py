@@ -82,4 +82,48 @@ def test_cuda_reports_memory_gb_and_voxcpm_hardware_guidance(monkeypatch):
     assert a.voxcpm_hardware_guidance({'backend': 'cuda', 'name': 'RTX 3050', 'memory_gb': 6.0})['tier'] == 'low'
     assert a.voxcpm_hardware_guidance({'backend': 'mps', 'name': 'Apple MPS', 'memory_gb': 32.0})['tier'] == 'recommended'
     assert a.voxcpm_hardware_guidance({'backend': 'mps', 'name': 'Apple MPS', 'memory_gb': 16.0})['tier'] == 'tight'
+    assert a.voxcpm_hardware_guidance({'backend': 'mlx', 'name': 'Apple MLX', 'memory_gb': 16.0})['tier'] == 'recommended'
+    assert a.voxcpm_hardware_guidance({'backend': 'mlx', 'name': 'Apple MLX', 'memory_gb': 8.0})['tier'] == 'tight'
+    assert a.voxcpm_hardware_guidance({'backend': 'mlx', 'name': 'Apple MLX', 'memory_gb': 6.0})['tier'] == 'low'
     assert a.voxcpm_hardware_guidance({'backend': 'cpu', 'name': 'CPU'})['tier'] == 'cpu'
+
+
+@pytest.mark.parametrize('failed', [False, True])
+def test_mlx_devices_exercises_apple_silicon_runtime(monkeypatch, failed):
+    import sys
+
+    monkeypatch.setattr(a.platform, 'system', lambda: 'Darwin')
+    monkeypatch.setattr(a.platform, 'machine', lambda: 'arm64')
+    monkeypatch.setattr(a.importlib.util, 'find_spec', lambda name: object() if name in {'mlx', 'mlx_audio'} else None)
+    monkeypatch.setattr(a, '_apple_unified_memory_gb', lambda: 16.0)
+    monkeypatch.setitem(sys.modules, 'mlx', NS(core=NS()))
+    monkeypatch.setitem(sys.modules, 'mlx.core', NS())
+
+    def exercise_mlx(_mx):
+        if failed:
+            raise RuntimeError('Metal kernel failed')
+
+    monkeypatch.setattr(a, '_exercise_mlx', exercise_mlx)
+    devices = a.mlx_devices()
+    assert len(devices) == 1
+    assert devices[0]['id'] == 'mlx'
+    assert devices[0]['backend'] == 'mlx'
+    assert devices[0]['memory_gb'] == 16.0
+    assert devices[0]['available'] is (not failed)
+    if failed:
+        assert 'Metal kernel failed' in devices[0]['unavailable_reason']
+
+
+def test_detect_devices_inserts_mlx_before_cpu_preserving_torch_order(monkeypatch):
+    import sys
+
+    a.detect_devices.cache_clear()
+    try:
+        monkeypatch.setattr(a.importlib.util, 'find_spec', lambda name: object() if name == 'torch' else None)
+        monkeypatch.setitem(sys.modules, 'torch', fake_torch(mps=True))
+        monkeypatch.setattr(a, '_exercise', lambda _t, _d: None)
+        monkeypatch.setattr(a, 'mlx_devices', lambda: [{'id': 'mlx', 'name': 'Apple MLX', 'backend': 'mlx', 'available': True, 'unavailable_reason': None}])
+        devices = a.detect_devices()
+        assert [d['id'] for d in devices] == ['mps', 'mlx', 'cpu']
+    finally:
+        a.detect_devices.cache_clear()

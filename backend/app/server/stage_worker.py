@@ -32,12 +32,14 @@ def __getattr__(name: str):
     raise AttributeError(name)
 
 
-def _resolve_device(requested: str | None, *, allow_mps: bool) -> str:
+def _resolve_device(requested: str | None, *, allow_mps: bool, allow_mlx: bool = False) -> str:
     if requested and requested != "auto":
         return requested
     from ..accelerators import detect_devices
 
     available = [d["id"] for d in detect_devices() if d.get("available")]
+    if allow_mlx and "mlx" in available:
+        return "mlx"
     for candidate in available:
         if candidate.startswith("cuda:"):
             return candidate
@@ -89,7 +91,9 @@ def _base_task_config(spec: dict[str, Any]) -> TaskConfig:
     )
     tts_device = "cpu"
     if has_dubbing and operation == "speech.synthesize/v1":
-        tts_device = _resolve_device(requested, allow_mps=True)
+        from ..v1 import tts
+
+        tts_device = _resolve_device(requested, allow_mps=True, allow_mlx=bool(tts.available_mlx_models()))
     elif operation == "speech.reference/v1" and requested and requested != "auto":
         tts_device = requested
     sep_device = _resolve_device(requested, allow_mps=True) if need_sep and operation == "audio.separate/v1" else "cpu"

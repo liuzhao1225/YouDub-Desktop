@@ -7,15 +7,17 @@
     "download": { "modules": { "yt_dlp": "yt-dlp" } },
     "whisper": { "accelerated": true, "modules": { "torch": "torch", "torchaudio": "torchaudio", "whisper": "openai-whisper" } },
     "voxcpm": { "accelerated": true, "modules": { "torch": "torch", "torchaudio": "torchaudio", "torchcodec": "torchcodec", "voxcpm": "voxcpm", "transformers": "transformers", "librosa": "librosa", "einops": "einops", "huggingface_hub": "huggingface-hub", "safetensors": "safetensors", "tqdm": "tqdm" } },
+    "voxcpm_mlx": { "modules": { "mlx": "mlx", "mlx_audio": "mlx-audio" } },
     "demucs": { "accelerated": true, "modules": { "torch": "torch", "torchaudio": "torchaudio", "julius": "julius", "dora": "dora-search", "omegaconf": "omegaconf", "einops": "einops", "openunmix": "openunmix", "tqdm": "tqdm" } },
     "qwen_forced_aligner": { "accelerated": true, "modules": { "torch": "torch", "torchcodec": "torchcodec", "transformers": "transformers", "librosa": "librosa" } }
   },
-  "supportedVersions": { "voxcpm": ">=2.0.3", "transformers": ">=5.17,<6", "nltk": "==3.10.3", "pydantic": ">=2", "yt-dlp": ">=2026.8.19" },
+  "supportedVersions": { "voxcpm": ">=2.0.3", "mlx-audio": ">=0.6.11,<0.7", "transformers": ">=5.17,<6", "nltk": "==3.10.3", "pydantic": ">=2", "yt-dlp": ">=2026.8.19" },
   "providers": {
     "youdub.media": { "dependencyGroups": ["base", "media"] },
     "youdub.download": { "dependencyGroups": ["download", "media"] },
     "whisper": { "dependencyGroups": ["media", "whisper"], "model": { "id": "large-v3-turbo", "downloadId": "whisper" } },
     "voxcpm": { "dependencyGroups": ["media", "voxcpm"], "model": { "id": "VoxCPM2", "downloadId": "voxcpm" } },
+    "voxcpm_mlx": { "dependencyGroups": ["media", "voxcpm_mlx"], "optional": true, "model": { "id": "VoxCPM2-8bit", "downloadId": "voxcpm_mlx" } },
     "demucs": { "dependencyGroups": ["media", "demucs"], "model": { "id": "htdemucs", "downloadId": "demucs" } },
     "qwen_forced_aligner": { "dependencyGroups": ["media", "qwen_forced_aligner"], "model": { "id": "Qwen3-ForcedAligner-0.6B-hf", "downloadId": "qwen" } },
     "qwen_asr": { "dependencyGroups": ["media", "qwen_forced_aligner"], "optional": true, "model": { "id": "Qwen3-ASR-0.6B-hf", "downloadId": "qwen_asr:Qwen3-ASR-0.6B-hf" } }

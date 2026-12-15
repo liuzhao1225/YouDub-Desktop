@@ -1595,7 +1595,16 @@ class TaskRunner:
         if operation in _GPU_OPERATIONS and resolved_provider.get("device") in (None, "", "auto"):
             allow_mps = operation != "speech.transcribe/v1" or resolved_provider.get("id") == "qwen_asr"
             avail = [d["id"] for d in self.resources.detect_compute_devices() if d.get("available")]
-            chosen = next((d for d in avail if d.startswith("cuda:")), None)
+            chosen: str | None = None
+            if (
+                operation == "speech.synthesize/v1"
+                and resolved_provider.get("id") == "voxcpm"
+                and "mlx" in avail
+                and self.resources.is_model_ready("voxcpm_mlx")
+            ):
+                chosen = "mlx"
+            if chosen is None:
+                chosen = next((d for d in avail if d.startswith("cuda:")), None)
             if chosen is None and allow_mps and "mps" in avail:
                 chosen = "mps"
             resolved_provider["device"] = chosen or "cpu"

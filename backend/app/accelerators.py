@@ -59,6 +59,17 @@ def voxcpm_hardware_guidance(device: dict) -> dict:
             tier = "low"
         return {"backend": backend, "deviceName": name, "memoryGb": memory_gb, "tier": tier}
 
+    if backend == "mlx":
+        if memory_gb is None:
+            tier = "unknown"
+        elif memory_gb >= 15.5:
+            tier = "recommended"
+        elif memory_gb >= 7.5:
+            tier = "tight"
+        else:
+            tier = "low"
+        return {"backend": "mlx", "deviceName": name, "memoryGb": memory_gb, "tier": tier}
+
     if backend == "mps":
         if memory_gb is None:
             tier = "unknown"
@@ -218,12 +229,51 @@ def torch_devices(torch) -> list[dict]:
     return devices
 
 
+def _exercise_mlx(mx) -> None:
+    value = mx.ones((16, 16))
+    result = value @ value
+    mx.eval(result)
+    if int(result.sum().item()) != 4096:
+        raise RuntimeError("Apple MLX 运算结果不正确")
+
+
+def mlx_devices() -> list[dict]:
+    if platform.system() != "Darwin" or platform.machine().lower() not in {"arm64", "aarch64"}:
+        return []
+    if importlib.util.find_spec("mlx") is None or importlib.util.find_spec("mlx_audio") is None:
+        return []
+    reason: str | None = None
+    try:
+        import mlx.core as mx
+
+        _exercise_mlx(mx)
+    except Exception as exc:
+        reason = f"MLX 运算检查失败：{type(exc).__name__}: {exc}"
+    entry: dict = {
+        "id": "mlx",
+        "name": "Apple MLX",
+        "backend": "mlx",
+        "available": reason is None,
+        "unavailable_reason": reason,
+    }
+    unified_gb = _apple_unified_memory_gb()
+    if unified_gb is not None:
+        entry["memory_gb"] = unified_gb
+    return [entry]
+
+
 @lru_cache(maxsize=1)
 def detect_devices() -> list[dict]:
     if importlib.util.find_spec("torch") is None:
-        return [{"id": "cpu", "name": "CPU", "backend": "cpu", "available": True, "unavailable_reason": None}]
-    import torch  # A broken installed Torch must surface its import error.
-    return torch_devices(torch)
+        devices = [{"id": "cpu", "name": "CPU", "backend": "cpu", "available": True, "unavailable_reason": None}]
+    else:
+        import torch  # A broken installed Torch must surface its import error.
+        devices = torch_devices(torch)
+    mlx_entries = mlx_devices()
+    if mlx_entries:
+        # Insert Apple MLX ahead of CPU while preserving Torch accelerators' priority.
+        return [*devices[:-1], *mlx_entries, devices[-1]]
+    return devices
 
 
 def accelerator_status() -> dict:

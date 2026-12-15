@@ -15,7 +15,7 @@ OutputMode = Literal["subtitles", "dubbing", "both"]
 class ModelSelection(Contract):
     adapter: NonEmptyString
     model: NonEmptyString
-    device: Annotated[str, Field(pattern=r"^(cpu|cuda:[0-9]+|mps|remote)$")]
+    device: Annotated[str, Field(pattern=r"^(cpu|cuda:[0-9]+|mps|mlx|remote)$")]
 
 
 class AsrSelection(ModelSelection):

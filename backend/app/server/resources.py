@@ -330,10 +330,11 @@ class ResourceManager:
             return devices
         installed = self._probe_python_env(py)
         has_torch = bool(installed.get("torch"))
-        cache_key = f"{py}|torch={has_torch}"
+        has_mlx = bool(installed.get("mlx") and installed.get("mlx-audio"))
+        cache_key = f"{py}|torch={has_torch}|mlx={has_mlx}"
         if self._device_cache and self._device_cache[0] == cache_key:
             return self._device_cache[1]
-        if not has_torch:
+        if not has_torch and not has_mlx:
             self._device_cache = (cache_key, cpu_only)
             return cpu_only
         script = "import json; from backend.app.accelerators import detect_devices; print(json.dumps(detect_devices(), ensure_ascii=False))"
@@ -864,12 +865,27 @@ class ResourceManager:
         )
         return all(any(exists(name) for name in choices) for choices in groups)
 
+    def _voxcpm_mlx_files_present(self, root: Path) -> bool:
+        def exists(name: str) -> bool:
+            p = root / name
+            return p.is_file() and p.stat().st_size > 0
+
+        groups = (
+            ("config.json",),
+            ("tokenizer_config.json",),
+            ("tokenizer.json", "tokenizer.model"),
+            ("model.safetensors",),
+        )
+        return all(any(exists(name) for name in choices) for choices in groups)
+
     def is_model_ready(self, base_id: str, variant: str | None = None) -> bool:
         root = self.model_dir(base_id)
         if root is None or not root.is_dir():
             return False
         if base_id == "voxcpm":
             return self._voxcpm_files_present(root)
+        if base_id == "voxcpm_mlx":
+            return self._voxcpm_mlx_files_present(root)
         download_id = f"{base_id}:{variant}" if variant and self._has_variants(base_id) else base_id
         try:
             _, _, files = self._model_spec(download_id)
@@ -1086,8 +1102,12 @@ class ResourceManager:
 
     def _all_model_dicts(self, *, include_optional: bool = True) -> list[dict[str, Any]]:
         result: list[dict[str, Any]] = []
+        current_platform = _platform_key()
         for spec in self._models_manifest:
             if not include_optional and spec.get("optional"):
+                continue
+            platforms = spec.get("platforms")
+            if isinstance(platforms, list) and current_platform not in platforms:
                 continue
             result.append(self._model_status_dict(spec["id"], spec.get("variant")))
         return result
@@ -1256,7 +1276,7 @@ class ResourceManager:
                 **({"reason": " ".join(reasons)} if reasons else {}),
             }
 
-        if provider_id in {"whisper", "voxcpm", "demucs", "qwen", "qwen_forced_aligner", "qwen_asr"}:
+        if provider_id in {"whisper", "voxcpm", "voxcpm_mlx", "demucs", "qwen", "qwen_forced_aligner", "qwen_asr"}:
             base_id = "qwen" if provider_id in {"qwen", "qwen_forced_aligner"} else provider_id
             ff, fp = self.resolve_ffmpeg()
             req_key = "qwen_forced_aligner" if base_id == "qwen" else base_id
@@ -1266,6 +1286,13 @@ class ResourceManager:
             chosen_model = str(model or (spec.get("variant") if has_variants else ""))
             weights_ready = self.is_model_ready(base_id, chosen_model if has_variants else None)
             ready = bool(ff and fp) and not missing_pkgs and weights_ready
+            requested_device = str(sel.get("device") or "").strip()
+            if provider_id == "voxcpm" and requested_device in {"", "auto"} and not ready and bool(ff and fp):
+                mlx_available = any(d.get("id") == "mlx" and d.get("available") for d in self.detect_compute_devices())
+                if mlx_available and not self._missing_groups_for_provider("voxcpm_mlx") and self.is_model_ready("voxcpm_mlx"):
+                    ready = True
+                    missing_pkgs = []
+                    weights_ready = True
             reasons = []
             if not (ff and fp):
                 reasons.append("FFmpeg is missing.")
@@ -1538,7 +1565,7 @@ class ResourceManager:
 
     def selections_for_document(self, document: dict[str, Any]) -> list[dict[str, Any]]:
         selections: list[dict[str, Any]] = []
-        seen: set[tuple[str, str | None, str]] = set()
+        seen: set[tuple[str, str | None, str, str]] = set()
         nodes = document.get("nodes", [])
         nodes_by_id = {n.get("id"): n for n in nodes if isinstance(n, dict)}
         input_schemas = {
@@ -1556,14 +1583,22 @@ class ResourceManager:
                 if align_lang not in {"zh", "en"}:
                     continue
             provider_kind = "image" if ntype == "youdub.translateCover" else "llm" if ntype == "youdub.translate" else ""
+            raw_device = str(provider.get("device") or "").strip()
+            explicit_device = ""
+            if pid == "voxcpm":
+                if raw_device == "mlx":
+                    pid = "voxcpm_mlx"
+                elif raw_device and raw_device != "auto":
+                    explicit_device = raw_device
             model = provider.get("model")
-            key = (pid, str(model) if model else None, provider_kind)
+            key = (pid, str(model) if model else None, provider_kind, explicit_device)
             if pid and key not in seen:
                 seen.add(key)
                 selections.append({
                     "providerId": pid,
                     **({"model": model} if model else {}),
                     **({"providerKind": provider_kind} if provider_kind else {}),
+                    **({"device": explicit_device} if explicit_device else {}),
                 })
             if ntype == "youdub.translateCover":
                 nid = node.get("id")

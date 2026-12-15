@@ -19,9 +19,17 @@ def _lt(default: str, *, zh: str, ja: str) -> dict[str, Any]:
     return {"default": default, "translations": {"zh": zh, "ja": ja}}
 
 
-def _resolve_model_devices(resources: ResourceManager, *, allow_mps: bool) -> list[str]:
+def _resolve_model_devices(
+    resources: ResourceManager, *, allow_mps: bool, allow_mlx: bool = False,
+) -> list[str]:
     devices = resources.detect_compute_devices()
-    out = [d["id"] for d in devices if d.get("available") and (allow_mps or d["id"] != "mps")]
+    out = [
+        d["id"]
+        for d in devices
+        if d.get("available")
+        and (allow_mps or d["id"] != "mps")
+        and (allow_mlx or d["id"] != "mlx")
+    ]
     return out or ["cpu"]
 
 
@@ -91,7 +99,18 @@ def build_node_types(settings: SettingsStore, resources: ResourceManager) -> lis
     whisper_devices = _resolve_model_devices(resources, allow_mps=False)
     installed_whisper = set(resources.installed_whisper_variants())
     installed_qwen_asr = set(resources.installed_qwen_asr_variants())
-    voxcpm_ready = resources.is_model_ready("voxcpm")
+    voxcpm_torch_ready = resources.is_model_ready("voxcpm")
+    mlx_device_available = any(
+        d.get("id") == "mlx" and d.get("available") for d in resources.detect_compute_devices()
+    )
+    voxcpm_mlx_ready = mlx_device_available and resources.is_model_ready("voxcpm_mlx")
+    voxcpm_ready = voxcpm_torch_ready or voxcpm_mlx_ready
+    if voxcpm_mlx_ready and not voxcpm_torch_ready:
+        voxcpm_devices = ["mlx"]
+    elif voxcpm_mlx_ready:
+        voxcpm_devices = ["mlx", *[d for d in local_devices if d != "mlx"]]
+    else:
+        voxcpm_devices = local_devices
     demucs_ready = resources.is_model_ready("demucs")
     qwen_ready = resources.is_model_ready("qwen")
 
@@ -708,7 +727,7 @@ def build_node_types(settings: SettingsStore, resources: ResourceManager) -> lis
                         "name": "VoxCPM2",
                         "available": voxcpm_ready,
                         **({} if voxcpm_ready else {"unavailableReason": "VoxCPM2 model weights are missing."}),
-                        "devices": local_devices,
+                        "devices": voxcpm_devices,
                         "target_languages": ["zh", "en", "ja"],
                         "voice_modes": ["source_clone"],
                         "voices": [],

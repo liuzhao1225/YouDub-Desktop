@@ -719,3 +719,104 @@ def test_run_media_streams_stdout_lines_and_tts_reports_progress(context, monkey
     assert any("(1/2 clips)" in msg for _, msg in updates)
     assert any("(2/2 clips)" in msg for _, msg in updates)
     assert updates[-1][0] == 1.0
+
+
+def test_mlx_model_inventory_and_tts_run_routes_to_mlx_directory(context, model_process, tmp_path, monkeypatch):
+    mlx_dir = tmp_path / "VoxCPM2-8bit"
+    mlx_dir.mkdir()
+    for name in ("tokenizer_config.json", "tokenizer.json", "model.safetensors"):
+        (mlx_dir / name).write_bytes(b"mlx weights")
+    (mlx_dir / "config.json").write_text('{"architecture":"voxcpm2"}')
+    monkeypatch.setenv("YOUDUB_VOXCPM_MLX_MODEL_DIR", str(mlx_dir))
+    assert tts.available_mlx_models() == ["VoxCPM2"]
+
+    mlx_config = context.config.model_copy(deep=True)
+    mlx_config.tts.device = "mlx"
+    mlx_context = replace(context, config=mlx_config)
+    prepared = prepare_references(mlx_context)
+    tts.run(mlx_context, lambda *args: None, prepared_references=prepared)
+    command = model_process.commands[0]
+    assert command[command.index("--model-path") + 1] == str(mlx_dir.resolve())
+    assert command[command.index("--device") + 1] == "mlx"
+
+    # Missing MLX model fails cleanly even when PyTorch model exists.
+    (mlx_dir / "model.safetensors").unlink()
+    assert tts.available_mlx_models() == []
+    with pytest.raises(ApiError, match="MLX 8-bit"):
+        tts.run(mlx_context, lambda *args: None, prepared_references=prepared)
+
+
+def test_child_mlx_backend_enforces_short_and_long_reference_contract_and_clears_cache(context, tmp_path, monkeypatch, capsys):
+    mlx_dir = tmp_path / "VoxCPM2-8bit"
+    mlx_dir.mkdir()
+    (mlx_dir / "config.json").write_text('{"architecture":"voxcpm2"}')
+
+    short_ref = tmp_path / "short.wav"
+    long_ref = tmp_path / "long.wav"
+    sf.write(short_ref, np.full(16000 * 3, 0.1, dtype=np.float32), 16000, subtype="PCM_16")
+    sf.write(long_ref, np.full(16000 * 20, 0.1, dtype=np.float32), 16000, subtype="PCM_16")
+    out_short = tmp_path / "out_short.wav"
+    out_long = tmp_path / "out_long.wav"
+    req_path = tmp_path / "mlx_request.json"
+    req_path.write_text(json.dumps({
+        "clips": [
+            {"segment_id": "s1", "text": "短参考句。", "reference_path": str(short_ref), "reference_text": "Short transcript", "output_path": str(out_short)},
+            {"segment_id": "s2", "text": "长参考句。", "reference_path": str(long_ref), "reference_text": "Long transcript", "output_path": str(out_long)},
+        ]
+    }), encoding="utf-8")
+
+    calls: list[dict] = []
+    excerpt_durations: list[float] = []
+    cleared = 0
+
+    def fake_clear_cache():
+        nonlocal cleared
+        cleared += 1
+
+    class FakeMlxModel:
+        sample_rate = 48000
+
+        def generate(self, **kwargs):
+            calls.append(dict(kwargs))
+            if "ref_audio" in kwargs:
+                info = sf.info(kwargs["ref_audio"])
+                excerpt_durations.append(info.frames / info.samplerate)
+            # Include minor overshoot (1.02) on first clip to verify safe clipping to [-1, 1].
+            val = 1.02 if len(calls) == 1 else 0.25
+            yield SimpleNamespace(audio=np.full(4800, val, dtype=np.float32))
+
+    fake_mx = SimpleNamespace(clear_cache=fake_clear_cache)
+    fake_utils = SimpleNamespace(load_model=lambda path: FakeMlxModel())
+    monkeypatch.setitem(sys.modules, "mlx", SimpleNamespace(core=fake_mx))
+    monkeypatch.setitem(sys.modules, "mlx.core", fake_mx)
+    monkeypatch.setitem(sys.modules, "mlx_audio", SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "mlx_audio.tts", SimpleNamespace(utils=fake_utils))
+    monkeypatch.setitem(sys.modules, "mlx_audio.tts.utils", fake_utils)
+
+    rc = tts_process.main(["--model-path", str(mlx_dir), "--request-path", str(req_path), "--device", "mlx"])
+    assert rc == 0
+    assert cleared == 2
+    assert len(calls) == 2
+    assert calls[0]["prompt_audio"] == str(short_ref)
+    assert calls[0]["prompt_text"] == "Short transcript"
+    assert "ref_audio" not in calls[0]
+    assert calls[0]["max_tokens"] == tts_process._MAX_GENERATION_PATCHES
+    assert "ref_audio" in calls[1]
+    assert "prompt_audio" not in calls[1] and "prompt_text" not in calls[1]
+    assert excerpt_durations == [15.0]
+
+    lines = [json.loads(line) for line in capsys.readouterr().out.strip().splitlines()]
+    assert lines[0] == {"event": "loaded", "device": "mlx", "total": 2}
+    assert lines[1]["event"] == "clip" and lines[1]["done"] == 1
+    assert lines[2]["event"] == "clip" and lines[2]["done"] == 2
+    assert sf.info(out_short).samplerate == 48000 and sf.info(out_long).samplerate == 48000
+
+
+@pytest.mark.parametrize("bad_audio", [
+    np.array([], dtype=np.float32),
+    np.array([np.nan, 0.1], dtype=np.float32),
+    np.full(4800, 2.5, dtype=np.float32),
+])
+def test_prepare_mlx_waveform_rejects_empty_nonfinite_or_divergent_audio(bad_audio):
+    with pytest.raises(ValueError, match="empty or invalid"):
+        tts_process._prepare_mlx_waveform(bad_audio)

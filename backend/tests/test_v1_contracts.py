@@ -38,6 +38,9 @@ def test_clone_and_background_require_separation(config):
         TaskConfig.model_validate(config)
     config["separation"] = {"adapter": "sep", "model": "sep-model", "device": "cpu"}
     assert TaskConfig.model_validate(config).tts.voice.mode == "source_clone"
+    config["tts"]["device"] = "mlx"
+    assert TaskConfig.model_validate(config).tts.device == "mlx"
+    config["tts"]["device"] = "cpu"
     config["tts"]["voice"] = {"mode": "preset", "id": "voice-1"}
     with pytest.raises(ValidationError, match="not used"):
         TaskConfig.model_validate(config)

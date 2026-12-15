@@ -15,7 +15,7 @@ export interface SetupModel {
   received: number; total: number; speed: number; diskBytes?: number; source?: string; error?: string; log?: string
 }
 export interface HardwareGuidance {
-  backend: 'cuda' | 'rocm' | 'mps' | 'cpu' | string
+  backend: 'cuda' | 'rocm' | 'mps' | 'mlx' | 'cpu' | string
   deviceName: string
   memoryGb?: number | null
   tier: 'recommended' | 'tight' | 'low' | 'cpu' | 'unknown'

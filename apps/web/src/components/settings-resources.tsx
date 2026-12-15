@@ -89,7 +89,7 @@ function formatHardwareGuidance(guidance: HardwareGuidance | null | undefined, t
   if (typeof guidance.memoryGb !== 'number' || guidance.memoryGb <= 0) return undefined
   const memory = formatMemoryGb(guidance.memoryGb)
   const device = guidance.deviceName
-  if (guidance.backend === 'mps') {
+  if (guidance.backend === 'mps' || guidance.backend === 'mlx') {
     if (guidance.tier === 'recommended') return tx('settings.resources.hardware.mpsRecommended', { device, memory })
     if (guidance.tier === 'tight') return tx('settings.resources.hardware.mpsTight', { device, memory })
     if (guidance.tier === 'low') return tx('settings.resources.hardware.mpsLow', { device, memory })
@@ -104,7 +104,7 @@ function formatHardwareGuidance(guidance: HardwareGuidance | null | undefined, t
 function formatDubbingHardwareHint(guidance: HardwareGuidance | null | undefined, tx: TranslateFn): string | undefined {
   if (!guidance) return undefined
   if (guidance.tier === 'cpu') return tx('settings.resources.hardware.dubbingCpuHint')
-  if (guidance.backend === 'mps' || typeof guidance.memoryGb !== 'number' || guidance.memoryGb <= 0) return undefined
+  if (guidance.backend === 'mps' || guidance.backend === 'mlx' || typeof guidance.memoryGb !== 'number' || guidance.memoryGb <= 0) return undefined
   const memory = formatMemoryGb(guidance.memoryGb)
   if (guidance.tier === 'tight') return tx('settings.resources.hardware.dubbingTightHint', { memory })
   if (guidance.tier === 'low') return tx('settings.resources.hardware.dubbingLowHint', { memory })

@@ -3,7 +3,7 @@
 export type ModelSelection = {
   adapter: string
   model: string
-  device: "cpu" | `cuda:${number}` | "mps" | "remote"
+  device: "cpu" | `cuda:${number}` | "mps" | "mlx" | "remote"
 }
 
 export type TtsSelection = ModelSelection & {

@@ -724,6 +724,8 @@ _FULL = _CORE | {"whisper", "demucs", "voxcpm", "qwen_forced_aligner"}
     (["qwen"], _CORE | {"qwen_forced_aligner"}),
     (["qwen_forced_aligner"], _CORE | {"qwen_forced_aligner"}),
     (["demucs", "voxcpm", "dependencies"], _CORE | {"demucs", "voxcpm"}),
+    (["voxcpm_mlx"], _CORE | {"voxcpm_mlx"}),
+    (["dependencies:voxcpm_mlx"], _CORE | {"voxcpm_mlx"}),
 ])
 async def test_install_only_requested_packages(tmp_path, monkeypatch, targets, expected):
     settings = SettingsStore(config_dir=tmp_path / "cfg")
@@ -748,3 +750,76 @@ async def test_install_only_requested_packages(tmp_path, monkeypatch, targets, e
     if expected:
         assert set(calls[0]) == expected
         assert len(calls[0]) == len(expected)
+
+
+def test_voxcpm_mlx_platform_visibility_and_workflow_routing(tmp_path, monkeypatch):
+    from backend.app.server import resources as res_mod
+    from backend.app.server.workflows import build_node_types
+
+    settings = SettingsStore(config_dir=tmp_path / "cfg")
+    settings.configure_data_dir(str(tmp_path / "data"))
+    rm = ResourceManager(settings, EventHub())
+
+    monkeypatch.setattr(res_mod, "_platform_key", lambda: "win32-x64")
+    assert all(m["id"] != "voxcpm_mlx" for m in rm._all_model_dicts())
+
+    monkeypatch.setattr(res_mod, "_platform_key", lambda: "darwin-arm64")
+    mlx_entry = next(m for m in rm._all_model_dicts() if m["id"] == "voxcpm_mlx")
+    assert mlx_entry["optional"] is True
+    assert mlx_entry["status"] == "pending"
+
+    mlx_root = rm.model_dir("voxcpm_mlx")
+    assert mlx_root is not None
+    mlx_root.mkdir(parents=True)
+    for name in ("config.json", "tokenizer_config.json", "tokenizer.json", "model.safetensors"):
+        (mlx_root / name).write_bytes(b"ok")
+    assert rm.is_model_ready("voxcpm_mlx") is True
+    assert rm.is_model_ready("voxcpm") is False
+
+    monkeypatch.setattr(rm, "detect_compute_devices", lambda: [
+        {"id": "mps", "name": "Apple MPS", "backend": "mps", "available": True, "unavailable_reason": None},
+        {"id": "mlx", "name": "Apple MLX", "backend": "mlx", "available": True, "unavailable_reason": None},
+        {"id": "cpu", "name": "CPU", "backend": "cpu", "available": True, "unavailable_reason": None},
+    ])
+    node_types = {n["type"]: n for n in build_node_types(settings, rm)}
+    assert "mlx" not in node_types["youdub.transcribe"]["provider"]["models"][0]["devices"]
+    assert "mlx" not in node_types["youdub.separate"]["provider"]["models"][0]["devices"]
+    synth_provider = node_types["youdub.synthesize"]["provider"]
+    assert synth_provider["ready"] is True
+    assert synth_provider["models"][0]["devices"] == ["mlx"]
+
+    # Document preflight maps explicit device="mlx" to voxcpm_mlx, allows MLX fallback
+    # only for automatic device selection, and keeps explicit cpu/mps requiring PyTorch VoxCPM2.
+    monkeypatch.setattr(rm, "resolve_ffmpeg", lambda: ("/usr/bin/ffmpeg", "/usr/bin/ffprobe"))
+    monkeypatch.setattr(rm, "resolve_ffmpeg_with_source", lambda: ("/usr/bin/ffmpeg", "/usr/bin/ffprobe", "system"))
+    monkeypatch.setattr(rm, "compute_python", lambda: "/venv/bin/python")
+    monkeypatch.setattr(rm, "compute_accelerator_status", lambda: {"installed": True, "detail": "Backend: mps"})
+    monkeypatch.setattr(
+        rm,
+        "_probe_python_env",
+        lambda _py: {"soundfile": "1", "numpy": "1", "mlx": "1", "mlx-audio": "0.6.11"},
+    )
+
+    def _doc_for_device(device: str):
+        return {
+            "nodes": [
+                {"id": "s", "type": "youdub.synthesize", "provider": {"id": "voxcpm", "model": "VoxCPM2", "device": device}},
+            ],
+            "inputs": [],
+            "edges": [],
+        }
+
+    assert rm.selections_for_document(_doc_for_device("mlx")) == [{"providerId": "voxcpm_mlx", "model": "VoxCPM2"}]
+    assert rm.check_document(_doc_for_device("mlx"))["status"] == "ready"
+    assert rm.check_document(_doc_for_device("auto"))["status"] == "ready"
+
+    explicit_mps_sels = rm.selections_for_document(_doc_for_device("mps"))
+    assert explicit_mps_sels == [{"providerId": "voxcpm", "model": "VoxCPM2", "device": "mps"}]
+    mps_check = rm.check_document(_doc_for_device("mps"))
+    assert mps_check["status"] == "missing"
+    assert mps_check["requirements"][0]["ready"] is False
+    assert mps_check["requirements"][0]["downloadId"] == "voxcpm"
+
+    cpu_check = rm.check_document(_doc_for_device("cpu"))
+    assert cpu_check["status"] == "missing"
+    assert cpu_check["requirements"][0]["ready"] is False

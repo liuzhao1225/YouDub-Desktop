@@ -17,6 +17,7 @@ _DECODE_FRAMES = 64
 _REFERENCE_SECONDS = 15
 # VoxCPM2 generates 6.25 patches per second and also applies its own text-length limit.
 _MAX_GENERATION_PATCHES = 1024
+_MLX_MAX_PEAK = 2.0
 
 
 def _configure_audio_vae(tts_model) -> None:
@@ -61,14 +62,59 @@ def _configure_audio_vae(tts_model) -> None:
 
 def _release_clip_memory(device: str) -> None:
     gc.collect()
+    backend = device.partition(":")[0]
+    if backend == "mlx":
+        mx = sys.modules.get("mlx.core")
+        if mx is not None:
+            clear_cache = getattr(mx, "clear_cache", None)
+            if callable(clear_cache):
+                clear_cache()
+        return
     torch = sys.modules.get("torch")
     if torch is None:
         return
-    backend = device.partition(":")[0]
     if backend == "cuda" and torch.cuda.is_available():
         torch.cuda.empty_cache()
     elif backend == "mps" and torch.backends.mps.is_available():
         torch.mps.empty_cache()
+
+
+def _prepare_mlx_waveform(audio):
+    import numpy as np
+
+    waveform = np.asarray(audio, dtype=np.float32)
+    if waveform.ndim != 1 or waveform.size == 0 or not np.isfinite(waveform).all():
+        raise ValueError("VoxCPM2 returned an empty or invalid mono waveform")
+    peak = float(np.max(np.abs(waveform)))
+    if peak > _MLX_MAX_PEAK:
+        raise ValueError("VoxCPM2 returned an empty or invalid mono waveform")
+    if peak > 1.0:
+        waveform = np.clip(waveform, -1.0, 1.0)
+    return waveform
+
+
+def _generate_mlx_clip(model, clip: dict, sample_rate: int) -> None:
+    import soundfile as sf
+
+    output = Path(clip["output_path"])
+    with TemporaryDirectory(prefix=".voxcpm-mlx-", dir=output.parent) as scratch:
+        with sf.SoundFile(clip["reference_path"]) as reference:
+            limit = _REFERENCE_SECONDS * reference.samplerate
+            if reference.frames <= limit:
+                prompt = {"prompt_audio": clip["reference_path"], "prompt_text": clip["reference_text"]}
+            else:
+                excerpt = Path(scratch) / "reference.wav"
+                sf.write(excerpt, reference.read(limit, dtype="float32"), reference.samplerate, subtype="FLOAT")
+                prompt = {"ref_audio": str(excerpt)}
+        result = next(model.generate(
+            text=clip["text"], **prompt, max_tokens=_MAX_GENERATION_PATCHES,
+            min_tokens=2, inference_timesteps=10, cfg_value=2.0,
+        ))
+        waveform = _prepare_mlx_waveform(result.audio)
+        staged = Path(scratch) / "clip.wav"
+        sf.write(staged, waveform, sample_rate, format="WAV", subtype="PCM_16")
+        os.replace(staged, output)
+        del result, waveform
 
 
 def _generate_clip(model, clip: dict, sample_rate: int) -> None:
@@ -102,7 +148,7 @@ def _generate_clip(model, clip: dict, sample_rate: int) -> None:
 def _exception_detail(exc: Exception, device: str) -> str:
     detail = " ".join(str(exc).split())[:400]
     hint = ""
-    if ((device.startswith("cuda") or device == "mps")
+    if ((device.startswith("cuda") or device in {"mps", "mlx"})
             and (type(exc).__name__ == "OutOfMemoryError" or "out of memory" in detail.lower())):
         hint = " Free GPU memory or select the CPU device."
     return f"{type(exc).__name__}: {detail}{hint}"
@@ -147,35 +193,55 @@ def main(argv: list[str] | None = None) -> int:
     # VoxCPM's tokenizer loader also stays offline when resolving optional files.
     os.environ["HF_HUB_OFFLINE"] = "1"
     os.environ["TRANSFORMERS_OFFLINE"] = "1"
-    sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
-    from backend.app.config import configure_windows_ffmpeg_dll_directory
-    configure_windows_ffmpeg_dll_directory()
+    is_mlx = options.device == "mlx"
+    if not is_mlx:
+        sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
+        from backend.app.config import configure_windows_ffmpeg_dll_directory
+        configure_windows_ffmpeg_dll_directory()
     if sys.platform in ("win32", "linux") and not os.environ.get("PYTORCH_ALLOC_CONF"):
         allocator = "max_split_size_mb:128" if sys.platform == "win32" else "expandable_segments:True"
         os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", allocator)
-    try:
-        # Check WAV I/O before loading model weights or emitting a ready event.
-        import soundfile  # noqa: F401
-        from voxcpm import VoxCPM
-    except ImportError:
-        return _fail("MODEL_NOT_READY", "Install VoxCPM2 and its audio dependencies in the backend environment.")
-    try:
-        model = VoxCPM.from_pretrained(
-            str(model_path), local_files_only=True, load_denoiser=False, optimize=False, device=options.device,
-        )
-        _configure_audio_vae(model.tts_model)
-        sample_rate = model.tts_model.sample_rate
-        if type(sample_rate) is not int or sample_rate <= 0:
-            raise ValueError("Invalid model output sample rate")
-    except Exception as exc:
-        traceback.print_exc()
-        return _fail("MODEL_NOT_READY", f"The local VoxCPM2 model could not be loaded. {_exception_detail(exc, options.device)}")
-    device_name = str(getattr(getattr(model, "tts_model", None), "device", None) or options.device)
+    if is_mlx:
+        try:
+            import soundfile  # noqa: F401
+            from mlx_audio.tts.utils import load_model
+        except ImportError:
+            return _fail("MODEL_NOT_READY", "Install mlx-audio (>=0.6.11) and its audio dependencies in the backend environment.")
+        try:
+            model = load_model(model_path)
+            sample_rate = int(model.sample_rate)
+            if sample_rate <= 0:
+                raise ValueError("Invalid model output sample rate")
+        except Exception as exc:
+            traceback.print_exc()
+            return _fail("MODEL_NOT_READY", f"The local VoxCPM2 MLX model could not be loaded. {_exception_detail(exc, options.device)}")
+        device_name = "mlx"
+        generate_clip = _generate_mlx_clip
+    else:
+        try:
+            # Check WAV I/O before loading model weights or emitting a ready event.
+            import soundfile  # noqa: F401
+            from voxcpm import VoxCPM
+        except ImportError:
+            return _fail("MODEL_NOT_READY", "Install VoxCPM2 and its audio dependencies in the backend environment.")
+        try:
+            model = VoxCPM.from_pretrained(
+                str(model_path), local_files_only=True, load_denoiser=False, optimize=False, device=options.device,
+            )
+            _configure_audio_vae(model.tts_model)
+            sample_rate = model.tts_model.sample_rate
+            if type(sample_rate) is not int or sample_rate <= 0:
+                raise ValueError("Invalid model output sample rate")
+        except Exception as exc:
+            traceback.print_exc()
+            return _fail("MODEL_NOT_READY", f"The local VoxCPM2 model could not be loaded. {_exception_detail(exc, options.device)}")
+        device_name = str(getattr(getattr(model, "tts_model", None), "device", None) or options.device)
+        generate_clip = _generate_clip
     print(json.dumps({"event": "loaded", "device": device_name, "total": len(clips)}), flush=True)
     for index, clip in enumerate(clips, start=1):
         failure: str | None = None
         try:
-            _generate_clip(model, clip, sample_rate)
+            generate_clip(model, clip, sample_rate)
         except Exception as exc:
             traceback.print_exc()
             failure = (
