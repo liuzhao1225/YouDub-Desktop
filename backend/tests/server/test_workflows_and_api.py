@@ -1964,6 +1964,27 @@ def test_workspace_switch_corrupt_sqlite_stays_atomic_and_switch_recovers_stale_
     assert client.patch("/api/settings", json={"data_dir": str(orig_data)}).status_code == 200
 
 
+def test_workspace_switch_rolls_back_database_when_settings_save_fails(workspace, monkeypatch, tmp_path):
+    runner, client = workspace
+    orig_data = (tmp_path / "data").resolve()
+    next_dir = (tmp_path / "next-ws").resolve()
+    next_dir.mkdir()
+
+    def failing_save():
+        raise OSError("disk full")
+
+    monkeypatch.setattr(runner.settings, "save", failing_save)
+    with pytest.raises(OSError, match="disk full"):
+        client.patch("/api/settings", json={"data_dir": str(next_dir)})
+    assert runner.settings.data_path() == orig_data
+    assert runner.db.db_path == orig_data / "youdub.sqlite"
+
+    with pytest.raises(OSError, match="disk full"):
+        client.post("/api/setup", json={"action": "configure", "path": str(next_dir)})
+    assert runner.settings.data_path() == orig_data
+    assert runner.db.db_path == orig_data / "youdub.sqlite"
+
+
 def test_discard_import_blocks_in_flight_upload_and_cleans_leftover_dir(workspace, monkeypatch, tmp_path):
     from concurrent.futures import ThreadPoolExecutor
     from threading import Event

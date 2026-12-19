@@ -56,3 +56,30 @@ test('install and quit only bypass confirmation for verified idle work', async (
   assert.equal(await quit.prepare(), true)
   assert.equal(stops, 1)
 })
+
+test('unsaved renderer changes cancel quit before stopping services', async () => {
+  const events: string[] = []
+  let allowDiscard = false
+  const quit = new QuitCoordinator(
+    async () => {
+      events.push('query')
+      return Response.json({ activeTasks: 0, preparingResources: false })
+    },
+    async () => assert.fail('idle backend should not prompt for active tasks'),
+    async () => { events.push('shutdown') },
+    () => { events.push('quit') },
+    async () => {
+      events.push('unsaved')
+      return allowDiscard
+    },
+  )
+
+  assert.equal(await quit.prepare(), false)
+  assert.equal(quit.quitting, false)
+  assert.deepEqual(events, ['unsaved'])
+
+  allowDiscard = true
+  assert.equal(await quit.prepare(), true)
+  assert.equal(quit.quitting, true)
+  assert.deepEqual(events, ['unsaved', 'unsaved', 'query', 'shutdown'])
+})

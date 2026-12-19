@@ -275,6 +275,12 @@ def create_app(
             )
         return data_changed
 
+    def _rollback_storage(previous_dir: Path | None) -> None:
+        if previous_dir is not None:
+            _sync_storage(previous_dir)
+        else:
+            db.close()
+
     @app.post("/api/setup")
     async def post_setup(request: Request) -> dict[str, Any]:
         body = await request.json()
@@ -282,7 +288,11 @@ def create_app(
         if payload.get("action") == "configure":
             raw_path = payload.get("path")
             _guard_data_dir_switch(str(raw_path) if raw_path is not None else None)
-        state = resources.handle_setup_post(payload, on_data_dir_ready=_sync_storage)
+        state = resources.handle_setup_post(
+            payload,
+            on_data_dir_ready=_sync_storage,
+            on_data_dir_rollback=_rollback_storage,
+        )
         _sync_storage()
         return state
 
@@ -297,6 +307,7 @@ def create_app(
             await asyncio.to_thread(resources.validate_ffmpeg_path, body.ffmpeg_path)
         if not body.clear_youtube_cookies and body.youtube_cookies is not None:
             settings.validate_youtube_cookies(body.youtube_cookies)
+        previous_data_dir = settings.data_path()
         data_changed = _guard_data_dir_switch(body.data_dir)
         prepared_data_dir: Path | None = None
         if body.data_dir is not None:
@@ -305,15 +316,20 @@ def create_app(
                 # Open the target SQLite database before persisting data_dir so a
                 # corrupt target database never splits DB vs task files across workspaces.
                 _sync_storage(prepared_data_dir)
-        settings.update_general(
-            ui_language=body.ui_language,
-            theme=body.theme,
-            data_dir=str(prepared_data_dir) if prepared_data_dir is not None else None,
-            proxy_url=body.proxy_url,
-            ffmpeg_path=body.ffmpeg_path,
-            youtube_cookies=body.youtube_cookies,
-            clear_youtube_cookies=body.clear_youtube_cookies,
-        )
+        try:
+            settings.update_general(
+                ui_language=body.ui_language,
+                theme=body.theme,
+                data_dir=str(prepared_data_dir) if prepared_data_dir is not None else None,
+                proxy_url=body.proxy_url,
+                ffmpeg_path=body.ffmpeg_path,
+                youtube_cookies=body.youtube_cookies,
+                clear_youtube_cookies=body.clear_youtube_cookies,
+            )
+        except BaseException:
+            if data_changed:
+                _rollback_storage(previous_data_dir)
+            raise
         if body.ffmpeg_path is not None:
             await asyncio.to_thread(resources.ffmpeg_path_changed)
         elif data_changed:

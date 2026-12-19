@@ -403,6 +403,45 @@ function refreshApplicationMenu(): void {
   Menu.setApplicationMenu(Menu.buildFromTemplate(template))
 }
 
+let unsavedUnloadConfirmedUntil = 0
+
+function confirmUnsavedDialogOptions(): Electron.MessageBoxOptions {
+  const { messages } = getDesktopLocale()
+  return {
+    type: 'warning',
+    buttons: [messages.discardChangesButton, messages.cancelButton],
+    defaultId: 1,
+    cancelId: 1,
+    noLink: true,
+    title: 'YouDub',
+    message: messages.quitUnsavedMessage,
+    detail: messages.quitUnsavedDetail,
+  }
+}
+
+async function confirmUnsavedRendererChanges(): Promise<boolean> {
+  if (unsavedUnloadConfirmedUntil > Date.now()) {
+    unsavedUnloadConfirmedUntil = 0
+    return true
+  }
+  unsavedUnloadConfirmedUntil = 0
+  const win = getLiveWindow()
+  if (!win || win.webContents.isDestroyed()) return true
+  let hasUnsaved = false
+  try {
+    hasUnsaved = Boolean(
+      await win.webContents.executeJavaScript(
+        '!window.dispatchEvent(new Event("beforeunload", { cancelable: true }))',
+      ),
+    )
+  } catch {
+    return true
+  }
+  if (!hasUnsaved) return true
+  const result = await showDesktopDialog(confirmUnsavedDialogOptions())
+  return result.response === 0
+}
+
 const quit = new QuitCoordinator(
   () => fetch(`${backendUrl}/api/system/active-work`, {
     headers: authToken ? { Authorization: `Bearer ${authToken}` } : {},
@@ -424,6 +463,7 @@ const quit = new QuitCoordinator(
   },
   shutdownServices,
   () => app.quit(),
+  confirmUnsavedRendererChanges,
 )
 
 function setupUpdater(): DesktopUpdateManager {
@@ -515,9 +555,21 @@ function createWindow(loadUrl: string): BrowserWindow {
   })
   win.on('enter-full-screen', () => win.webContents.send('youdub:fullscreen', true))
   win.on('leave-full-screen', () => win.webContents.send('youdub:fullscreen', false))
+  win.webContents.on('did-start-navigation', () => {
+    unsavedUnloadConfirmedUntil = 0
+  })
   win.webContents.on('will-prevent-unload', (event) => {
-    // Once shutdown has already started or completed, never strand a window against a dead backend.
-    if (quit.quitting) event.preventDefault()
+    // Once shutdown has already started or completed (after unsaved-changes confirmation),
+    // never strand a window against a dead backend.
+    if (quit.quitting) {
+      event.preventDefault()
+      return
+    }
+    const response = dialog.showMessageBoxSync(win, confirmUnsavedDialogOptions())
+    if (response === 0) {
+      unsavedUnloadConfirmedUntil = Date.now() + 2000
+      event.preventDefault()
+    }
   })
   if (process.platform !== 'darwin') win.on('close', quit.intercept)
   win.on('closed', () => {

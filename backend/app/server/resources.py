@@ -1172,6 +1172,7 @@ class ResourceManager:
         body: dict[str, Any],
         *,
         on_data_dir_ready: Callable[[Path], None] | None = None,
+        on_data_dir_rollback: Callable[[Path | None], None] | None = None,
     ) -> dict[str, Any]:
         action = body.get("action")
         if action == "configure":
@@ -1179,10 +1180,16 @@ class ResourceManager:
             p = Path(raw_path).expanduser()
             if not p.is_absolute():
                 raise AppError(422, "INVALID_DIRECTORY", "Please choose an absolute directory path.")
+            previous_data_dir = self.settings.data_path()
             candidate = self.settings.prepare_data_dir(str(p))
             if on_data_dir_ready is not None:
                 on_data_dir_ready(candidate)
-            self.settings.commit_data_dir(candidate)
+            try:
+                self.settings.commit_data_dir(candidate)
+            except BaseException:
+                if on_data_dir_rollback is not None:
+                    on_data_dir_rollback(previous_data_dir)
+                raise
             self.invalidate_probe_cache()
             self.events.publish("settings.updated", self.settings.settings_view())
             self._emit_updated(force=True)

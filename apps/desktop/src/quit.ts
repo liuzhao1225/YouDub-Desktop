@@ -23,6 +23,7 @@ export class QuitCoordinator {
     private readonly confirm: (status: 'active' | 'unknown') => Promise<boolean>,
     private readonly shutdown: () => Promise<void>,
     private readonly quit: () => void,
+    private readonly confirmUnsaved?: () => Promise<boolean>,
   ) {}
 
   get quitting(): boolean {
@@ -42,6 +43,7 @@ export class QuitCoordinator {
     if (this.phase !== 'idle') return false
     this.phase = 'confirming'
     try {
+      if (this.confirmUnsaved && !(await this.confirmUnsaved())) return false
       const status = await workStatus(this.query)
       if (status !== 'idle' && !(await this.confirm(status))) return false
       if (this.quitting) return false
