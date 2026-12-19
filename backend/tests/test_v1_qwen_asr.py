@@ -409,6 +409,7 @@ def test_qwen_asr_process_emits_and_persists_alignment_warnings(monkeypatch, tmp
         AutoProcessor=_FakeProcessor,
         Qwen3ASRForConditionalGeneration=_FakeModel,
     )
+    monkeypatch.setitem(sys.modules, "librosa", SimpleNamespace(resample=lambda y, **_k: y))
     monkeypatch.setitem(sys.modules, "torch", fake_torch)
     monkeypatch.setitem(sys.modules, "transformers", fake_transformers)
     monkeypatch.setattr(forced_alignment_process, "load_forced_aligner", lambda *_a, **_k: (object(), object()))
