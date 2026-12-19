@@ -10,6 +10,7 @@ import sentencex
 from pydantic import ValidationError
 
 from ..v1.segments import Transcript, Translation
+from ..v1.subtitles import SRT_TIMESTAMP_RE, parse_timestamp_ms
 from .errors import AppError
 
 _MAX_DURATION_MS = 25_000
@@ -18,10 +19,6 @@ _MAX_CHARS = 350
 _MIN_PAUSE_MS = 350
 _BREAK_PUNCTUATION = tuple(",，;；:：、—–…。.?？!！")
 _CLOSING_PUNCTUATION = "\"'”’」』》）】)]"
-
-_SRT_TIMESTAMP_RE = re.compile(
-    r"^(\d{2,}):(\d{2}):(\d{2})[,.](\d{3})\s*-->\s*(\d{2,}):(\d{2}):(\d{2})[,.](\d{3})(?:\s.*)?$"
-)
 
 
 def _normalize_sentencex_lang(language: str | None) -> str:
@@ -40,6 +37,39 @@ def _strip_ws(text: str) -> str:
 
 def _bounds(words: list[dict[str, Any]]) -> tuple[int, int]:
     return min(w["start_ms"] for w in words), max(w["end_ms"] for w in words)
+
+
+def _bucket_speaker(words: list[dict[str, Any]]) -> str | None:
+    for word in words:
+        speaker = word.get("speaker_id")
+        if speaker is not None:
+            return speaker
+    return None
+
+
+def _speakers_compatible(first: str | None, second: str | None) -> bool:
+    return first is None or second is None or first == second
+
+
+def _split_speaker_boundaries(buckets: list[list[dict[str, Any]]]) -> list[list[dict[str, Any]]]:
+    """Never let a resegmented bucket span words from two distinct non-None speakers."""
+    result: list[list[dict[str, Any]]] = []
+    for bucket in buckets:
+        current: list[dict[str, Any]] = []
+        current_speaker: str | None = None
+        for word in bucket:
+            speaker = word.get("speaker_id")
+            if current and not _speakers_compatible(current_speaker, speaker):
+                result.append(current)
+                current = [word]
+                current_speaker = speaker
+            else:
+                current.append(word)
+                if speaker is not None:
+                    current_speaker = speaker
+        if current:
+            result.append(current)
+    return result
 
 
 def _split_long_bucket(words: list[dict[str, Any]], max_chars: int) -> list[list[dict[str, Any]]]:
@@ -80,8 +110,9 @@ def _merge_zero_duration(buckets: list[list[dict[str, Any]]], max_chars: int) ->
         if start == end:
             within_cap = []
             fallback = []
+            speaker_i = _bucket_speaker(buckets[i])
             for j in (i - 1, i + 1):
-                if 0 <= j < len(buckets):
+                if 0 <= j < len(buckets) and _speakers_compatible(speaker_i, _bucket_speaker(buckets[j])):
                     low, high = _bounds(buckets[j])
                     gap = abs(start - high) if j < i else abs(low - end)
                     chars = sum(w["size"] for w in buckets[i]) + sum(w["size"] for w in buckets[j])
@@ -91,7 +122,7 @@ def _merge_zero_duration(buckets: list[list[dict[str, Any]]], max_chars: int) ->
                         fallback.append((gap, j))
             # Prefer a neighbor within the soft size cap, but never leave an
             # unmerged zero-duration cue that would force fabricating +1 ms past
-            # the source audio end.
+            # the source audio end (unless neighbors belong to different speakers).
             candidates = within_cap or fallback
             if candidates:
                 _, nearest = min(candidates)
@@ -170,6 +201,7 @@ def resegment_whisper(raw_text: str, transcript: dict[str, Any]) -> dict[str, An
                     start = stop
             if start < len(all_words):
                 buckets.append(all_words[start:])
+            buckets = _split_speaker_boundaries(buckets)
 
     chunks = [chunk for bucket in buckets for chunk in _split_long_bucket(bucket, max_chars)]
     if buckets is source_buckets and len(chunks) == len(segments) and original_word_timings_valid:
@@ -195,18 +227,37 @@ def resegment_whisper(raw_text: str, transcript: dict[str, Any]) -> dict[str, An
             {"text": w["text"], "start_ms": w["start_ms"], "end_ms": w["end_ms"]}
             for w in bucket
         ]
+        bucket_speaker = _bucket_speaker(bucket)
+        prev_speaker = rebuilt[-1].get("speaker_id") if rebuilt else None
         if raw_end <= start_ms and rebuilt:
-            # Overlapping or clamped Whisper timestamps collapsed this bucket
-            # against the preceding cue; attach it rather than overshooting audio end.
-            rebuilt[-1]["text"] += "".join(w["text"] for w in bucket)
-            rebuilt[-1]["words"].extend(bucket_words)
-            rebuilt[-1]["end_ms"] = max(rebuilt[-1]["end_ms"], raw_end)
-            prev_end = rebuilt[-1]["end_ms"]
-            continue
-        end_ms = max(start_ms + 1, raw_end)
-        prev_end = end_ms
+            if _speakers_compatible(prev_speaker, bucket_speaker):
+                # Overlapping or clamped Whisper timestamps collapsed this bucket
+                # against the preceding cue; attach it rather than overshooting audio end.
+                rebuilt[-1]["text"] += "".join(w["text"] for w in bucket)
+                rebuilt[-1]["words"].extend(bucket_words)
+                rebuilt[-1]["end_ms"] = max(rebuilt[-1]["end_ms"], raw_end)
+                if bucket_speaker is not None and prev_speaker is None:
+                    rebuilt[-1]["speaker_id"] = bucket_speaker
+                prev_end = rebuilt[-1]["end_ms"]
+                continue
+            # Preserve speaker separation without pushing end_ms past raw_end (audio end).
+            prev_start = rebuilt[-1]["start_ms"]
+            if raw_end - prev_start >= 2:
+                if raw_start > prev_start and raw_start < raw_end:
+                    split = raw_start
+                else:
+                    split = prev_start + (raw_end - prev_start) // 2
+                rebuilt[-1]["end_ms"] = split
+                start_ms = split
+                end_ms = raw_end
+            else:
+                start_ms = min(raw_start, max(0, raw_end - 1)) if raw_end > 0 else 0
+                end_ms = max(start_ms + 1, raw_end)
+            prev_end = end_ms
+        else:
+            end_ms = max(start_ms + 1, raw_end)
+            prev_end = end_ms
 
-        speakers = [w["speaker_id"] for w in bucket if w.get("speaker_id")]
         seg_out: dict[str, Any] = {
             "id": f"segment-{len(rebuilt) + 1:06d}",
             "start_ms": start_ms,
@@ -214,18 +265,14 @@ def resegment_whisper(raw_text: str, transcript: dict[str, Any]) -> dict[str, An
             "text": "".join(w["text"] for w in bucket),
             "words": bucket_words,
         }
-        if speakers:
-            seg_out["speaker_id"] = speakers[0]
+        if bucket_speaker is not None:
+            seg_out["speaker_id"] = bucket_speaker
         rebuilt.append(seg_out)
 
     return {
         "detected_language": transcript["detected_language"],
         "segments": rebuilt,
     }
-
-
-def _parse_srt_ms(hours: str, minutes: str, seconds: str, millis: str) -> int:
-    return ((int(hours) * 60 + int(minutes)) * 60 + int(seconds)) * 1000 + int(millis)
 
 
 def parse_srt_transcript(content: str, *, language: str = "en") -> dict[str, Any]:
@@ -237,11 +284,11 @@ def parse_srt_transcript(content: str, *, language: str = "en") -> dict[str, Any
         if not lines:
             continue
         timing_idx = 1 if (lines[0].strip().isdigit() and len(lines) > 1) else 0
-        match = _SRT_TIMESTAMP_RE.match(lines[timing_idx].strip())
+        match = SRT_TIMESTAMP_RE.match(lines[timing_idx].strip())
         if match is None or timing_idx + 1 >= len(lines):
             raise AppError(422, "INVALID_SUBTITLES", f"Invalid SRT block near: {lines[0][:60]}")
-        start_ms = _parse_srt_ms(*match.groups()[:4])
-        end_ms = _parse_srt_ms(*match.groups()[4:])
+        start_ms = parse_timestamp_ms(*match.groups()[:4])
+        end_ms = parse_timestamp_ms(*match.groups()[4:])
         text = " ".join(line.strip() for line in lines[timing_idx + 1 :]).strip()
         if not text:
             raise AppError(422, "INVALID_SUBTITLES", "SRT cue contains empty text.")

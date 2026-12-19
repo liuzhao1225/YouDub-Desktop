@@ -15,7 +15,7 @@ from backend.app.v1 import asr, asr_process, media
 from backend.app.v1.contracts import TaskConfig
 from backend.app.v1.errors import ApiError, OperationCancelledError
 from backend.app.v1.steps import StageContext
-from backend.app.v1.segments import Transcript
+from backend.app.v1.segments import Transcript, normalize_asr_result
 
 
 @pytest.fixture
@@ -70,7 +70,7 @@ def test_catalog_uses_only_known_nonempty_local_checkpoint_metadata(tmp_path, mo
 
 def test_normalization_preserves_words_order_and_detected_language(raw_result):
     before = deepcopy(raw_result)
-    normalized = asr.normalize_result(raw_result)
+    normalized = normalize_asr_result(raw_result)
     assert normalized == {"detected_language": "en", "segments": [
         {"id": "segment-000001", "start_ms": 123, "end_ms": 1456, "text": " Hello. ", "speaker_id": "speaker-a",
          "words": [{"text": " Hello.", "start_ms": 123, "end_ms": 1456}]},
@@ -78,7 +78,7 @@ def test_normalization_preserves_words_order_and_detected_language(raw_result):
          "words": [{"text": " World!", "start_ms": 2000, "end_ms": 2990}]},
     ]}
     assert raw_result == before
-    assert asr.normalize_result(raw_result) == normalized
+    assert normalize_asr_result(raw_result) == normalized
 
 
 def word_result(words, *, speaker="narrator"):
@@ -96,7 +96,7 @@ def word_result(words, *, speaker="narrator"):
 def test_issue_184_fixtures_preserve_whisper_segments_and_words(fixture_name, expected_lang, expected_count, expected_starts):
     raw = json.loads((Path(__file__).parent / "fixtures" / fixture_name).read_text(encoding="utf-8"))
     before = deepcopy(raw)
-    normalized = asr.normalize_result(raw)
+    normalized = normalize_asr_result(raw)
     Transcript.model_validate(normalized)
     assert normalized["detected_language"] == expected_lang
     segments = normalized["segments"]
@@ -117,7 +117,7 @@ def test_words_outside_provider_segments_keep_original_timing():
     raw = word_result([(.2, .5, " First,"), (.8, 1.4, " second.")])
     raw["segments"][0].update(start=.3, end=1.2)
     before = deepcopy(raw)
-    segment = asr.normalize_result(raw)["segments"][0]
+    segment = normalize_asr_result(raw)["segments"][0]
     assert (segment["start_ms"], segment["end_ms"]) == (300, 1200)
     assert segment["text"] == raw["segments"][0]["text"]
     assert segment["speaker_id"] == "narrator"
@@ -132,7 +132,7 @@ def test_adapter_preserves_word_timing_for_consumer_validation():
     raw = word_result([(.2, .5, " First,"), (1.4, .8, " second.")])
     raw["segments"][0].update(start=.3, end=1.2)
     before = deepcopy(raw)
-    segment = asr.normalize_result(raw)["segments"][0]
+    segment = normalize_asr_result(raw)["segments"][0]
     assert segment["words"][1] == {"text": " second.", "start_ms": 1400, "end_ms": 800}
     assert raw == before
 
@@ -144,7 +144,7 @@ def test_provider_segments_preserve_absent_or_independent_words(words):
         seg["words"] = words
     raw = {"language": "en", "segments": [seg]}
     before = deepcopy(raw)
-    segment = asr.normalize_result(raw)["segments"][0]
+    segment = normalize_asr_result(raw)["segments"][0]
     assert segment["text"] == " One. Two."
     if words is None:
         assert "words" not in segment
@@ -168,7 +168,7 @@ def test_provider_segments_preserve_absent_or_independent_words(words):
 def test_invalid_results_are_explicit_errors_without_retiming(raw_result, change):
     change(raw_result)
     with pytest.raises(ApiError) as error:
-        asr.normalize_result(raw_result)
+        normalize_asr_result(raw_result)
     assert error.value.content["error"]["code"] == "INVALID_PROVIDER_RESULT"
 
 
@@ -186,7 +186,7 @@ def test_run_passes_config_checkpoint_and_vocals_and_keeps_full_raw_result(conte
         return subprocess.CompletedProcess(command, 0, "", "")
 
     monkeypatch.setenv("WHISPER_MODEL", "legacy-unselected-model")
-    monkeypatch.setattr(media, "_run_media", invoke)
+    monkeypatch.setattr(media, "run_media", invoke)
     progress = []
     result = asr.run(context, lambda value, message: progress.append((value, message)))
     command = commands[0]
@@ -196,7 +196,7 @@ def test_run_passes_config_checkpoint_and_vocals_and_keeps_full_raw_result(conte
     assert command[command.index("--device") + 1] == "cpu"
     assert command[command.index("--language") + 1] == "auto"
     assert json.loads(result.output_files["asr_raw"].read_text()) == raw_result
-    assert json.loads(result.output_files["transcript"].read_text()) == asr.normalize_result(raw_result)
+    assert json.loads(result.output_files["transcript"].read_text()) == normalize_asr_result(raw_result)
     assert progress[-1][0] == 1
 
 
@@ -208,7 +208,7 @@ def test_run_preserves_provider_timestamps_past_media_end(context, monkeypatch):
         Path(command[command.index("--output-path") + 1]).write_text(json.dumps(raw))
         return subprocess.CompletedProcess(command, 0, "", "")
 
-    monkeypatch.setattr(media, "_run_media", invoke)
+    monkeypatch.setattr(media, "run_media", invoke)
     result = asr.run(context, lambda *_: None)
     transcript = json.loads(result.output_files["transcript"].read_text())
     assert transcript["segments"][-1]["end_ms"] == 2962
@@ -220,7 +220,7 @@ def test_run_preserves_provider_timestamps_past_media_end(context, monkeypatch):
 def test_run_rejects_missing_inputs_before_starting_model(context, monkeypatch, missing):
     path = asr.model_directory() / "small.pt" if missing == "checkpoint" else context.input_files[missing]
     path.unlink()
-    monkeypatch.setattr(media, "_run_media", lambda *args, **kwargs: pytest.fail("model must not start"))
+    monkeypatch.setattr(media, "run_media", lambda *args, **kwargs: pytest.fail("model must not start"))
     with pytest.raises(ApiError) as error:
         asr.run(context, lambda *args: None)
     assert error.value.content["error"]["code"] == ("MODEL_NOT_READY" if missing == "checkpoint" else "INPUT_MISSING")
@@ -231,7 +231,7 @@ def test_run_rejects_missing_inputs_before_starting_model(context, monkeypatch, 
     ("unexpected process crash", "WORKER_EXITED"),
 ])
 def test_run_propagates_child_failure_without_claiming_output(context, monkeypatch, stderr, code):
-    monkeypatch.setattr(media, "_run_media", lambda command, **kwargs:
+    monkeypatch.setattr(media, "run_media", lambda command, **kwargs:
                         subprocess.CompletedProcess(command, 1, "", stderr))
     with pytest.raises(ApiError) as error:
         asr.run(context, lambda *args: None)
@@ -240,7 +240,7 @@ def test_run_propagates_child_failure_without_claiming_output(context, monkeypat
 
 
 def test_run_requires_child_output(context, monkeypatch):
-    monkeypatch.setattr(media, "_run_media", lambda command, **kwargs:
+    monkeypatch.setattr(media, "run_media", lambda command, **kwargs:
                         subprocess.CompletedProcess(command, 0, "", ""))
     with pytest.raises(ApiError) as error:
         asr.run(context, lambda *args: None)
@@ -319,7 +319,7 @@ def test_child_corrupt_checkpoint_is_not_deleted_retried_or_downloaded(context, 
 def test_malformed_word_objects_report_provider_error(raw_result, words):
     raw_result["segments"][0]["words"] = words
     with pytest.raises(ApiError) as error:
-        asr.normalize_result(raw_result)
+        normalize_asr_result(raw_result)
     assert error.value.content["error"]["code"] == "INVALID_PROVIDER_RESULT"
     assert error.value.status_code == 502
 
@@ -330,7 +330,7 @@ def test_whisper_cleared_empty_placeholder_segments_are_skipped(raw_result):
         0,
         {"start": 0.0, "end": 0.0, "text": "", "tokens": [], "words": []},
     )
-    normalized = asr.normalize_result(raw_result)
+    normalized = normalize_asr_result(raw_result)
     assert len(normalized["segments"]) == expected_count
     assert [seg["id"] for seg in normalized["segments"]] == [f"segment-{i:06d}" for i in range(1, expected_count + 1)]
     assert normalized["segments"][0]["text"] == raw_result["segments"][1]["text"]
@@ -342,7 +342,7 @@ def test_all_cleared_placeholder_segments_still_raise_invalid():
         "segments": [{"start": 0.0, "end": 0.0, "text": "", "tokens": [], "words": []}],
     }
     with pytest.raises(ApiError) as error:
-        asr.normalize_result(result)
+        normalize_asr_result(result)
     assert error.value.content["error"]["code"] == "INVALID_PROVIDER_RESULT"
     assert error.value.status_code == 502
 
@@ -356,7 +356,7 @@ def test_task_hint_reaches_child_and_whisper_inference(context, raw_result, monk
         Path(command[command.index("--output-path") + 1]).write_text(json.dumps(raw_result))
         return subprocess.CompletedProcess(command, 0, "", "")
 
-    monkeypatch.setattr(media, "_run_media", invoke)
+    monkeypatch.setattr(media, "run_media", invoke)
     result = asr.run(context, lambda *args: None)
     assert commands[0][commands[0].index("--initial-prompt") + 1] == "YouDub."
     assert json.loads(result.output_files["asr_raw"].read_text()) == raw_result

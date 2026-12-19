@@ -70,7 +70,7 @@ def _ffmpeg_decode(context: StageContext, source: Path, destination: Path, durat
         command.extend(["-af", f"atempo={1 / duration_ratio:.12g}"])
     command.extend(["-ar", str(SAMPLE_RATE), "-ac", str(CHANNELS), "-c:a", "pcm_f32le", str(destination.resolve())])
     try:
-        result = media._run_media(command, check_cancel=context.check_cancel)
+        result = media.run_media(command, check_cancel=context.check_cancel)
     except FileNotFoundError as exc:
         raise ApiError(503, "RUNTIME_UNAVAILABLE", "ffmpeg is unavailable.", stage="mix") from exc
     if result.returncode != 0:

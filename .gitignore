@@ -11,9 +11,6 @@ __pycache__/
 build/
 develop-eggs/
 dist/
-!fixtures/plugins/file-transform/dist/
-!fixtures/plugins/file-transform/dist/host.js
-!fixtures/plugins/file-transform/dist/client.js
 downloads/
 eggs/
 .eggs/

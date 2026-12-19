@@ -3,18 +3,18 @@
 from __future__ import annotations
 
 import json
-import math
 import os
 import sys
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
 
+from ..paths import data_directory
+from . import qwen_asr
 from .audio import audio_info
 from .errors import ApiError
+from .segments import normalize_asr_result
 from .steps import Completed, StageContext
-from ..paths import data_directory
-
+from .worker_protocol import decode_worker_error
 
 MODEL_NAMES = (
     "tiny", "tiny.en", "base", "base.en", "small", "small.en", "medium", "medium.en",
@@ -38,68 +38,12 @@ def _invalid(message: str) -> ApiError:
     return ApiError(502, "INVALID_PROVIDER_RESULT", message, stage="asr", action="retry")
 
 
-def _milliseconds(value: Any) -> int:
-    try:
-        valid = type(value) in {int, float} and math.isfinite(value) and value >= 0
-        if valid:
-            return round(value * 1000)
-    except (OverflowError, ValueError):
-        pass
-    raise _invalid("Whisper returned an invalid segment timestamp.")
-
-
-def normalize_result(result: Any) -> dict:
-    """Adapt field names and time units without rewriting the model's output."""
-    if not isinstance(result, dict):
-        raise _invalid("Whisper did not return a transcription object.")
-    language = result.get("language")
-    if not isinstance(language, str) or not language.strip():
-        raise _invalid("Whisper did not return the detected source language.")
-    raw_segments = result.get("segments")
-    if not isinstance(raw_segments, list) or not raw_segments:
-        raise _invalid("Whisper did not return any speech segments.")
-    segments = []
-    for raw in raw_segments:
-        if not isinstance(raw, dict) or not isinstance(raw.get("text"), str):
-            raise _invalid("Whisper returned an empty or invalid speech segment.")
-        start_ms, end_ms = _milliseconds(raw.get("start")), _milliseconds(raw.get("end"))
-        if not raw["text"].strip():
-            # openai-whisper clears instantaneous or blank segments in-place (text="", tokens=[], words=[])
-            # while leaving them in segments; skip those empty placeholders.
-            raw_words, raw_tokens = raw.get("words"), raw.get("tokens")
-            if (raw_words is None or raw_words == []) and (raw_tokens is None or raw_tokens == []):
-                continue
-            raise _invalid("Whisper returned an empty or invalid speech segment.")
-        speaker = raw.get("speaker_id", raw.get("speaker"))
-        if speaker is not None:
-            if not isinstance(speaker, str) or not speaker.strip():
-                raise _invalid("Whisper returned an invalid speaker identifier.")
-        segment = {"id": f"segment-{len(segments) + 1:06d}", "start_ms": start_ms,
-                   "end_ms": end_ms, "text": raw["text"]}
-        if speaker is not None:
-            segment["speaker_id"] = speaker
-        if raw.get("words") is not None:
-            if not isinstance(raw["words"], list):
-                raise _invalid("Whisper returned invalid word timestamps.")
-            try:
-                segment["words"] = [{"text": word["word"], "start_ms": _milliseconds(word["start"]),
-                                     "end_ms": _milliseconds(word["end"])} for word in raw["words"]]
-            except (KeyError, TypeError) as exc:
-                raise _invalid("Whisper returned invalid word timestamps.") from exc
-        segments.append(segment)
-    if not segments:
-        raise _invalid("Whisper did not return any speech segments.")
-    return {"detected_language": language, "segments": segments}
-
-
 def run(context: StageContext, progress: Callable[[float | None, str], None]) -> Completed:
-    from .media import _run_media
+    from .media import run_media
 
     context.check_cancel()
     selected = context.config.asr
     if selected.adapter == "qwen_asr":
-        from . import qwen_asr
-
         return qwen_asr.run(context, progress)
     if selected.adapter != "whisper" or selected.device == "remote":
         raise ApiError(422, "INVALID_CONFIG", "ASR requires a local Whisper or Qwen3-ASR model and device.",
@@ -123,7 +67,7 @@ def run(context: StageContext, progress: Callable[[float | None, str], None]) ->
     raw_path = context.work_dir / "asr_raw.json"
     transcript_path = context.work_dir / "transcript.json"
     progress(None, "Transcribing source audio with Whisper")
-    result = _run_media(
+    result = run_media(
         [sys.executable, str(Path(__file__).with_name("asr_process.py")),
          "--model-path", str(checkpoint.resolve()), "--audio-path", str(audio.resolve()),
          "--output-path", str(raw_path.resolve()), "--device", selected.device,
@@ -132,23 +76,19 @@ def run(context: StageContext, progress: Callable[[float | None, str], None]) ->
         check_cancel=context.check_cancel,
     )
     if result.returncode != 0:
-        try:
-            error = json.loads(result.stderr.strip().splitlines()[-1])
-        except (ValueError, IndexError):
-            error = {}
-        known = {"MODEL_NOT_READY", "INPUT_MISSING", "INVALID_PROVIDER_RESULT"}
-        if not isinstance(error, dict) or error.get("code") not in known or not isinstance(error.get("message"), str):
-            error = {"code": "WORKER_EXITED", "message": f"Whisper process exited with code {result.returncode}."}
-        status = 503 if error["code"] == "MODEL_NOT_READY" else 502
-        raise ApiError(status, error["code"], error["message"], field=error.get("field"), stage="asr",
-                       action="adjust_settings" if status == 503 else "retry") from RuntimeError(result.stderr)
+        raise decode_worker_error(
+            result.stderr,
+            result.returncode,
+            process_name="Whisper process",
+            stage="asr",
+        ) from RuntimeError(result.stderr)
     if not raw_path.is_file() or raw_path.stat().st_size == 0:
         raise ApiError(500, "STAGE_OUTPUT_MISSING", "Whisper did not write the raw transcription.", stage="asr")
     try:
         raw_result = json.loads(raw_path.read_text(encoding="utf-8"))
     except ValueError as exc:
         raise _invalid("Whisper wrote invalid transcription JSON.") from exc
-    transcript = normalize_result(raw_result)
+    transcript = normalize_asr_result(raw_result)
     context.check_cancel()
     transcript_path.write_text(json.dumps(transcript, ensure_ascii=False, indent=2), encoding="utf-8")
     progress(1.0, "Source transcription is ready")

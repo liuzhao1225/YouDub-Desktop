@@ -22,6 +22,10 @@ export function UploadSlot({ slot, file, disabled, alternative, onChange }: { sl
     try {
       const response = await fetch('/examples/assets/jensen-en.mp4')
       if (!response.ok) throw new Error(`jensen-en.mp4: HTTP ${response.status}`)
+      const contentType = response.headers.get('content-type') ?? ''
+      if (contentType.toLowerCase().includes('text/html')) {
+        throw new Error('jensen-en.mp4 is unavailable in this build.')
+      }
       onChange(new File([await response.blob()], 'jensen-en.mp4', { type: 'video/mp4' }))
     } catch (error) { setSampleError(error instanceof Error ? error.message : String(error)) }
     finally { setLoadingSample(false) }

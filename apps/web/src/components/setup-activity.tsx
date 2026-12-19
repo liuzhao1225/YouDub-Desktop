@@ -1,5 +1,3 @@
-'use client'
-
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { ArrowDownToLine, CircleAlert, Loader2 } from '@/lib/icons'
 import { useText } from '@/lib/i18n'

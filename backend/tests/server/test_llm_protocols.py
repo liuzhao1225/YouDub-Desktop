@@ -193,7 +193,7 @@ def provider():
 @pytest.mark.parametrize("host", ["localhost", "127.0.0.1", "[::1]"])
 async def test_loopback_ignores_both_proxies(monkeypatch, host):
     monkeypatch.setenv("http_proxy", "invalid://system")
-    async with llm._build_client(f"http://{host}/v1", proxy_url="invalid://app") as client:
+    async with llm.build_http_client(f"http://{host}/v1", proxy_url="invalid://app") as client:
         assert not client.trust_env
 
 
@@ -202,13 +202,13 @@ async def test_remote_proxy_precedence_and_transport(monkeypatch):
     monkeypatch.setenv("https_proxy", "invalid://user:secret@proxy")
     url = "https://model.example/v1"
     with pytest.raises(AppError) as error:
-        llm._build_client(url, proxy_url="  ")
+        llm.build_http_client(url, proxy_url="  ")
     assert error.value.code == "LLM_NETWORK_ERROR"
     assert "secret" not in error.value.message
-    async with llm._build_client(url, proxy_url=" http://proxy.example:8080 ") as client:
+    async with llm.build_http_client(url, proxy_url=" http://proxy.example:8080 ") as client:
         assert not client.trust_env
     transport = httpx.MockTransport(lambda request: httpx.Response(200, text="mock"))
-    async with llm._build_client(url, transport=transport) as client:
+    async with llm.build_http_client(url, transport=transport) as client:
         assert client.trust_env
         assert (await client.get(url)).text == "mock"
 
@@ -424,3 +424,35 @@ async def test_openrouter_sends_attribution_headers_and_other_providers_do_not()
 def test_openrouter_attribution_headers_enforce_strict_hostname(url: str, expected: bool):
     headers = llm.openrouter_attribution_headers(url)
     assert bool(headers) is expected
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("wrong_payload", [
+    '{"en": "Hello"}',
+    '{"ja": "こんにちは"}',
+    '{"text": "你好"}',
+])
+async def test_translation_rejects_wrong_language_json_key(tmp_path, provider, monkeypatch, wrong_payload):
+    monkeypatch.setattr(llm, "_RETRY_BASE_DELAY_SECONDS", 0)
+    calls = 0
+
+    def handler(_request):
+        nonlocal calls
+        calls += 1
+        return httpx.Response(200, json={"choices": [{"message": {"content": wrong_payload}}]})
+
+    with pytest.raises(AppError) as error:
+        await translate_one(tmp_path, provider, handler)
+    assert error.value.code == "TRANSLATION_FAILED"
+    assert calls == 3
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("accepted_key", ["zh", "ZH", "Simplified Chinese"])
+async def test_translation_accepts_case_insensitive_code_or_language_name(tmp_path, provider, accepted_key):
+    def handler(_request):
+        content = json.dumps({accepted_key: "你好"}, ensure_ascii=False)
+        return httpx.Response(200, json={"choices": [{"message": {"content": content}}]})
+
+    result = await translate_one(tmp_path, provider, handler)
+    assert result["segments"][0]["text"] == "你好"

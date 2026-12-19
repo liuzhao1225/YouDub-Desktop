@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest'
 import { translateMessage, type Text } from '@/locales'
 import type { NodeTypeDefinition, WorkflowDocument } from './contracts'
 import { canConnect, connect, endpointKey, parseWorkflow, removeNodes, serializeWorkflowEdits, workflowPortLabel, workflowTemplateTitle } from './builtin/workflow-utils'
-import { applyQuickNodeOverride } from './builtin/workflows'
+import { applyQuickNodeOverride } from './builtin/graph-studio'
 
 const type: NodeTypeDefinition = {
   type: 'audio.process', version: '1', providerId: 'test', operation: 'audio.process',

@@ -6,7 +6,7 @@ export function fieldValue(schema: JsonSchema, raw: string) {
   return type === 'number' || type === 'integer' ? raw === '' ? undefined : Number(raw) : raw
 }
 export function nodeModel(node: GraphNode, definition?: NodeTypeDefinition) {
-  return definition?.provider.models?.find(model => typeof model !== 'string' && model.id === node.provider.model) as Record<string, unknown> | undefined
+  return definition?.provider.models?.find((model): model is Exclude<typeof model, string> => typeof model !== 'string' && model.id === node.provider.model)
 }
 export type FieldOption = { value: unknown; label: LocalizedText; disabled?: boolean }
 /** Capability absence means unknown support. Only explicit model capabilities constrain choices. */

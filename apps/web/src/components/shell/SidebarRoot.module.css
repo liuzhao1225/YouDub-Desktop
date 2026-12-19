@@ -58,18 +58,6 @@
   padding-left: 4px;
 }
 
-:global([data-windows-titlebar]) .brandIdentity {
-  transform: translateY(1px);
-}
-
-:global([data-windows-titlebar]) .brandMark {
-  transform: translateX(1px);
-}
-
-:global([data-windows-titlebar]) .brandName {
-  font-weight: 400;
-}
-
 :global([data-windows-titlebar]) .root.collapsed {
   padding: 0;
 }
@@ -83,10 +71,6 @@
 :global([data-windows-titlebar]) .collapsed .regionArea,
 :global([data-windows-titlebar]) .collapsed .footArea {
   display: none;
-}
-
-:global(html[data-windows-titlebar]:has([data-sidebar-collapsed='true'])) {
-  --dsh-windows-menu-start: 84px;
 }
 
 :global([data-windows-titlebar]) .collapsed .newSession {
@@ -115,26 +99,6 @@
 
 :global([data-windows-titlebar]) .collapsed .toggle .panelIcon {
   display: inline;
-}
-
-/* Scrollbars in the column are a pointer affordance: the shell adds this
-   class whenever the pointer is not inside (SidebarRoot.tsx owns the linger),
-   and rebinding ui-theme's indirection pair to `transparent` takes the thumb
-   out of every scroll region nested under it — the workspace browser's
-   session list. `transparent` rather than `display: none` on the bar:
-   the reservation (`scrollbar-gutter: stable` on the list) stays in force, so
-   revealing the thumb never reflows a row. Rebinding contract and the two
-   rendering paths it reaches: ui-theme's README. */
-.root.quietBars {
-  --dsh-scrollbar-thumb: transparent;
-  --dsh-scrollbar-thumb-hover: transparent;
-}
-
-/* Collapse phase 1: the whole frozen-width content fades out in place over
-   150ms; at settle the children unmount/snap to the rail layout. */
-.fading > * {
-  opacity: 0;
-  transition: opacity 150ms var(--ds-ease-in-out);
 }
 
 /* Wide-only content fades back in on expand remount. */
@@ -260,35 +224,6 @@
    a pointer cursor would promise a click that drags the window instead. */
 :global([data-platform='darwin']) .brand {
   cursor: default;
-}
-
-/* Mark and name are independent slots; the shell owns their shared baseline,
-   spacing, and height so either occupant can vary in width. */
-.brandIdentity {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  min-height: 24px;
-  min-width: 0;
-}
-
-.brandMark {
-  flex: none;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-}
-
-.brandName {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-  height: 24px;
-  font-size: 18px;
-  font-weight: 600;
-  line-height: 24px;
-  letter-spacing: 0.04em;
 }
 
 .iconButton {
@@ -426,19 +361,8 @@
 }
 
 .newSessionLabelMask { flex: 1; min-width: 0; }
-.newSession:is(:hover, :focus-visible) .newSessionLabelMask:has(+ .newSessionShortcut) { overflow: hidden; mask-image: linear-gradient(to right, black calc(100% - 16px), transparent); }
 .newSessionContent { display: flex; width: 100cqw; align-items: center; justify-content: center; gap: 6px; }
 .newSessionContent > svg { flex: none; }
-
-.newSessionShortcut {
-  opacity: 0;
-  display: inline-flex;
-  flex: none;
-  pointer-events: none;
-  font-weight: 400;
-}
-
-.newSession:is(:hover, :focus-visible) .newSessionShortcut { opacity: 1; }
 
 .panelList {
   flex: none;
@@ -538,22 +462,17 @@
   flex-direction: column;
 }
 
-.settingsArea,
 .footerActions {
   flex: none;
+  display: flex;
   min-width: 0;
   width: 100%;
-}
-
-.footerActions {
-  display: flex;
 }
 
 .collapsed .footArea {
   align-items: center;
 }
 
-.collapsed .settingsArea,
 .collapsed .footerActions {
   display: flex;
   justify-content: center;
@@ -562,7 +481,6 @@
 
 @media (prefers-reduced-motion: reduce) {
   .wide,
-  .fading > *,
   .railIn .iconButton,
   .railIn .newSession,
   .railIn .panelList,

@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 
+from backend.app.process_utils import NO_WINDOW, STDERR_TAIL_BYTES
 from backend.app.v1 import media
 from backend.app.config import ffmpeg_binary, ffprobe_binary
 from backend.app.v1.contracts import TaskConfig
@@ -62,7 +63,7 @@ def test_inspection_reads_first_streams_and_fractional_frame_rate(monkeypatch, t
         commands.append(command)
         return subprocess.CompletedProcess(command, 0, json.dumps(probe_data), "")
 
-    monkeypatch.setattr(media, "_run_media", run)
+    monkeypatch.setattr(media, "run_media", run)
     monkeypatch.setattr(media, "ffprobe_binary", lambda: "/configured/ffprobe")
     info = media.inspect_video(source, cancel)
     assert info == {"duration_ms": 1001, "width": 320, "height": 180,
@@ -129,7 +130,7 @@ def test_rejected_media_has_contract_error(monkeypatch, probe_data, change, code
 def test_probe_failure_does_not_expose_process_output(monkeypatch, tmp_path, returncode, stdout):
     source = tmp_path / "source.mp4"
     source.write_bytes(b"invalid")
-    monkeypatch.setattr(media, "_run_media", lambda command, **kwargs:
+    monkeypatch.setattr(media, "run_media", lambda command, **kwargs:
                         subprocess.CompletedProcess(command, returncode, stdout, "private/source/file"))
     with pytest.raises(ApiError) as error:
         media.inspect_video(source, lambda: None)
@@ -144,7 +145,7 @@ def test_missing_probe_is_runtime_error(monkeypatch, tmp_path):
     def missing(*args, **kwargs):
         raise FileNotFoundError("binary is missing")
 
-    monkeypatch.setattr(media, "_run_media", missing)
+    monkeypatch.setattr(media, "run_media", missing)
     with pytest.raises(ApiError) as error:
         media.inspect_video(source, lambda: None)
     assert error.value.status_code == 503
@@ -162,7 +163,7 @@ def test_prepare_decode_failure_propagates_and_does_not_publish_metadata(monkeyp
         commands.append(command)
         return subprocess.CompletedProcess(command, 1, "", "decoder failure")
 
-    monkeypatch.setattr(media, "_run_media", run)
+    monkeypatch.setattr(media, "run_media", run)
     with pytest.raises(ApiError) as error:
         prepare_operation(context, lambda progress, message: None)
     assert error.value.content["error"]["code"] == "INVALID_MEDIA"
@@ -193,7 +194,7 @@ def test_real_video_probe_and_prepare_preserve_source_and_extract_asr_audio(tmp_
         "-f", "lavfi", "-i", "color=c=blue:s=320x180:r=25",
         "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000",
         "-t", "1", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-ac", "2", str(source),
-    ], check=True, capture_output=True, text=True)
+    ], check=True, capture_output=True, text=True, creationflags=NO_WINDOW)
     source_hash = hashlib.sha256(source.read_bytes()).digest()
     inspected = media.inspect_video(source, lambda: None)
     progress = []
@@ -223,7 +224,7 @@ def delayed_audio(tmp_path):
         "-itsoffset", "1", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100:duration=2",
         "-map", "0:v:0", "-map", "1:a:0", "-c:v", "libx264", "-pix_fmt", "yuv420p",
         "-c:a", "pcm_s16le", str(source),
-    ], check=True, capture_output=True, text=True)
+    ], check=True, capture_output=True, text=True, creationflags=NO_WINDOW)
     streams = media._probe(source, lambda: None)["streams"]
     assert [(stream["codec_type"], float(stream["start_time"])) for stream in streams] == [
         ("video", 0), ("audio", 1),
@@ -288,7 +289,7 @@ def test_prepare_real_audio_only_file(tmp_path):
     subprocess.run([
         ffmpeg_binary(), "-hide_banner", "-loglevel", "error", "-nostdin",
         "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=1", str(source),
-    ], check=True, capture_output=True)
+    ], check=True, capture_output=True, creationflags=NO_WINDOW)
     info, source_audio, media_json = media.prepare_media(source, tmp_path / "prepare", lambda: None)
     assert json.loads(media_json.read_text()) == info == {"duration_ms": 1000, "audio_codec": "flac"}
     assert source_audio.name == "sourceAudio.wav"
@@ -296,3 +297,18 @@ def test_prepare_real_audio_only_file(tmp_path):
         assert (audio.getnchannels(), audio.getframerate(), audio.getsampwidth()) == (2, 44100, 2)
         assert audio.getnframes() == 44100
         assert any(audio.readframes(audio.getnframes()))
+
+
+def test_media_concurrent_streams_and_stderr_tail():
+    import sys
+
+    lines = []
+    result = media.run_media(
+        [sys.executable, "-c", "import sys; print('start', flush=True); "
+         "sys.stderr.write('x'*4000000 + 'end'); print('done')"],
+        check_cancel=lambda: None, on_stdout_line=lines.append,
+    )
+    assert result.returncode == 0
+    assert lines == ["start", "done"]
+    assert len(result.stderr) == STDERR_TAIL_BYTES
+    assert result.stderr.endswith("end")

@@ -4,22 +4,8 @@ import type { RefObject } from 'react'
 import { observeComposition } from './keyboard-composition.ts'
 import { focusWithoutRing } from './focus.ts'
 
-/** Dialog and menu elements whose document order determines foreground shortcut ownership. */
-export const modalSelector = '[role="dialog"][aria-modal="true"], [role="menu"]'
+const layers = new WeakMap<Document, { element: HTMLElement }[]>()
 
-const layers = new WeakMap<Document, { element: HTMLElement; close: () => void }[]>()
-
-/**
- * Request closure of the foreground registered modal using its current onClose callback.
- * A newer menu or unregistered dialog blocks dismissal of the modal behind it.
- * @param document - product document whose modal owns the close command.
- */
-export function closeTopModal(document: Document): void {
-  const top = layers.get(document)?.at(-1)
-  if (top === undefined) return
-  const foreground = [...document.querySelectorAll(modalSelector)].at(-1)
-  if (foreground === top.element) top.close()
-}
 /**
  * Whether an anchor belongs behind the current modal and must yield keyboard input.
  * @param anchor - local control owning the input handler.
@@ -56,7 +42,7 @@ export function useModalLayer(dialog: RefObject<HTMLElement | null>, open: boole
     const previous = document.activeElement
     const stack = layers.get(document) ?? []
     layers.set(document, stack)
-    const layer = { element, close: () => { close.current() } }
+    const layer = { element }
     stack.push(layer)
     const initial = element.querySelector<HTMLElement>('[data-modal-autofocus]')
       ?? element.querySelector<HTMLElement>(focusable) ?? element

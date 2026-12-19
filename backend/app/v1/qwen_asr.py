@@ -15,7 +15,9 @@ import numpy as np
 
 from .audio import audio_info
 from .errors import ApiError
+from .segments import normalize_asr_result
 from .steps import Completed, StageContext
+from .worker_protocol import decode_worker_error, parse_progress_line
 from ..paths import data_directory
 
 MODEL_NAMES = (
@@ -285,8 +287,8 @@ def align_words_to_display_tokens(
 
 
 def run(context: StageContext, progress: Callable[[float | None, str], None]) -> Completed:
-    from . import asr, forced_alignment
-    from .media import _run_media
+    from . import forced_alignment
+    from .media import run_media
 
     context.check_cancel()
     selected = context.config.asr
@@ -347,14 +349,8 @@ def run(context: StageContext, progress: Callable[[float | None, str], None]) ->
     progress(0.0, f"Loading {selected.model} on {selected.device}")
 
     def _on_stdout_line(line: str) -> None:
-        text = line.strip()
-        if not text.startswith("{"):
-            return
-        try:
-            payload = json.loads(text)
-        except ValueError:
-            return
-        if not isinstance(payload, dict):
+        payload = parse_progress_line(line)
+        if payload is None:
             return
         event = payload.get("event")
         if event == "loaded":
@@ -366,24 +362,17 @@ def run(context: StageContext, progress: Callable[[float | None, str], None]) ->
             progress(0.05 + 0.75 * min(max(done / total, 0.0), 1.0), f"Transcribing with {selected.model} ({done}/{total} chunks)")
         elif event == "aligning":
             progress(0.85, "Aligning word timestamps with Qwen3-ForcedAligner")
+        elif event in {"alignment_warning", "alignment_error"}:
+            detail = str(payload.get("error") or "word alignment failed")
+            progress(0.85, f"Word alignment warning: {detail}")
 
-    result = _run_media(cmd, check_cancel=context.check_cancel, on_stdout_line=_on_stdout_line)
+    result = run_media(cmd, check_cancel=context.check_cancel, on_stdout_line=_on_stdout_line)
     if result.returncode != 0:
-        try:
-            error = json.loads(result.stderr.strip().splitlines()[-1])
-        except (ValueError, IndexError):
-            error = {}
-        known = {"MODEL_NOT_READY", "INPUT_MISSING", "INVALID_PROVIDER_RESULT"}
-        if not isinstance(error, dict) or error.get("code") not in known or not isinstance(error.get("message"), str):
-            error = {"code": "WORKER_EXITED", "message": f"Qwen3-ASR process exited with code {result.returncode}."}
-        status = 503 if error["code"] == "MODEL_NOT_READY" else 502
-        raise ApiError(
-            status,
-            error["code"],
-            error["message"],
-            field=error.get("field"),
+        raise decode_worker_error(
+            result.stderr,
+            result.returncode,
+            process_name="Qwen3-ASR process",
             stage="asr",
-            action="adjust_settings" if status == 503 else "retry",
         ) from RuntimeError(result.stderr)
 
     if not raw_path.is_file() or raw_path.stat().st_size == 0:
@@ -393,7 +382,7 @@ def run(context: StageContext, progress: Callable[[float | None, str], None]) ->
     except ValueError as exc:
         raise ApiError(502, "INVALID_PROVIDER_RESULT", "Qwen3-ASR wrote invalid transcription JSON.", stage="asr", action="retry") from exc
 
-    transcript = asr.normalize_result(raw_result)
+    transcript = normalize_asr_result(raw_result)
     context.check_cancel()
     transcript_path.write_text(json.dumps(transcript, ensure_ascii=False, indent=2), encoding="utf-8")
     progress(1.0, "Source transcription is ready")

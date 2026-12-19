@@ -444,3 +444,51 @@ test('DesktopUpdateManager polling runs after 5s delay, deduplicates focus check
   await h.manager.checkIfDue()
   assert.equal(h.updater.checkCalls, 2)
 })
+
+test('late progress and completion cannot undo a failed download or trigger installation', async (t) => {
+  t.mock.method(console, 'error', () => {})
+  const h = createHarness({ dialogResponse: 0 })
+  const version = '0.1.3'
+  h.updater.emit('update-downloaded', { version })
+  assert.equal(h.manager.getState().status, 'idle')
+  h.updater.checkHandler = async () => ({ isUpdateAvailable: true, updateInfo: { version } })
+  h.updater.downloadHandler = async () => {
+    h.updater.emit('error', new Error('checksum failed'))
+    h.updater.emit('download-progress', { percent: 99 })
+    h.updater.emit('update-downloaded', { version })
+  }
+  await h.manager.check()
+  await flushAsync()
+  h.updater.emit('download-progress', { percent: 100 })
+  h.updater.emit('update-downloaded', { version })
+  await flushAsync()
+  assert.deepEqual(h.states.map(s => s.status), ['checking', 'downloading', 'error'])
+  assert.equal(h.manager.getState().error, 'checksum failed')
+  assert.equal(h.dialogs.length, 0)
+  assert.equal(h.updater.quitAndInstallCalls.length, 0)
+})
+
+test('only a successful current download with matching metadata may prompt', async (t) => {
+  t.mock.method(console, 'error', () => {})
+  const h = createHarness()
+  const version = '0.1.4'
+  h.updater.checkHandler = async () => ({ isUpdateAvailable: true, updateInfo: { version } })
+  let finish!: () => void
+  h.updater.downloadHandler = () => new Promise<void>(resolve => { finish = resolve })
+  await h.manager.check()
+  h.updater.emit('download-progress', { version: '0.1.3', percent: 99 })
+  h.updater.emit('update-downloaded', { version: '0.1.3' })
+  assert.deepEqual(h.manager.getState(), { status: 'downloading', version, percent: 0 })
+  finish()
+  await flushAsync()
+  assert.equal(h.manager.getState().status, 'error')
+  assert.equal(h.dialogs.length, 0)
+  await h.manager.check(true)
+  h.updater.emit('update-downloaded', { version: '0.1.3' })
+  h.updater.emit('update-downloaded', { version })
+  assert.equal(h.dialogs.length, 0)
+  finish()
+  await flushAsync()
+  assert.deepEqual(h.manager.getState(), { status: 'downloaded', version })
+  assert.equal(h.dialogs.length, 1)
+})

@@ -5,7 +5,7 @@ import { InlineAlert } from '@/components/inline-alert'
 import { assetUrl } from '@/lib/asset-url'
 import { writeClipboard } from '@/components/ui/harness-primitives'
 import { useText } from '@/lib/i18n'
-import { useEvents } from '@/runtime/features'
+import { useEvents } from '@/runtime/navigation'
 import type { EventStreamClient } from '@/lib/api'
 import type { Request as ApiRequest } from '@/plugin/runtime/types'
 import { cn } from '@/lib/utils'
@@ -46,10 +46,11 @@ export function TaskLog({
   const loadedFull = current?.loadedFull ?? false
   const error = current?.error ?? ''
 
-  const loadLog = useCallback(async (full: boolean) => {
+  const loadLog = useCallback(async (full: boolean, isCancelled?: () => boolean) => {
     const query = full ? 'full=true' : 'lines=200'
     try {
       const content = await request<string>(`/api/tasks/${encodeURIComponent(taskId)}/log?${query}`)
+      if (isCancelled?.()) return
       const normalized = content ?? ''
       const lineCount = normalized ? normalized.split('\n').length : 0
       setLogState({
@@ -60,6 +61,7 @@ export function TaskLog({
         error: '',
       })
     } catch (failure) {
+      if (isCancelled?.()) return
       setLogState({
         taskId,
         text: '',
@@ -72,33 +74,11 @@ export function TaskLog({
 
   useEffect(() => {
     let cancelled = false
-    void request<string>(`/api/tasks/${encodeURIComponent(taskId)}/log?lines=200`)
-      .then((content) => {
-        if (cancelled) return
-        const normalized = content ?? ''
-        const lineCount = normalized ? normalized.split('\n').length : 0
-        setLogState({
-          taskId,
-          text: normalized,
-          truncated: lineCount >= 200,
-          loadedFull: false,
-          error: '',
-        })
-      })
-      .catch((failure) => {
-        if (cancelled) return
-        setLogState({
-          taskId,
-          text: '',
-          truncated: false,
-          loadedFull: false,
-          error: failure instanceof Error ? failure.message : String(failure),
-        })
-      })
+    void loadLog(false, () => cancelled)
     return () => {
       cancelled = true
     }
-  }, [request, taskId])
+  }, [loadLog])
 
   useEffect(() => {
     if (!active) return

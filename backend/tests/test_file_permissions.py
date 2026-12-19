@@ -112,8 +112,8 @@ def test_desktop_config_uses_private_data_without_mutating_installed_code(monkey
         config._load_runtime_environment(repo, data_root=applications / "unsafe-data")
 
 
-def test_harness_workers_use_resolved_environment_without_loading_another_env(monkeypatch, tmp_path):
-    monkeypatch.setenv("YOUDUB_HARNESS_RUNTIME", "1")
+def test_managed_runtime_workers_use_resolved_environment_without_loading_another_env(monkeypatch, tmp_path):
+    monkeypatch.setenv("YOUDUB_MANAGED_RUNTIME", "1")
     calls = []
     monkeypatch.setattr(config, "load_dotenv", lambda path: calls.append(path))
     monkeypatch.setattr(config, "configure_windows_ffmpeg_dll_directory", lambda: calls.append("ffmpeg"))

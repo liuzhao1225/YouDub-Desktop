@@ -100,6 +100,19 @@ it('invalidates resource changes while leaving language settings and task mutati
   expect(changesResources('/api/tasks', 'POST', new FormData())).toBe(false)
   expect(changesResources('/api/image/providers/volcengine', 'PUT')).toBe(true)
   expect(changesResources('/api/llm/providers/openai-1', 'DELETE')).toBe(true)
+  expect(changesResources('/api/settings', 'PATCH', 'not-valid-json')).toBe(true)
+})
+
+it('sends resourceId for workflow-scoped resource actions', async () => {
+  const request = vi.fn().mockResolvedValueOnce({ status: 'missing', requirements: [] }).mockResolvedValueOnce({ status: 'preparing', requirements: [] })
+  const resource = new WorkflowResourceChecks(request, () => {}).get(document())
+  const stop = resource.subscribe(() => {})
+  await vi.waitFor(() => expect(resource.getSnapshot().checking).toBe(false))
+  resource.action('pause', 'whisper')
+  await vi.waitFor(() => expect(request).toHaveBeenCalledTimes(2))
+  expect(request.mock.calls[1][0]).toBe('/api/resources/action')
+  expect(JSON.parse(String((request.mock.calls[1][1] as RequestInit).body))).toEqual({ action: 'pause', resourceId: 'whisper' })
+  stop()
 })
 
 it('keys resource checks by requirement: input image schemas collapse, video differs, and alignment follows its target language', () => {

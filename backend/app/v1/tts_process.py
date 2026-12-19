@@ -3,14 +3,20 @@
 from __future__ import annotations
 
 import argparse
-import gc
 import json
 import os
 import sys
 import traceback
+from collections.abc import Callable
 from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import Any
+
+try:
+    from .worker_protocol import emit_worker_error as _fail, release_torch_memory as _release_clip_memory
+except ImportError:
+    from worker_protocol import emit_worker_error as _fail, release_torch_memory as _release_clip_memory
 
 
 _DECODE_FRAMES = 64
@@ -60,25 +66,6 @@ def _configure_audio_vae(tts_model) -> None:
     vae.streaming_decode = streaming_decode
 
 
-def _release_clip_memory(device: str) -> None:
-    gc.collect()
-    backend = device.partition(":")[0]
-    if backend == "mlx":
-        mx = sys.modules.get("mlx.core")
-        if mx is not None:
-            clear_cache = getattr(mx, "clear_cache", None)
-            if callable(clear_cache):
-                clear_cache()
-        return
-    torch = sys.modules.get("torch")
-    if torch is None:
-        return
-    if backend == "cuda" and torch.cuda.is_available():
-        torch.cuda.empty_cache()
-    elif backend == "mps" and torch.backends.mps.is_available():
-        torch.mps.empty_cache()
-
-
 def _prepare_mlx_waveform(audio):
     import numpy as np
 
@@ -93,46 +80,67 @@ def _prepare_mlx_waveform(audio):
     return waveform
 
 
-def _generate_mlx_clip(model, clip: dict, sample_rate: int) -> None:
+def _synthesize_clip(
+    clip: dict,
+    sample_rate: int,
+    *,
+    prefix: str,
+    make_prompt: Callable[[str, str | None], dict[str, str]],
+    generate_waveform: Callable[[dict[str, str]], Any],
+) -> None:
     import soundfile as sf
 
     output = Path(clip["output_path"])
-    with TemporaryDirectory(prefix=".voxcpm-mlx-", dir=output.parent) as scratch:
+    with TemporaryDirectory(prefix=prefix, dir=output.parent) as scratch:
         with sf.SoundFile(clip["reference_path"]) as reference:
             limit = _REFERENCE_SECONDS * reference.samplerate
             if reference.frames <= limit:
-                prompt = {"prompt_audio": clip["reference_path"], "prompt_text": clip["reference_text"]}
-            else:
-                excerpt = Path(scratch) / "reference.wav"
-                sf.write(excerpt, reference.read(limit, dtype="float32"), reference.samplerate, subtype="FLOAT")
-                prompt = {"ref_audio": str(excerpt)}
-        result = next(model.generate(
-            text=clip["text"], **prompt, max_tokens=_MAX_GENERATION_PATCHES,
-            min_tokens=2, inference_timesteps=10, cfg_value=2.0,
-        ))
-        waveform = _prepare_mlx_waveform(result.audio)
-        staged = Path(scratch) / "clip.wav"
-        sf.write(staged, waveform, sample_rate, format="WAV", subtype="PCM_16")
-        os.replace(staged, output)
-        del result, waveform
-
-
-def _generate_clip(model, clip: dict, sample_rate: int) -> None:
-    import numpy as np
-    import soundfile as sf
-
-    output = Path(clip["output_path"])
-    with TemporaryDirectory(prefix=".voxcpm-", dir=output.parent) as scratch:
-        with sf.SoundFile(clip["reference_path"]) as reference:
-            limit = _REFERENCE_SECONDS * reference.samplerate
-            if reference.frames <= limit:
-                prompt = {"prompt_wav_path": clip["reference_path"], "prompt_text": clip["reference_text"]}
+                prompt = make_prompt(clip["reference_path"], clip["reference_text"])
             else:
                 # An excerpt no longer matches the complete transcript. Use VoxCPM2's
                 # isolated voice-cloning mode and read only the bounded excerpt.
                 excerpt = Path(scratch) / "reference.wav"
                 sf.write(excerpt, reference.read(limit, dtype="float32"), reference.samplerate, subtype="FLOAT")
-                prompt = {"reference_wav_path": str(excerpt)}
+                prompt = make_prompt(str(excerpt), None)
+        waveform = generate_waveform(prompt)
+        staged = Path(scratch) / "clip.wav"
+        sf.write(staged, waveform, sample_rate, format="WAV", subtype="PCM_16")
+        os.replace(staged, output)
+
+
+def _generate_mlx_clip(model, clip: dict, sample_rate: int) -> None:
+    def make_prompt(audio_path: str, prompt_text: str | None) -> dict[str, str]:
+        if prompt_text is not None:
+            return {"prompt_audio": audio_path, "prompt_text": prompt_text}
+        return {"ref_audio": audio_path}
+
+    def run_generate(prompt: dict[str, str]):
+        result = next(model.generate(
+            text=clip["text"], **prompt, max_tokens=_MAX_GENERATION_PATCHES,
+            min_tokens=2, inference_timesteps=10, cfg_value=2.0,
+        ))
+        waveform = _prepare_mlx_waveform(result.audio)
+        del result
+        return waveform
+
+    _synthesize_clip(
+        clip,
+        sample_rate,
+        prefix=".voxcpm-mlx-",
+        make_prompt=make_prompt,
+        generate_waveform=run_generate,
+    )
+
+
+def _generate_clip(model, clip: dict, sample_rate: int) -> None:
+    import numpy as np
+
+    def make_prompt(audio_path: str, prompt_text: str | None) -> dict[str, str]:
+        if prompt_text is not None:
+            return {"prompt_wav_path": audio_path, "prompt_text": prompt_text}
+        return {"reference_wav_path": audio_path}
+
+    def run_generate(prompt: dict[str, str]):
         waveform = np.asarray(model.generate(
             text=clip["text"], **prompt, max_len=_MAX_GENERATION_PATCHES,
             normalize=False, denoise=False, retry_badcase=False,
@@ -140,9 +148,15 @@ def _generate_clip(model, clip: dict, sample_rate: int) -> None:
         if (waveform.ndim != 1 or waveform.size == 0 or not np.isfinite(waveform).all()
                 or waveform.min() < -1 or waveform.max() > 1):
             raise ValueError("VoxCPM2 returned an empty or invalid mono waveform")
-        staged = Path(scratch) / "clip.wav"
-        sf.write(staged, waveform, sample_rate, format="WAV", subtype="PCM_16")
-        os.replace(staged, output)
+        return waveform
+
+    _synthesize_clip(
+        clip,
+        sample_rate,
+        prefix=".voxcpm-",
+        make_prompt=make_prompt,
+        generate_waveform=run_generate,
+    )
 
 
 def _exception_detail(exc: Exception, device: str) -> str:
@@ -152,11 +166,6 @@ def _exception_detail(exc: Exception, device: str) -> str:
             and (type(exc).__name__ == "OutOfMemoryError" or "out of memory" in detail.lower())):
         hint = " Free GPU memory or select the CPU device."
     return f"{type(exc).__name__}: {detail}{hint}"
-
-
-def _fail(code: str, message: str) -> int:
-    print(json.dumps({"code": code, "message": message}), file=sys.stderr)
-    return 1
 
 
 def main(argv: list[str] | None = None) -> int:

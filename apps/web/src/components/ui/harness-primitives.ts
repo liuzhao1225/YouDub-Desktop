@@ -1,5 +1,4 @@
 /** Re-exports local design-system UI primitives and clipboard helper. */
-export { Button } from './primitives/Button'
 export { Input } from './primitives/Input'
 export { Textarea } from './primitives/Textarea'
 export { Menu } from './primitives/Menu'
@@ -8,7 +7,6 @@ export type { MenuItem } from './primitives/Menu'
 export { Checkbox } from './primitives/Checkbox'
 export { Switch } from './primitives/Switch'
 export { SegmentedControl } from './primitives/SegmentedControl'
-export { Tooltip } from './primitives/Tooltip'
 export { Tag } from './primitives/Tag'
 export { DisclosureRow } from './primitives/DisclosureRow'
 export { writeClipboard } from './primitives/clipboard'

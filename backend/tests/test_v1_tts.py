@@ -79,7 +79,7 @@ def context(tmp_path, monkeypatch):
 
 @pytest.fixture
 def model_process(monkeypatch):
-    real_run = media._run_media
+    real_run = media.run_media
     state = SimpleNamespace(commands=[], clips=[], output=True, invalid=False)
 
     def run(command, **kwargs):
@@ -97,7 +97,7 @@ def model_process(monkeypatch):
                 sf.write(clip["output_path"], np.full(rate // 4, 0.1), rate, subtype="PCM_16")
         return subprocess.CompletedProcess(command, 0, "", "")
 
-    monkeypatch.setattr(media, "_run_media", run)
+    monkeypatch.setattr(media, "run_media", run)
     return state
 
 
@@ -472,7 +472,7 @@ def test_cleanup_after_each_clip_including_failure(context, monkeypatch, capsys,
     accelerator = SimpleNamespace(is_available=lambda: True, empty_cache=lambda: calls.append("empty_cache"))
     monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(
         cuda=accelerator, mps=accelerator, backends=SimpleNamespace(mps=accelerator)))
-    monkeypatch.setattr(tts_process.gc, "collect", lambda: calls.append("collect"))
+    monkeypatch.setattr("gc.collect", lambda: calls.append("collect"))
     clips, args = child_request(context)
 
     def generate(**kwargs):
@@ -501,7 +501,7 @@ def test_sticky_cuda_cleanup_error_preserves_terminal_stderr_json(context, monke
     accelerator = SimpleNamespace(is_available=lambda: True, empty_cache=broken_empty_cache)
     monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(
         cuda=accelerator, mps=accelerator, backends=SimpleNamespace(mps=accelerator)))
-    monkeypatch.setattr(tts_process.gc, "collect", lambda: None)
+    monkeypatch.setattr("gc.collect", lambda: None)
     _, args = child_request(context)
 
     def generate(**kwargs):
@@ -668,7 +668,7 @@ def test_child_streams_device_and_clip_progress_events(context, monkeypatch, cap
 
 def test_run_media_streams_stdout_lines_and_tts_reports_progress(context, monkeypatch):
     seen_lines: list[str] = []
-    proc = media._run_media(
+    proc = media.run_media(
         [
             sys.executable,
             "-c",
@@ -690,7 +690,7 @@ def test_run_media_streams_stdout_lines_and_tts_reports_progress(context, monkey
             raise OperationCancelledError("CANCELLED", "Stopped while streaming.")
 
     with pytest.raises(OperationCancelledError):
-        media._run_media(
+        media.run_media(
             [sys.executable, "-c", "import time; print('started', flush=True); time.sleep(30)"],
             check_cancel=cancel_after_start,
             on_stdout_line=lambda _line: None,
@@ -709,7 +709,7 @@ def test_run_media_streams_stdout_lines_and_tts_reports_progress(context, monkey
         on_line('{"event": "clip", "done": 2, "total": 2, "segment_id": "segment-000002"}')
         return subprocess.CompletedProcess(command, 0, "", "")
 
-    monkeypatch.setattr(media, "_run_media", fake_run_media)
+    monkeypatch.setattr(media, "run_media", fake_run_media)
     transcript = Transcript.model_validate_json(context.input_files["transcript"].read_text())
     prepared = {segment.id: {"path": context.input_files["vocals"], "text": segment.text} for segment in transcript.segments}
     monkeypatch.setattr(tts, "available_models", lambda: ["VoxCPM2"])

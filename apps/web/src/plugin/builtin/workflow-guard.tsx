@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { Modal } from '../../components/ui/harness-primitives'
 import type { ClientBindings } from '../sdk'
+import { useBeforeUnload } from '../view-hooks'
 import { useText } from '@/lib/i18n'
 import { Button } from '@/components/ui/button'
 import { InlineAlert } from '@/components/inline-alert'
@@ -17,10 +18,9 @@ export function useUnsavedChanges(blockNavigation: ClientBindings['blockNavigati
       if (bypass.current || !latest.current.dirty || latest.current.allow?.(path)) return true
       return new Promise<boolean>((resolve) => setPending({ resolve }))
     })
-    const unload = (event: BeforeUnloadEvent) => { if (latest.current.dirty && !bypass.current) { event.preventDefault(); event.returnValue = '' } }
-    window.addEventListener('beforeunload', unload)
-    return () => { remove?.(); window.removeEventListener('beforeunload', unload) }
+    return () => { remove?.() }
   }, [blockNavigation])
+  useBeforeUnload(() => latest.current.dirty && !bypass.current)
   function finish(value: boolean) { pending?.resolve(value); setPending(null); setError('') }
   return {
     bypass: () => { bypass.current = true },

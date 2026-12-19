@@ -8,18 +8,20 @@ import os
 import tempfile
 import time
 import urllib.parse
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 import httpx
 from PIL import Image, ImageOps
 
 from .errors import AppError
-from .llm import _build_client, _extract_error_message, openrouter_attribution_headers
+from .llm import build_http_client, extract_http_error_message, openrouter_attribution_headers
 from .settings import ImageProviderConfig, provider_requires_api_key
+
+_T = TypeVar("_T")
 
 MAX_SOURCE_IMAGE_DIM = 2048
 MAX_DOWNLOAD_IMAGE_BYTES = 32 * 1024 * 1024
@@ -250,26 +252,46 @@ def _provider_headers(provider: ImageProviderConfig, model: str, api_key: str) -
     return headers
 
 
-def _check_response(response: httpx.Response) -> None:
+def _check_response(response: httpx.Response, *, classify_auth: bool = True) -> None:
     status = response.status_code
     if status == 429 or status >= 500:
         response.raise_for_status()
     if status >= 400:
-        code = "IMAGE_AUTH_ERROR" if status in {401, 403} else "COVER_TRANSLATE_FAILED"
-        raise AppError(502, code, _extract_error_message(response))
-
-
-def _check_download_response(response: httpx.Response) -> None:
-    status = response.status_code
-    if status == 429 or status >= 500:
-        response.raise_for_status()
-    if status >= 400:
-        raise AppError(502, "COVER_TRANSLATE_FAILED", _extract_error_message(response))
+        code = "IMAGE_AUTH_ERROR" if classify_auth and status in {401, 403} else "COVER_TRANSLATE_FAILED"
+        raise AppError(502, code, extract_http_error_message(response))
 
 
 def _request_error(exc: httpx.TransportError | httpx.HTTPStatusError) -> AppError:
-    message = _extract_error_message(exc.response) if isinstance(exc, httpx.HTTPStatusError) else str(exc)
+    message = extract_http_error_message(exc.response) if isinstance(exc, httpx.HTTPStatusError) else str(exc)
     return AppError(502, "COVER_TRANSLATE_FAILED", message)
+
+
+async def _with_retries(
+    operation: Callable[[], Awaitable[_T]],
+    *,
+    label: str,
+    retryable: tuple[type[Exception], ...],
+    check_cancel: Callable[[], None] | None,
+    on_log: Callable[[str], None] | None,
+    attempts: int = 3,
+) -> _T:
+    for attempt in range(1, attempts + 1):
+        if check_cancel:
+            check_cancel()
+        try:
+            return await operation()
+        except retryable as exc:
+            error = _request_error(exc)  # type: ignore[arg-type]
+            if attempt == attempts:
+                raise error from exc
+            if on_log:
+                on_log(f"{label} failed on attempt {attempt}: {error}. Retrying in {attempt}s.")
+            if check_cancel:
+                check_cancel()
+            await asyncio.sleep(attempt)
+        except httpx.TransportError as exc:
+            raise _request_error(exc) from exc
+    raise AssertionError("unreachable")
 
 
 def _parse_openai_like_image_response(response: httpx.Response) -> tuple[str, str]:
@@ -362,7 +384,7 @@ async def _download_generated_image_with_client(dl_client: httpx.AsyncClient, im
     async with dl_client.stream("GET", image_url, timeout=60.0, follow_redirects=True) as response:
         if response.status_code >= 400:
             await response.aread()
-            _check_download_response(response)
+            _check_response(response, classify_auth=False)
         raw_length = response.headers.get("content-length")
         if raw_length is not None:
             try:
@@ -431,64 +453,48 @@ async def translate_cover(
 
     image_url = ""
     image_bytes = b""
-    async with _build_client(provider.base_url, proxy_url=proxy_url, timeout=120.0, transport=transport) as client:
-        for attempt in range(1, 4):
-            if check_cancel:
-                check_cancel()
+    async with build_http_client(provider.base_url, proxy_url=proxy_url, timeout=120.0, transport=transport) as client:
+        async def _run_generate() -> tuple[str, str]:
+            if protocol == "openai":
+                return await _generate_openai_edit(
+                    client,
+                    endpoint,
+                    headers,
+                    model=chosen_model,
+                    prompt=prompt,
+                    image_bytes=source_jpeg_bytes,
+                    aspect_ratio=aspect_ratio,
+                )
+            if protocol == "gemini":
+                return await _generate_gemini(client, endpoint, headers, payload)
+            return await _generate(client, endpoint, headers, payload)
+
+        field, value = await _with_retries(
+            _run_generate,
+            label="Cover request",
+            retryable=_RETRYABLE_GEN_ERRORS,
+            check_cancel=check_cancel,
+            on_log=on_log,
+        )
+        if field == "b64_json":
             try:
-                if protocol == "openai":
-                    field, value = await _generate_openai_edit(
-                        client,
-                        endpoint,
-                        headers,
-                        model=chosen_model,
-                        prompt=prompt,
-                        image_bytes=source_jpeg_bytes,
-                        aspect_ratio=aspect_ratio,
-                    )
-                elif protocol == "gemini":
-                    field, value = await _generate_gemini(client, endpoint, headers, payload)
-                else:
-                    field, value = await _generate(client, endpoint, headers, payload)
-                if field == "b64_json":
-                    try:
-                        image_bytes = base64.b64decode(value, validate=True)
-                    except ValueError as exc:
-                        raise AppError(502, "INVALID_PROVIDER_RESULT", "Invalid base64 image from provider.") from exc
-                    if len(image_bytes) > MAX_DOWNLOAD_IMAGE_BYTES:
-                        raise AppError(502, "INVALID_PROVIDER_RESULT", "Generated cover image exceeds maximum allowed size.")
-                else:
-                    image_url = value
-                break
-            except _RETRYABLE_GEN_ERRORS as exc:
-                error = _request_error(exc)
-                if attempt == 3:
-                    raise error from exc
-                if on_log:
-                    on_log(f"Cover request failed on attempt {attempt}: {error}. Retrying in {attempt}s.")
-                if check_cancel:
-                    check_cancel()
-                await asyncio.sleep(attempt)
-            except httpx.TransportError as exc:
-                raise _request_error(exc) from exc
+                image_bytes = base64.b64decode(value, validate=True)
+            except ValueError as exc:
+                raise AppError(502, "INVALID_PROVIDER_RESULT", "Invalid base64 image from provider.") from exc
+            if len(image_bytes) > MAX_DOWNLOAD_IMAGE_BYTES:
+                raise AppError(502, "INVALID_PROVIDER_RESULT", "Generated cover image exceeds maximum allowed size.")
+        else:
+            image_url = value
 
     if image_url:
-        async with _build_client(image_url, proxy_url=proxy_url, timeout=60.0, transport=transport) as dl_client:
-            for attempt in range(1, 4):
-                if check_cancel:
-                    check_cancel()
-                try:
-                    image_bytes = await _download_generated_image_with_client(dl_client, image_url)
-                    break
-                except (httpx.TransportError, httpx.HTTPStatusError) as exc:
-                    error = _request_error(exc)
-                    if attempt == 3:
-                        raise error from exc
-                    if on_log:
-                        on_log(f"Cover download failed on attempt {attempt}: {error}. Retrying in {attempt}s.")
-                    if check_cancel:
-                        check_cancel()
-                    await asyncio.sleep(attempt)
+        async with build_http_client(image_url, proxy_url=proxy_url, timeout=60.0, transport=transport) as dl_client:
+            image_bytes = await _with_retries(
+                lambda: _download_generated_image_with_client(dl_client, image_url),
+                label="Cover download",
+                retryable=(httpx.TransportError, httpx.HTTPStatusError),
+                check_cancel=check_cancel,
+                on_log=on_log,
+            )
 
     if check_cancel:
         check_cancel()
@@ -516,7 +522,7 @@ async def probe_image_provider(
     protocol = provider.protocol
     probe_b64 = _jpeg_base64(Image.new("RGB", (256, 256), "white"))
     started = time.monotonic()
-    async with _build_client(provider.base_url, proxy_url=proxy_url, timeout=60.0, transport=transport) as client:
+    async with build_http_client(provider.base_url, proxy_url=proxy_url, timeout=60.0, transport=transport) as client:
         try:
             if protocol == "openai":
                 profile_name = "openai-images"

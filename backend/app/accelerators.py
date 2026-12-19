@@ -276,13 +276,21 @@ def detect_devices() -> list[dict]:
     return devices
 
 
-def accelerator_status() -> dict:
-    devices = detect_devices()
-    selected = next(device for device in devices if device["available"])
-    mem = selected.get("memory_gb")
-    mem_label = f" · {_format_gb(mem)} GB" if isinstance(mem, (int, float)) and mem > 0 else ""
-    detail = f"{selected['name']}{mem_label} · {selected['backend'].upper()}（运算检查通过）" if selected['backend'] != 'cpu' else "CPU：未启用 GPU 加速"
-    failures = [device["unavailable_reason"] for device in devices if not device["available"]]
-    if failures:
-        detail += "；" + "；".join(failures)
-    return {"devices": devices, "backend": selected["backend"], "detail": detail, "guidance": voxcpm_hardware_guidance(selected)}
+def select_compute_device(
+    available_device_ids: list[str] | tuple[str, ...],
+    requested: str | None = None,
+    *,
+    allow_mps: bool = True,
+    allow_mlx: bool = False,
+) -> str:
+    """Single source of truth for picking a compute device from available device IDs."""
+    if requested and requested != "auto":
+        return requested
+    if allow_mlx and "mlx" in available_device_ids:
+        return "mlx"
+    for candidate in available_device_ids:
+        if candidate.startswith("cuda:"):
+            return candidate
+    if allow_mps and "mps" in available_device_ids:
+        return "mps"
+    return "cpu"

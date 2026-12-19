@@ -1,6 +1,7 @@
 import { Children, createContext, isValidElement, useContext, useState, type ComponentProps, type ReactNode } from 'react'
 import { ChevronDown as IconChevronDown } from '@/lib/icons'
-import { Button, Menu } from './harness-primitives'
+import { Button } from './button'
+import { Menu } from './harness-primitives'
 import { childrenItems, layoutClasses } from './menu-options'
 import { cn } from '@/lib/utils'
 
@@ -14,7 +15,7 @@ export function Select({ children, value, onValueChange }: Props) {
   const content = parts.find(child => child.type === SelectContent)
   return <SelectContext.Provider value={{ open, setOpen }}><Menu open={open} portal autoFocus items={childrenItems(content?.props.children)} selectedId={value} onClose={() => setOpen(false)} onSelect={next => {
     onValueChange(next); setOpen(false)
-  }} anchor={trigger} className={cn('yd-select w-full', layoutClasses(trigger?.props.className))} /></SelectContext.Provider>
+  }} anchor={trigger} className={cn('w-full', layoutClasses(trigger?.props.className))} /></SelectContext.Provider>
 }
 export function SelectTrigger({ children, className, ...props }: ComponentProps<typeof Button>) {
   const state = useContext(SelectContext)

@@ -12,6 +12,7 @@ from pathlib import Path
 from .errors import ApiError
 from .segments import Segment
 from .steps import StageContext
+from .worker_protocol import decode_worker_error
 from ..paths import data_directory
 
 MODEL_NAME = "Qwen3-ForcedAligner-0.6B-hf"
@@ -104,7 +105,7 @@ def align(
     context: StageContext, rows: list[tuple[Segment, str]], split_text: Callable[[str, str], list[str]],
     progress: Callable[[float | None, str], None], *, audio_paths: list[Path],
 ) -> list[tuple[int, int, str]]:
-    from .media import _run_media
+    from .media import run_media
 
     selection = context.config.subtitle_alignment
     if selection is None or selection.adapter != "qwen_forced_aligner" or selection.model != MODEL_NAME:
@@ -126,13 +127,19 @@ def align(
     request_path, output_path = folder / "request.json", folder / "words.json"
     request_path.write_text(json.dumps({"language": context.config.target_language, "clips": clips}, ensure_ascii=False, indent=2), encoding="utf-8")
     progress(None, "Aligning subtitle words to complete dubbed speech with Qwen")
-    result = _run_media([
+    result = run_media([
         sys.executable, str(Path(__file__).with_name("forced_alignment_process.py")),
         "--model-path", str(model_directory().resolve()), "--request-path", str(request_path.resolve()),
         "--output-path", str(output_path.resolve()), "--device", selection.device,
     ], check_cancel=context.check_cancel)
     if result.returncode:
-        raise ApiError(502, "WORKER_EXITED", f"Qwen forced alignment exited with code {result.returncode}: {result.stderr[-1500:]}", stage="export", action="retry")
+        raise decode_worker_error(
+            result.stderr,
+            result.returncode,
+            process_name="Qwen forced alignment",
+            stage="export",
+            include_stderr_tail=True,
+        ) from RuntimeError(result.stderr)
     try:
         payload = json.loads(output_path.read_text(encoding="utf-8"))
         results = payload["clips"]

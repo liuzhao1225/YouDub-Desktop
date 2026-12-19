@@ -5,10 +5,19 @@ import { readFile, writeFile, stat } from 'node:fs/promises'
 import { join, basename, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
-const REPO_URL = 'https://github.com/liuzhao1225/YouDub-Desktop'
+export const desktopRepository = 'liuzhao1225/YouDub-Desktop'
+const REPO_URL = `https://github.com/${desktopRepository}`
 export const desktopUpdateURL = `${REPO_URL}/releases/latest/download/`
 export const desktopUpdateConfig = { provider: 'generic', url: desktopUpdateURL, updaterCacheDirName: 'youdub-updater' }
-const platforms = { darwin: ['macOS-arm64.zip', 'latest-mac.yml'], win32: ['windows-x64-Setup.exe', 'latest.yml'] }
+export const desktopPlatforms = {
+  darwin: { id: 'macos-arm64', name: 'macOS', requirements: 'macOS 14+ · Apple 芯片', suffix: 'macOS-arm64', download: '.dmg', update: '.zip', channel: 'latest-mac.yml' },
+  win32: { id: 'windows-x64', name: 'Windows', requirements: 'Windows 10 22H2 / 11 · x64', suffix: 'windows-x64', download: '.zip', update: '-Setup.exe', channel: 'latest.yml' },
+}
+
+export function desktopAssetName(platform, kind, version) {
+  const target = desktopPlatforms[platform]
+  return `YouDub-${version ? version + '-' : ''}${target.suffix}${target[kind]}`
+}
 
 export async function hashFile(file, algorithm, encoding) {
   const hash = createHash(algorithm)
@@ -17,8 +26,9 @@ export async function hashFile(file, algorithm, encoding) {
 }
 
 function resolveFeedTarget(directory, version, platform) {
-  const [suffix, channel] = platforms[platform]
-  const file = `YouDub-${version}-${suffix}`
+  if (!/^\d+\.\d+\.\d+$/.test(version) || !Object.hasOwn(desktopPlatforms, platform)) throw new Error('Invalid desktop update version or platform')
+  const { channel } = desktopPlatforms[platform]
+  const file = desktopAssetName(platform, 'update', version)
   return {
     channel,
     artifact: join(directory, file),
@@ -28,7 +38,6 @@ function resolveFeedTarget(directory, version, platform) {
 }
 
 export async function writeUpdateFeed(directory, version, platform) {
-  if (!/^\d+\.\d+\.\d+$/.test(version) || !platforms[platform]) throw new Error('Invalid desktop update version or platform')
   const { artifact, feedPath, url } = resolveFeedTarget(directory, version, platform)
   const sha512 = await hashFile(artifact, 'sha512', 'base64')
   const size = (await stat(artifact)).size

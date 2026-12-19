@@ -823,3 +823,122 @@ def test_voxcpm_mlx_platform_visibility_and_workflow_routing(tmp_path, monkeypat
     cpu_check = rm.check_document(_doc_for_device("cpu"))
     assert cpu_check["status"] == "missing"
     assert cpu_check["requirements"][0]["ready"] is False
+
+
+def test_accel_status_cache_hits_for_managed_venv(monkeypatch, tmp_path):
+    import json
+
+    settings = SettingsStore(config_dir=tmp_path / "cfg")
+    settings.configure_data_dir(str(tmp_path / "data"))
+    rm = ResourceManager(settings, EventHub())
+
+    monkeypatch.setattr(rm, "compute_python", lambda: "/managed/venv/bin/python")
+    monkeypatch.setattr(rm, "resolve_ffmpeg", lambda: ("/usr/bin/ffmpeg", "/usr/bin/ffprobe"))
+    monkeypatch.setattr("backend.app.server.resources._is_same_python_env", lambda _py: False)
+    monkeypatch.setattr(
+        "backend.app.server.resources.hardware",
+        lambda: {"system": "Darwin", "arch": "arm64", "gpus": [{"vendor": "apple", "name": "Apple Silicon"}]},
+    )
+
+    calls: list[list[str]] = []
+
+    def fake_run(cmd, **_kwargs):
+        calls.append(cmd)
+        if len(cmd) > 2 and "importlib.metadata" in cmd[2]:
+            return SimpleNamespace(
+                returncode=0,
+                stdout=json.dumps({"torch": "2.8.0", "torchaudio": "2.8.0"}),
+                stderr="",
+            )
+        return SimpleNamespace(
+            returncode=0,
+            stdout=json.dumps([
+                {"id": "mps", "name": "Apple MPS", "backend": "mps", "available": True, "unavailable_reason": None},
+                {"id": "cpu", "name": "CPU", "backend": "cpu", "available": True, "unavailable_reason": None},
+            ]),
+            stderr="",
+        )
+
+    monkeypatch.setattr("backend.app.server.resources.subprocess.run", fake_run)
+    first = rm.compute_accelerator_status()
+    assert first["installed"] is True
+    assert rm._accel_status_cache is not None and rm._accel_status_cache[0] == "/managed/venv/bin/python"
+    count_after_first = len(calls)
+    second = rm.compute_accelerator_status()
+    assert second == first
+    assert len(calls) == count_after_first
+
+
+def test_selections_for_document_deduplicates_youdub_media(tmp_path):
+    settings = SettingsStore(config_dir=tmp_path / "cfg")
+    rm = ResourceManager(settings, EventHub())
+    doc = {
+        "inputs": [{"id": "video", "schemaId": "video/mp4/v1"}],
+        "nodes": [
+            {"id": "prepare", "type": "youdub.prepare", "provider": {"id": "youdub.media"}},
+            {"id": "cover", "type": "youdub.translateCover", "provider": {"id": "volcengine"}},
+        ],
+        "edges": [
+            {"source": {"nodeId": "$inputs", "portId": "video"}, "target": {"nodeId": "prepare", "portId": "video"}},
+            {"source": {"nodeId": "$inputs", "portId": "video"}, "target": {"nodeId": "cover", "portId": "cover"}},
+        ],
+    }
+    selections = rm.selections_for_document(doc)
+    media_entries = [s for s in selections if s["providerId"] == "youdub.media"]
+    assert len(media_entries) == 1
+
+
+@pytest.mark.anyio
+async def test_pause_during_env_prep_blocks_queued_model_downloads(monkeypatch, tmp_path):
+    import asyncio
+
+    settings = SettingsStore(config_dir=tmp_path / "cfg")
+    settings.configure_data_dir(str(tmp_path / "data"))
+    rm = ResourceManager(settings, EventHub())
+
+    env_started = asyncio.Event()
+    release_env = asyncio.Event()
+    downloaded: list[str] = []
+
+    async def slow_prepare_env(_targets=None):
+        env_started.set()
+        await release_env.wait()
+
+    async def fake_download(download_id: str) -> None:
+        downloaded.append(download_id)
+
+    monkeypatch.setattr(rm, "_prepare_environment", slow_prepare_env)
+    monkeypatch.setattr(rm, "_download_model", fake_download)
+
+    rm.start_prepare(resource_ids=["whisper:tiny", "demucs"])
+    await env_started.wait()
+    rm.perform_action("pause")
+    release_env.set()
+    assert rm._prep_task is not None
+    await rm._prep_task
+
+    assert downloaded == []
+    assert rm._state.status == "missing"
+    assert rm._state.models["whisper:tiny"].status == "paused"
+    assert rm._state.models["demucs"].status == "paused"
+
+
+def test_safe_extract_zip_rejects_zip_slip_members(tmp_path):
+    import zipfile
+    from backend.app.server.resources import _safe_extract_zip
+
+    evil_zip = tmp_path / "evil.zip"
+    with zipfile.ZipFile(evil_zip, "w") as zf:
+        zf.writestr("../escape.txt", "pwned")
+
+    target = tmp_path / "extract"
+    target.mkdir()
+    with pytest.raises(RuntimeError, match="Unsafe zip member path"):
+        _safe_extract_zip(evil_zip, target)
+    assert not (tmp_path / "escape.txt").exists()
+
+    abs_zip = tmp_path / "abs.zip"
+    with zipfile.ZipFile(abs_zip, "w") as zf:
+        zf.writestr("/etc/passwd", "nope")
+    with pytest.raises(RuntimeError, match="Unsafe zip member path"):
+        _safe_extract_zip(abs_zip, target)

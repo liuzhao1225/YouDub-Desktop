@@ -1,5 +1,3 @@
-'use client'
-
 import { Surface } from '@/components/ui/surface'
 import { InlineAlert } from '@/components/inline-alert'
 import { Disclosure } from '@/components/ui/disclosure'

@@ -38,30 +38,19 @@ function getFreePort() {
   })
 }
 
-async function waitForHttp(url, name, child, timeoutMs = 30_000) {
+async function waitForHttp(url, name, timeoutMs = 30_000) {
   const deadline = Date.now() + timeoutMs
   while (Date.now() < deadline) {
-    if (child && (child.exitCode !== null || child.signalCode !== null)) {
-      throw new Error(`${name} exited before responding (${child.exitCode ?? child.signalCode})`)
-    }
+    stop.signal.throwIfAborted()
     try {
-      const res = await fetch(url, { signal: AbortSignal.timeout(1000) })
+      const res = await fetch(url, { signal: AbortSignal.any([stop.signal, AbortSignal.timeout(1000)]) })
       if (res.ok) return
     } catch {
-      // retry until ready
+      stop.signal.throwIfAborted()
     }
     await new Promise((r) => setTimeout(r, 150))
   }
   throw new Error(`Timed out waiting for ${name} at ${url}`)
-}
-
-function killChild(child) {
-  if (!child || child.exitCode !== null || child.signalCode !== null) return
-  try {
-    child.kill('SIGTERM')
-  } catch {
-    // ignore
-  }
 }
 
 const pythonBin = resolvePythonBin()
@@ -82,91 +71,85 @@ if (!webOnly) {
   if (build.status !== 0) process.exit(build.status ?? 1)
 }
 
-const children = []
-let shuttingDown = false
-const waitForChildExit = (child) =>
-  new Promise((resolveWait) => {
-    if (!child || child.exitCode !== null || child.signalCode !== null) {
-      resolveWait()
-      return
-    }
-    child.once('exit', () => resolveWait())
-  })
+const children = new Set()
+const stop = new AbortController()
+let cleanup
 
-const shutdown = (code = 0) => {
-  if (shuttingDown) return
-  shuttingDown = true
-  for (const child of children) killChild(child)
-  const timeout = setTimeout(() => {
+function shutdown(code) {
+  if (cleanup) return cleanup
+  process.exitCode = code
+  stop.abort()
+  const signalChildren = signal => {
     for (const child of children) {
-      if (child && child.exitCode === null && child.signalCode === null) {
-        try {
-          child.kill('SIGKILL')
-        } catch {
-          // ignore
-        }
+      if (child.pid === undefined || child.exitCode !== null || child.signalCode !== null) continue
+      try {
+        child.kill(signal)
+      } catch (error) {
+        console.error(`Failed to send ${signal} to ${child.pid}:`, error)
       }
     }
-    process.exit(code)
-  }, 5000)
-  timeout.unref()
-  void Promise.all(children.map(waitForChildExit)).then(() => {
-    clearTimeout(timeout)
-    process.exit(code)
+  }
+  const closed = [...children].map(child => new Promise(resolveClose => child.once('close', resolveClose)))
+  const timer = setTimeout(() => signalChildren('SIGKILL'), 5000)
+  cleanup = Promise.all(closed).finally(() => clearTimeout(timer))
+  signalChildren('SIGTERM')
+  return cleanup
+}
+
+function launch(name, bin, args, options) {
+  const child = spawn(bin, args, { ...options, stdio: 'inherit' })
+  children.add(child)
+  child.on('error', error => {
+    console.error(`${name} process error:`, error)
+    void shutdown(1)
+  })
+  child.once('close', (code, signal) => {
+    children.delete(child)
+    if (stop.signal.aborted) return
+    if (name === 'Electron') {
+      void shutdown(code ?? 1)
+    } else {
+      console.error(`${name} exited unexpectedly (${code ?? signal})`)
+      void shutdown(code || 1)
+    }
   })
 }
 
 process.on('SIGINT', () => shutdown(130))
 process.on('SIGTERM', () => shutdown(143))
 
-const viteBin = join(root, 'apps/web/node_modules/vite/bin/vite.js')
-const viteChild = spawn(process.execPath, [viteBin, '--host', '127.0.0.1', '--port', '5173'], {
-  cwd: join(root, 'apps/web'),
-  env: { ...process.env, YOUDUB_BACKEND_URL: backendUrl },
-  stdio: 'inherit',
-})
-children.push(viteChild)
-
-let backendChild = null
-if (webOnly) {
-  const backendEnv = {
-    ...process.env,
-    PYTHONUTF8: '1',
-    PYTHONIOENCODING: 'utf-8',
-    YOUDUB_NODE_PATH: process.env.YOUDUB_NODE_PATH || process.execPath,
-    PYTHONPATH: [root, process.env.PYTHONPATH].filter(Boolean).join(delimiter),
+async function start() {
+  const viteBin = join(root, 'apps/web/node_modules/vite/bin/vite.js')
+  launch('Vite dev server', process.execPath, [viteBin, '--host', '127.0.0.1', '--port', '5173', '--strictPort'], {
+    cwd: join(root, 'apps/web'),
+    env: { ...process.env, YOUDUB_BACKEND_URL: backendUrl },
+  })
+  if (webOnly) {
+    launch('FastAPI backend', pythonBin, ['-m', 'backend.app.server', '--host', '127.0.0.1', '--port', String(backendPort)], {
+      cwd: root,
+      windowsHide: true,
+      env: {
+        ...process.env,
+        PYTHONUTF8: '1',
+        PYTHONIOENCODING: 'utf-8',
+        YOUDUB_NODE_PATH: process.env.YOUDUB_NODE_PATH || process.execPath,
+        PYTHONPATH: [root, process.env.PYTHONPATH].filter(Boolean).join(delimiter),
+      },
+    })
   }
-  backendChild = spawn(
-    pythonBin,
-    ['-m', 'backend.app.server', '--host', '127.0.0.1', '--port', String(backendPort)],
-    { cwd: root, env: backendEnv, stdio: 'inherit', windowsHide: true },
-  )
-  children.push(backendChild)
-}
 
-try {
   await Promise.all([
-    waitForHttp(viteUrl, 'Vite dev server', viteChild),
-    backendChild ? waitForHttp(`${backendUrl}/api/health`, 'FastAPI backend', backendChild) : Promise.resolve(),
+    waitForHttp(viteUrl, 'Vite dev server'),
+    ...(webOnly ? [waitForHttp(`${backendUrl}/api/health`, 'FastAPI backend')] : []),
   ])
-} catch (err) {
-  console.error(err instanceof Error ? err.message : err)
-  shutdown(1)
-}
-
-if (webOnly) {
-  console.log(`YouDub dev servers ready:\n  Web:     ${viteUrl}\n  Backend: ${backendUrl}`)
-  const onExit = (name) => (code) => {
-    if (!shuttingDown) {
-      console.error(`${name} exited (${code ?? 0})`)
-      shutdown(code ?? 1)
-    }
+  stop.signal.throwIfAborted()
+  if (webOnly) {
+    console.log(`YouDub dev servers ready:\n  Web:     ${viteUrl}\n  Backend: ${backendUrl}`)
+    return
   }
-  viteChild.once('exit', onExit('Vite dev server'))
-  backendChild.once('exit', onExit('FastAPI backend'))
-} else {
+
   const electronCli = join(root, 'apps/desktop/node_modules/electron/cli.js')
-  const electronChild = spawn(process.execPath, [electronCli, join(root, 'apps/desktop')], {
+  launch('Electron', process.execPath, [electronCli, join(root, 'apps/desktop')], {
     cwd: root,
     env: {
       ...process.env,
@@ -174,15 +157,12 @@ if (webOnly) {
       YOUDUB_PORT: String(backendPort),
       YOUDUB_PYTHON_BIN: pythonBin,
     },
-    stdio: 'inherit',
   })
-  children.push(electronChild)
+}
 
-  viteChild.once('exit', (code) => {
-    if (!shuttingDown) {
-      console.error(`Vite dev server exited unexpectedly (${code ?? 0})`)
-      shutdown(code ?? 1)
-    }
-  })
-  electronChild.once('exit', (code) => shutdown(code ?? 0))
+try {
+  await start()
+} catch (error) {
+  if (!stop.signal.aborted) console.error(error)
+  await shutdown(1)
 }

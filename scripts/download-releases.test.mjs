@@ -1,7 +1,11 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
+import { tmpdir } from 'node:os'
+import { verifyUpdateFeed, writeUpdateFeed } from './desktop-update-feed.mjs'
 import { downloadReleases } from './download-releases.mjs'
-const release = (tag, files) => ({ tag_name: tag, assets: files.map(name => ({ name, state: 'uploaded', size: 1, browser_download_url: `https://github.com/liuzhao1225/YouDub-Desktop/releases/download/${tag}/${name}` })) })
+const release = (tag, files, repo = 'liuzhao1225/YouDub-Desktop') => ({ tag_name: tag, assets: files.map(name => ({ name, state: 'uploaded', size: 1, browser_download_url: `https://github.com/${repo}/releases/download/${tag}/${name}` })) })
 test('only published assets with checksums become downloads; older versions keep their platforms', () => {
   const old = release('v0.0.2', ['YouDub-0.0.2-macOS-arm64.dmg', 'YouDub-0.0.2-macOS-arm64.dmg.sha256'])
   const current = release('v0.0.3', ['YouDub-0.0.3-windows-x64.zip', 'YouDub-0.0.3-windows-x64.zip.sha256', 'YouDub-0.0.3-macOS-arm64.dmg'])
@@ -43,4 +47,30 @@ test('latest links require uploaded fixed-name assets and leave historical downl
   assert.equal(downloadReleases([current], 'v0.0.6')[0].platforms[1].latest.installer, undefined)
   current.assets.find(item => item.name === 'YouDub-windows-x64.zip').browser_download_url = 'https://example.com/package.zip'
   assert.throws(() => downloadReleases([current], 'v0.0.6'), /Unexpected latest asset URL/)
+})
+
+for (const repo of ['liuzhao1225/YouDub-Desktop', 'liuzhao1225/YouDub-webui']) {
+  test(`downloads validate versioned and fixed URLs against ${repo} only`, () => {
+    const files = ['YouDub-1.2.3-windows-x64.zip', 'YouDub-windows-x64.zip', 'YouDub-1.2.3-windows-x64-Setup.exe', 'YouDub-windows-x64-Setup.exe']
+    const item = release('v1.2.3', files.flatMap(name => [name, name + '.sha256']), repo)
+    const [result] = downloadReleases([item], item.tag_name, repo)
+    assert.equal(result.url, `https://github.com/${repo}/releases/tag/v1.2.3`)
+    assert.equal(result.platforms[0].latest.installer.url, `https://github.com/${repo}/releases/latest/download/${files[3]}`)
+    assert.throws(() => downloadReleases([item], item.tag_name, 'wrong/repo'), /Unexpected asset URL/)
+  })
+}
+
+test('auto-update feeds use the canonical repository, macOS ZIP and Windows Setup EXE', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'youdub-feed-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  for (const [platform, channel, suffix] of [['darwin', 'latest-mac.yml', 'macOS-arm64.zip'], ['win32', 'latest.yml', 'windows-x64-Setup.exe']]) {
+    const name = `YouDub-1.2.3-${suffix}`
+    await writeFile(join(dir, name), 'fixture')
+    await writeUpdateFeed(dir, '1.2.3', platform)
+    const feed = JSON.parse(await readFile(join(dir, channel), 'utf8'))
+    assert.equal(feed.path, `https://github.com/liuzhao1225/YouDub-Desktop/releases/download/v1.2.3/${name}`)
+    await verifyUpdateFeed(dir, '1.2.3', platform)
+    await writeFile(join(dir, name), 'changed')
+    await assert.rejects(verifyUpdateFeed(dir, '1.2.3', platform), /mismatch/)
+  }
 })

@@ -1,6 +1,6 @@
 // @vitest-environment node
 import { expect, it } from 'vitest'
-import { nodeDescriptors } from '@/lib/node-descriptors'
+import { nodeDescriptors } from '@/test/fixtures/node-descriptors'
 import { videoSource } from '@/lib/video-source'
 import type { NodeTypeDefinition, WorkflowDocument } from './contracts'
 import { compatibleInputFiles, videoLinkInput, withVideoLink } from './builtin/workflow-launch'

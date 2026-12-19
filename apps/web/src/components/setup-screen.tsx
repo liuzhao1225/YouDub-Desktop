@@ -1,5 +1,3 @@
-'use client'
-
 import { type ReactNode } from 'react'
 import { ArrowDownToLine, Check, CircleAlert, Cpu, Loader2, Pause, RotateCcw } from '@/lib/icons'
 import { Button } from '@/components/ui/button'

@@ -14,13 +14,14 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
+from anyio import to_thread
 from fastapi import FastAPI, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, StreamingResponse
 from pydantic import BaseModel
 from starlette.datastructures import UploadFile
 
-from .dag import TaskRunner
+from .dag import TaskRunner, workspace_child
 from .db import Database
 from .errors import AppError, install_error_handlers
 from .events import EventHub
@@ -30,6 +31,7 @@ from .settings import (
     ImageProtocolKind,
     ImageProviderConfig,
     LLMProviderConfig,
+    ProtocolKind,
     SettingsStore,
     ThemeMode,
     UiLanguage,
@@ -49,7 +51,7 @@ class SettingsPatchBody(BaseModel):
 
 class ProviderUpsertBody(BaseModel):
     name: str
-    protocol: str = "openai"
+    protocol: ProtocolKind = "openai"
     preset: str = "custom"
     base_url: str = ""
     default_model: str = ""
@@ -61,7 +63,7 @@ class ProviderUpsertBody(BaseModel):
 
 class ProviderProbeBody(BaseModel):
     name: str | None = None
-    protocol: str | None = None
+    protocol: ProtocolKind | None = None
     preset: str | None = None
     base_url: str | None = None
     default_model: str | None = None
@@ -91,11 +93,19 @@ class ImageProviderProbeBody(BaseModel):
 
 
 def _origin(raw: str) -> tuple[str, str, int | None] | None:
-    parsed = urllib.parse.urlsplit(raw.strip())
-    if not parsed.scheme or not parsed.hostname:
+    try:
+        parsed = urllib.parse.urlsplit(raw.strip())
+        if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username is not None:
+            return None
+        port = parsed.port if parsed.port is not None else (443 if parsed.scheme == "https" else 80)
+        return parsed.scheme, parsed.hostname, port
+    except ValueError:
         return None
-    port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80 if parsed.scheme.lower() == "http" else None)
-    return (parsed.scheme.lower(), parsed.hostname.lower(), port)
+
+
+def _save_upload(upload: UploadFile, dest: Path) -> None:
+    with dest.open("wb") as out:
+        shutil.copyfileobj(upload.file, out)
 
 
 def _read_log_tail(path: Path, lines: int) -> tuple[str, bool]:
@@ -151,20 +161,25 @@ def create_app(
 
     resolved_token = auth_token if auth_token is not None else os.getenv("YOUDUB_AUTH_TOKEN", "").strip()
 
-    def _sync_storage() -> None:
-        data = settings.data_path()
+    def _sync_storage(target_dir: Path | None = None) -> None:
+        data = target_dir if target_dir is not None else settings.data_path()
         if data is not None:
-            db.open(data / "youdub.sqlite")
+            opened = db.open(data / "youdub.sqlite")
+            if opened:
+                db.mark_stale_tasks_failed()
             runner.ensure_seeded_templates()
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         events.bind_loop(asyncio.get_running_loop())
         _sync_storage()
-        if db.ready:
-            db.mark_stale_tasks_failed()
-        yield
-        db.close()
+        try:
+            yield
+        finally:
+            try:
+                await runner.shutdown()
+            finally:
+                db.close()
 
     app = FastAPI(title="YouDub Runtime", version=APP_VERSION, lifespan=lifespan)
     install_error_handlers(app)
@@ -214,6 +229,15 @@ def create_app(
             "preparingResources": resources.is_preparing(),
         }
 
+    @app.post("/api/system/shutdown", status_code=202)
+    async def request_system_shutdown() -> dict[str, Any]:
+        if not resolved_token:
+            raise AppError(403, "FORBIDDEN", "Graceful shutdown endpoint requires backend auth token.")
+        shutdown_cb = getattr(app.state, "request_shutdown", None)
+        if callable(shutdown_cb):
+            asyncio.get_running_loop().call_soon(shutdown_cb)
+        return {"ok": True}
+
     @app.get("/api/events")
     async def event_stream() -> StreamingResponse:
         return StreamingResponse(
@@ -230,6 +254,11 @@ def create_app(
     async def get_setup() -> dict[str, Any]:
         return await asyncio.to_thread(resources.setup_state)
 
+    # All workspace mutations and guard checks run on this loop without
+    # yielding. Reserve the workspace before reading even the first form byte.
+    submissions = 0
+    active_imports: dict[str, int] = {}
+
     def _guard_data_dir_switch(raw_path: str | None) -> bool:
         if raw_path is None:
             return False
@@ -238,11 +267,11 @@ def create_app(
             return False
         current = settings.data_path()
         data_changed = current is None or Path(candidate_str).expanduser().resolve() != current
-        if data_changed and runner.has_active_runs():
+        if data_changed and (submissions or runner.has_active_runs() or db.count_active_tasks() or resources.is_preparing()):
             raise AppError(
                 409,
                 "TASK_ACTIVE",
-                "Cancel active tasks before switching the workspace data directory.",
+                "Wait for tasks, uploads and resource preparation before switching workspaces.",
             )
         return data_changed
 
@@ -253,7 +282,7 @@ def create_app(
         if payload.get("action") == "configure":
             raw_path = payload.get("path")
             _guard_data_dir_switch(str(raw_path) if raw_path is not None else None)
-        state = resources.handle_setup_post(payload)
+        state = resources.handle_setup_post(payload, on_data_dir_ready=_sync_storage)
         _sync_storage()
         return state
 
@@ -264,20 +293,27 @@ def create_app(
     @app.put("/api/settings")
     @app.patch("/api/settings")
     async def patch_settings(body: SettingsPatchBody) -> dict[str, Any]:
-        data_changed = _guard_data_dir_switch(body.data_dir)
         if body.ffmpeg_path is not None:
             await asyncio.to_thread(resources.validate_ffmpeg_path, body.ffmpeg_path)
+        if not body.clear_youtube_cookies and body.youtube_cookies is not None:
+            settings.validate_youtube_cookies(body.youtube_cookies)
+        data_changed = _guard_data_dir_switch(body.data_dir)
+        prepared_data_dir: Path | None = None
+        if body.data_dir is not None:
+            prepared_data_dir = settings.prepare_data_dir(body.data_dir)
+            if data_changed:
+                # Open the target SQLite database before persisting data_dir so a
+                # corrupt target database never splits DB vs task files across workspaces.
+                _sync_storage(prepared_data_dir)
         settings.update_general(
             ui_language=body.ui_language,
             theme=body.theme,
-            data_dir=body.data_dir,
+            data_dir=str(prepared_data_dir) if prepared_data_dir is not None else None,
             proxy_url=body.proxy_url,
             ffmpeg_path=body.ffmpeg_path,
             youtube_cookies=body.youtube_cookies,
             clear_youtube_cookies=body.clear_youtube_cookies,
         )
-        if data_changed:
-            _sync_storage()
         if body.ffmpeg_path is not None:
             await asyncio.to_thread(resources.ffmpeg_path_changed)
         elif data_changed:
@@ -304,11 +340,10 @@ def create_app(
 
     @app.put("/api/llm/providers/{provider_id}")
     async def upsert_llm_provider(provider_id: str, body: ProviderUpsertBody) -> dict[str, Any]:
-        protocol = body.protocol if body.protocol in {"openai", "anthropic", "gemini"} else "openai"
         cfg = LLMProviderConfig(
             id=provider_id,
             name=body.name.strip() or provider_id,
-            protocol=protocol,  # type: ignore[arg-type]
+            protocol=body.protocol,
             preset=body.preset,
             base_url=body.base_url.strip(),
             default_model=body.default_model.strip(),
@@ -330,12 +365,10 @@ def create_app(
 
     def _resolve_probe_provider(provider_id: str, body: ProviderProbeBody | None) -> tuple[LLMProviderConfig, str]:
         stored = settings.get_provider(provider_id)
-        raw_proto = (body.protocol if body and body.protocol else (stored.protocol if stored else "openai"))
-        protocol = raw_proto if raw_proto in {"openai", "anthropic", "gemini"} else "openai"
         cfg = LLMProviderConfig(
             id=provider_id,
             name=(body.name if body and body.name else (stored.name if stored else provider_id)),
-            protocol=protocol,  # type: ignore[arg-type]
+            protocol=body.protocol if body and body.protocol else (stored.protocol if stored else "openai"),
             preset=(body.preset if body and body.preset else (stored.preset if stored else "custom")),
             base_url=(body.base_url if body and body.base_url is not None else (stored.base_url if stored else "")),
             default_model=(
@@ -344,11 +377,10 @@ def create_app(
             models=stored.models if stored else [],
             enabled=True,
         )
-        key = (
-            body.api_key.strip()
-            if body and body.api_key is not None and body.api_key.strip()
-            else settings.secrets.get(provider_id)
-        )
+        key = (body.api_key or "").strip() if body else ""
+        origin = _origin(cfg.base_url)
+        if not key and stored is not None and origin is not None and origin == _origin(stored.base_url):
+            key = settings.secrets.get(provider_id)
         return cfg, key
 
     @app.post("/api/llm/providers/{provider_id}/test")
@@ -482,8 +514,8 @@ def create_app(
             return {
                 "devices": accel["devices"],
                 "hardwareGuidance": accel.get("guidance"),
-                "whisperVariants": resources._whisper_variants_payload(),
-                "qwenAsrVariants": resources._qwen_asr_variants_payload(),
+                "whisperVariants": resources.whisper_variants_payload(),
+                "qwenAsrVariants": resources.qwen_asr_variants_payload(),
                 "ytDlp": {"version": resources.yt_dlp_version()},
             }
 
@@ -560,27 +592,34 @@ def create_app(
         if data_root is None:
             raise AppError(503, "SETUP_REQUIRED", "Configure workspace data directory first.")
 
+        nonlocal submissions
+        submissions += 1
         uploaded: dict[str, Path] = {}
+        staging_root: Path | None = None
         staging_dir: Path | None = None
+        tracked_import_id: str | None = None
         try:
             if "multipart/form-data" in content_type:
-                form = await request.form()
-                raw_req = form.get("request")
-                if not isinstance(raw_req, str):
-                    raise AppError(422, "INVALID_REQUEST", "Multipart submission requires a 'request' JSON field.")
-                meta = json.loads(raw_req)
-                task_id = str(meta.get("id") or uuid.uuid4())
-                staging_dir = data_root / "uploads" / f"{task_id}-{uuid.uuid4().hex[:8]}"
-                staging_dir.mkdir(parents=True, exist_ok=True)
-                for key, value in form.multi_items():
-                    if key.startswith("input.") and isinstance(value, UploadFile):
-                        slot = key[len("input.") :]
-                        filename = Path(value.filename or f"{slot}.bin").name
-                        dest = staging_dir / f"{slot}-{filename}"
-                        with dest.open("wb") as out:
-                            while chunk := await value.read(1024 * 1024):
-                                out.write(chunk)
-                        uploaded[slot] = dest
+                async with request.form() as form:
+                    raw_req = form.get("request")
+                    if not isinstance(raw_req, str):
+                        raise AppError(422, "INVALID_REQUEST", "Multipart submission requires a 'request' JSON field.")
+                    meta = json.loads(raw_req)
+                    task_id = str(meta.get("id") or uuid.uuid4())
+                    runner.task_dir(task_id)
+                    staging_root = workspace_child(data_root / "uploads", task_id)
+                    staging = staging_root / uuid.uuid4().hex
+                    staging.mkdir(parents=True)
+                    staging_dir = staging
+                    tracked_import_id = task_id
+                    active_imports[task_id] = active_imports.get(task_id, 0) + 1
+                    for key, value in form.multi_items():
+                        if key.startswith("input.") and isinstance(value, UploadFile):
+                            slot = key[len("input.") :]
+                            filename = Path(value.filename or f"{slot}.bin").name
+                            dest = workspace_child(staging, f"{slot}-{filename}")
+                            await to_thread.run_sync(_save_upload, value, dest)
+                            uploaded[slot] = dest
             else:
                 meta = await request.json()
                 task_id = str(meta.get("id") or uuid.uuid4())
@@ -601,16 +640,37 @@ def create_app(
                 config=meta.get("config") or {},
             )
         finally:
-            if staging_dir and staging_dir.is_dir():
-                shutil.rmtree(staging_dir, ignore_errors=True)
+            try:
+                if staging_dir is not None:
+                    await to_thread.run_sync(shutil.rmtree, staging_dir, True)
+                if staging_root is not None:
+                    try:
+                        staging_root.rmdir()
+                    except OSError:
+                        pass
+            finally:
+                if tracked_import_id is not None:
+                    remaining = active_imports.get(tracked_import_id, 0) - 1
+                    if remaining > 0:
+                        active_imports[tracked_import_id] = remaining
+                    else:
+                        active_imports.pop(tracked_import_id, None)
+                submissions -= 1
 
     @app.delete("/api/imports/{submission_id}", status_code=204)
     async def discard_import(submission_id: str) -> Response:
         data_root = settings.data_path()
         if data_root is not None:
-            staging = data_root / "uploads" / submission_id
-            if staging.is_dir():
-                shutil.rmtree(staging, ignore_errors=True)
+            staging = workspace_child(data_root / "uploads", submission_id)
+            if active_imports.get(submission_id, 0) > 0:
+                raise AppError(409, "TASK_ACTIVE", "This upload is still in progress.")
+            try:
+                await to_thread.run_sync(shutil.rmtree, staging)
+            except FileNotFoundError:
+                if staging.exists():
+                    raise
+            except OSError as exc:
+                raise AppError(500, "IMPORT_DELETE_FAILED", "Could not discard the import.") from exc
         return Response(status_code=204)
 
     @app.get("/api/tasks/{task_id}")

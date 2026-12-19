@@ -16,12 +16,14 @@ from typing import Any
 import soundfile as sf
 
 from ..config import ffmpeg_binary
+from ..process_utils import NO_WINDOW
 from . import media
 from .audio_segments import read_alignment
 from .errors import ApiError
 from .segments import Segment, Transcript, Translation, read_transcript, read_translation
 from .sentence_split import split_sentence_by_punctuation
 from .steps import Completed, StageContext
+from .subtitles import reject_unmatched_segments, write_srt_cues
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -70,16 +72,6 @@ def _subtitle_style(font: str, size: int, margin_v: int) -> str:
     )
 
 
-def _srt_time(ms: int) -> str:
-    hours = ms // 3_600_000
-    ms -= hours * 3_600_000
-    minutes = ms // 60_000
-    ms -= minutes * 60_000
-    seconds = ms // 1000
-    millis = ms - seconds * 1000
-    return f"{hours:02d}:{minutes:02d}:{seconds:02d},{millis:03d}"
-
-
 def subtitle_style_for_orientation(orientation: str, font: str, lang: str) -> str:
     sizes = SUBTITLE_FONT_SIZES.get(lang, SUBTITLE_FONT_SIZES["zh"])
     margin_v = 70 if orientation == "portrait" else 5
@@ -116,19 +108,19 @@ def _subtitle_rows(transcript: Transcript, translation: Translation) -> list[tup
 def _write_srt(path: Path, rows: list[tuple[Segment, str]], *, translated: bool,
                language: str,
                aligned_cues: list[tuple[int, int, str]] | None = None) -> None:
-    cues = []
     display = aligned_cues if aligned_cues is not None else [
         cue for segment, translation in rows
         for cue in _display_cues(translation if translated else segment.text, segment.start_ms, segment.end_ms, language)
     ]
+    cleaned: list[tuple[int, int, str]] = []
     for start, end, part in display:
         # Keep complete cue text through alignment validation; hide only the
         # trailing separators in the exported subtitles and burned-in display.
         display_text = " ".join(part.split()).rstrip(SUBTITLE_BREAK_PUNCTUATION + "… ")
         if not display_text:
             raise _invalid("A subtitle fragment contains no text after removing trailing punctuation.")
-        cues.append(f"{len(cues) + 1}\n{_srt_time(start)} --> {_srt_time(end)}\n{display_text}\n")
-    path.write_text("\n".join(cues), encoding="utf-8", newline="\n")
+        cleaned.append((start, end, display_text))
+    write_srt_cues(path, cleaned)
 
 
 def _validate_prepared_cues(cues: list[tuple[int, int, str]], rows: list[tuple[Segment, str]], duration_ms: int) -> None:
@@ -248,6 +240,7 @@ def _available_video_encoders(ffmpeg_exec: str) -> frozenset[str]:
             errors="replace",
             timeout=5,
             check=False,
+            creationflags=NO_WINDOW,
         )
     except (OSError, subprocess.SubprocessError):
         return frozenset()
@@ -330,17 +323,7 @@ def run(context: StageContext, progress: Callable[[float | None, str], None], *,
     video = _input_file(context, "video") if "video" in context.input_files else None
     info = _read_json(context, "media_info")
     transcript = read_transcript(_input_file(context, "transcript"), stage="export")
-    unmatched = transcript.unmatched_segment_ids()
-    if unmatched:
-        preview = ", ".join(unmatched[:5])
-        suffix = f" (+{len(unmatched) - 5} more)" if len(unmatched) > 5 else ""
-        raise ApiError(
-            422,
-            "UNMATCHED_SOURCE_SUBTITLES",
-            f"Transcript contains {len(unmatched)} unmatched source subtitle segment(s) ({preview}{suffix}); "
-            "review and resolve them before export.",
-            stage="export",
-        )
+    reject_unmatched_segments(transcript, stage="export", action_label="export")
     translation = (
         read_translation(_input_file(context, "translation"), transcript, stage="export")
         if "translation" in context.input_files
@@ -458,7 +441,7 @@ def run(context: StageContext, progress: Callable[[float | None, str], None], *,
             final_video=final_video,
         )
         try:
-            result = media._run_media(command, check_cancel=context.check_cancel, cwd=output.resolve())
+            result = media.run_media(command, check_cancel=context.check_cancel, cwd=output.resolve())
         except FileNotFoundError as exc:
             raise ApiError(503, "RUNTIME_UNAVAILABLE", "ffmpeg is unavailable.", stage="export") from exc
         last_result = result

@@ -65,7 +65,6 @@ h1 .gradient-text { display: inline-block; margin-left: .2em; }
 .language-tabs { display: flex; gap: 2px; background: rgb(255 255 255 / .035); border: 1px solid var(--border); border-radius: 9px; padding: 3px; width: 100%; }
 .language-tabs button { border: 0; background: transparent; color: var(--muted); border-radius: 6px; padding: .55rem .75rem; flex: 1; font-size: 13px; font-weight: 500; }
 .language-tabs button[aria-selected=true] { color: var(--foreground); background: rgb(255 255 255 / .09); box-shadow: 0 1px 2px rgb(0 0 0 / .3); }
-.language-tabs button span { margin-left: .45rem; font-size: 10px; color: var(--muted); }
 .video-stage { position: relative; width: 100%; aspect-ratio: 16 / 9; background: #060609; overflow: hidden; }
 .video-stage video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; opacity: 0; pointer-events: none; }
 .video-stage video.active { opacity: 1; }
@@ -119,9 +118,6 @@ footer { display: flex; align-items: center; gap: 1.5rem; border-top: 1px solid 
 footer .brand img { width: 100px; }footer .brand { margin-right: auto; }
 .skip-link { position: fixed; top: -100px; left: 1rem; z-index: 10; background: var(--card); padding: .7rem; }.skip-link:focus { top: 1rem; }
 .noscript { padding: 1rem; color: var(--pink); text-align: center; }
-.examples { padding-block: 2rem 4rem; max-width: 840px; }
-.examples .demo-topline { align-items: center; }
-.examples h1 { font-size: 28px; margin: 0; }
 @media(min-width: 801px) {
   .demo-media > .demo-caption { position: absolute; top: 100%; inset-inline: 0; }
 }
@@ -133,22 +129,20 @@ footer .brand img { width: 100px; }footer .brand { margin-right: auto; }
   h1 { font-size: clamp(2.5rem,7vw,3.5rem); }.hero-copy { text-align: center; }
   .lead { margin-inline: auto; }.hero-actions { justify-content: center; }
   .demo-shell { grid-template-columns: 1fr; gap: 2rem; }.demo-overview { display: contents; }.demo-topline { align-items: center; margin-bottom: 0; }.demo-picker { margin-bottom: 0; }.demo-media { grid-row: 3; }.benefits { grid-row: 4; margin-top: 0; }
-  .sample { padding: .65rem; gap: .6rem; }.sample img { width: 32px; height: 40px; }.sample strong { font-size: 12px; }.sample small { font-size: 10px; }.sample-arrow { display: none; }
+  .sample { padding: .65rem; gap: .6rem; }.sample img { width: 32px; height: 40px; }.sample strong { font-size: 12px; }.sample small { font-size: 10px; }
   .benefits { gap: 1.5rem; }.benefits h2 { font-size: 17px; }.benefits p { font-size: 13px; }
   .workflow { grid-template-columns: repeat(2,minmax(0,1fr)); gap: 1.5rem; }.download { padding-block: 2.5rem; }h2 { font-size: 19px; }
 }
 @media(max-width: 450px) {
   .wrap { width: calc(100% - 2rem); }nav { gap: .8rem; font-size: 12px; }nav .button { font-size: 11px; padding-inline: .7rem; }.brand img { width: 102px; }
-  .sample img { width: 24px; height: 32px; }.sample strong { font-size: 12px; }.sample { gap: .5rem; padding: .5rem; }
-  .sample { flex-direction: column; align-items: flex-start; }.sample img { width: 32px; height: 32px; }.demo-picker { gap: .5rem; }
+  .sample { flex-direction: column; align-items: flex-start; gap: .5rem; padding: .5rem; }.sample img { width: 32px; height: 32px; }.sample strong { font-size: 12px; }.demo-picker { gap: .5rem; }
   .controls { gap: .35rem; padding-inline: .5rem; }.volume { display: none; }
   .download { align-items: flex-start; flex-direction: column; gap: 1.25rem; }footer { gap: 1rem; }
-  .section-heading { align-items: baseline; }.section-heading .text-link { font-size: 11px; }
   h1 .gradient-text { display: block; margin-left: 0; }.lead { font-size: 15px; }.hero { padding-top: 2rem; }
   .demo-topline h2 { font-size: 23px; }.switch-note { font-size: 12px; }
   .benefits { grid-template-columns: 1fr; gap: 2rem; }.benefits article { display: grid; grid-template-columns: 36px 1fr; column-gap: 1rem; }.benefits h2 { margin: 0 0 .4rem; }.benefits p { grid-column: 2; max-width: none; }.feature-symbol { grid-row: span 2; align-self: center; }
   .workflow { grid-template-columns: 1fr; gap: 1.5rem; }
-  .section-heading { align-items: end; }.section-heading h2 { font-size: 22px; }.section-heading .text-link { white-space: nowrap; }
+  .section-heading { align-items: end; }.section-heading h2 { font-size: 22px; }.section-heading .text-link { font-size: 11px; white-space: nowrap; }
   .download-actions { flex-wrap: wrap; }
   footer { flex-wrap: wrap; }footer .brand { flex-basis: 100%; }
 }

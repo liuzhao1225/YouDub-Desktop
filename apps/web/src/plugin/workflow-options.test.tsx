@@ -5,7 +5,7 @@ import { afterEach, expect, it, vi } from 'vitest'
 import { LanguageProvider } from '@/test/language-provider'
 import type { Bindings, JsonObject, NodeTypeDefinition, WorkflowDocument } from './sdk'
 import { WorkflowOptions } from './builtin/workflow-options'
-import { nodeDescriptors } from '@/lib/node-descriptors'
+import { nodeDescriptors } from '@/test/fixtures/node-descriptors'
 
 const type: NodeTypeDefinition = { type: 'test.options', version: '1', label: '节点', category: 'test', providerId: 'test', operation: 'test', provider: { id: 'test', operations: [] }, inputs: [], outputs: [], defaults: {}, configSchema: { type: 'object' }, ui: { quickFields: [] } }
 const useSlot = (() => []) as Bindings<'useSlot'>['useSlot']

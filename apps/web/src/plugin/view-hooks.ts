@@ -10,11 +10,20 @@ export function useActiveView() {
   useEffect(() => { active.current = true; return () => { active.current = false } }, [])
   return active
 }
-export function usePendingUnload(pending: boolean) {
+export function useBeforeUnload(shouldBlock: () => boolean) {
+  const check = useRef(shouldBlock)
+  useEffect(() => { check.current = shouldBlock })
   useEffect(() => {
-    if (!pending) return
-    const unload = (event: BeforeUnloadEvent) => { event.preventDefault(); event.returnValue = '' }
+    const unload = (event: BeforeUnloadEvent) => {
+      if (check.current()) {
+        event.preventDefault()
+        event.returnValue = ''
+      }
+    }
     window.addEventListener('beforeunload', unload)
     return () => window.removeEventListener('beforeunload', unload)
-  }, [pending])
+  }, [])
+}
+export function usePendingUnload(pending: boolean) {
+  useBeforeUnload(() => pending)
 }

@@ -146,14 +146,5 @@
         "directory": "ffmpeg-7.1.5-win32-x64-gpl-shared"
       }
     ]
-  },
-  "punkt": {
-    "path": "punkt_tab-modelscope.zip",
-    "url": "https://raw.githubusercontent.com/nltk/nltk_data/b20bc32b5e758fb9f553c70d49f30b26d9647af9/packages/tokenizers/punkt_tab.zip",
-    "size": 4259017,
-    "sha256": "c2b16c23d738effbdc5789d7aa601397c13ba2819bf922fb904687f3f16657ed",
-    "mirrors": [
-      "https://modelscope-open.oss-cn-hangzhou.aliyuncs.com/open_data/nltk_data/punkt_tab.zip"
-    ]
   }
 }

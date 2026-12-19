@@ -4,15 +4,18 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import queue
 import subprocess
 import threading
+import time
 from collections.abc import Callable
 from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
 from ..config import ffmpeg_binary, ffprobe_binary
+from ..process_utils import NO_WINDOW, POLL_INTERVAL, STDERR_TAIL_BYTES, terminate_tree
 from .errors import ApiError
 
 
@@ -20,101 +23,77 @@ def _invalid(message: str) -> ApiError:
     return ApiError(422, "INVALID_MEDIA", message, field="file", stage="prepare", action="none")
 
 
-def _run_media(
+def run_media(
     command: list[str], *, check_cancel: Callable[[], None],
     cwd: Path | None = None,
     on_stdout_line: Callable[[str], None] | None = None,
 ) -> subprocess.CompletedProcess[str]:
-    """Poll cancellation while draining process output, and always reap it."""
+    """Drain both pipes while polling cancellation, including after leader exit."""
     check_cancel()
-    with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, cwd=cwd) as process:
-        if on_stdout_line is None:
-            try:
-                while True:
-                    check_cancel()
-                    try:
-                        stdout, stderr = process.communicate(timeout=0.1)
-                        break
-                    except subprocess.TimeoutExpired:
-                        continue
-                check_cancel()
-            except BaseException:
-                if process.poll() is None:
-                    process.terminate()
-                    try:
-                        process.communicate(timeout=2)
-                    except subprocess.TimeoutExpired:
-                        process.kill()
-                        process.communicate()
-                raise
-            return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
+    # Nested tools must stay in the stage worker's process group.
+    own_group = os.name == "posix" and not os.environ.get("YOUDUB_STAGE_WORKER")
+    with subprocess.Popen(
+        command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=cwd,
+        creationflags=NO_WINDOW, start_new_session=own_group,
+    ) as process:
+        lines: queue.Queue[bytes | None] = queue.Queue()
+        stderr = bytearray()
+        stdout: list[str] = []
 
-        stdout_lines: list[str] = []
-        stderr_chunks: list[str] = []
-        line_queue: queue.Queue[str | None] = queue.Queue()
-
-        def _read_stdout() -> None:
+        def read_stdout() -> None:
             assert process.stdout is not None
             try:
-                for line in iter(process.stdout.readline, ""):
-                    stdout_lines.append(line)
-                    line_queue.put(line)
-            except ValueError:
-                pass
+                for line in process.stdout:
+                    lines.put(line)
             finally:
-                line_queue.put(None)
+                lines.put(None)
 
-        def _read_stderr() -> None:
+        def read_stderr() -> None:
             assert process.stderr is not None
-            try:
-                stderr_chunks.append(process.stderr.read())
-            except ValueError:
-                pass
+            while chunk := process.stderr.read1(STDERR_TAIL_BYTES):
+                stderr.extend(chunk)
+                del stderr[:-STDERR_TAIL_BYTES]
 
-        out_thread = threading.Thread(target=_read_stdout, daemon=True)
-        err_thread = threading.Thread(target=_read_stderr, daemon=True)
-        out_thread.start()
-        err_thread.start()
+        readers = [threading.Thread(target=fn) for fn in (read_stdout, read_stderr)]
+        for reader in readers:
+            reader.start()
         try:
-            stdout_eof = False
-            while not stdout_eof or process.poll() is None:
+            while True:
                 check_cancel()
                 try:
-                    item = line_queue.get(timeout=0.05)
-                    while True:
-                        if item is None:
-                            stdout_eof = True
-                        else:
-                            on_stdout_line(item.rstrip("\r\n"))
-                        try:
-                            item = line_queue.get_nowait()
-                        except queue.Empty:
-                            break
+                    line = lines.get(timeout=POLL_INTERVAL)
                 except queue.Empty:
-                    pass
-            process.wait()
-            out_thread.join(timeout=2)
-            err_thread.join(timeout=2)
+                    continue
+                if line is None:
+                    break
+                text = line.decode("utf-8", errors="replace")
+                stdout.append(text)
+                if on_stdout_line:
+                    on_stdout_line(text.rstrip("\r\n"))
+            while process.poll() is None or readers[1].is_alive():
+                check_cancel()
+                time.sleep(POLL_INTERVAL)
             check_cancel()
         except BaseException:
-            if process.poll() is None:
-                process.terminate()
-                try:
-                    process.wait(timeout=2)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    process.wait()
-            out_thread.join(timeout=1)
-            err_thread.join(timeout=1)
+            if own_group or os.name == "nt":
+                terminate_tree(process.pid, lambda: process.poll() is not None)
+            elif process.poll() is None:
+                process.kill()
             raise
-        return subprocess.CompletedProcess(command, process.returncode, "".join(stdout_lines), "".join(stderr_chunks))
+        finally:
+            process.wait()
+            for reader in readers:
+                reader.join()
+        return subprocess.CompletedProcess(
+            command, process.returncode, "".join(stdout), stderr.decode("utf-8", errors="replace"),
+        )
 
 
 def _probe(path: Path, check_cancel: Callable[[], None]) -> dict[str, Any]:
     if not path.is_file() or path.stat().st_size == 0:
         raise _invalid("The input media file is missing or empty.")
     try:
-        result = _run_media(
+        result = run_media(
             [ffprobe_binary(), "-v", "error", "-show_streams", "-show_format", "-of", "json", str(path.resolve())],
             check_cancel=check_cancel,
         )
@@ -218,7 +197,7 @@ def prepare_media(
     if progress:
         progress(None, "Extracting source audio")
     try:
-        result = _run_media([
+        result = run_media([
             ffmpeg_binary(), "-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-xerror",
             "-i", str(video.resolve()), "-map", "0:a:0", "-vn",
             "-ar", "44100", "-ac", "2", "-c:a", "pcm_s16le", str(source_audio.resolve()),

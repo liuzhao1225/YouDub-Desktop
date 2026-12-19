@@ -1,3 +1,5 @@
+import type { MessageKey } from '@/locales'
+
 export type ResourceStatus = 'pending' | 'checking' | 'preparing' | 'paused' | 'ready' | 'failed' | 'blocked'
 export type ResourcePhase = 'downloading' | 'installing' | 'verifying'
 export type ResourceAction = 'prepare' | 'pause' | 'resume' | 'retry'
@@ -18,6 +20,60 @@ export interface ResourceEntry {
   error?: string
   source?: string
   progress?: { received: number; total: number; speed?: number }
+}
+
+/** Display-name message keys for environment steps; the one source for every resource surface. */
+export const ENV_DISPLAY_NAMES: Record<string, MessageKey> = {
+  acceleration: 'resource.inference',
+  dependencies: 'resource.pythonDeps',
+  resources: 'setup.resources',
+  'youdub.download': 'resource.videoDownload',
+}
+
+export type ModelDownloadStatus = 'pending' | 'downloading' | 'paused' | 'ready' | 'failed'
+
+/** The slice of a downloadable model variant that drives its resource row (structurally a `WhisperVariant`). */
+export interface ModelVariantState {
+  id: string
+  downloadId: string
+  status: ModelDownloadStatus
+  received: number
+  total: number
+  speed?: number
+  source?: string | null
+  diskBytes?: number
+  error?: string | null
+}
+
+/** Maps a model download status to the row status, phase and available actions. */
+function projectDownloadStatus(status: ModelDownloadStatus): { status: ResourceStatus; phase?: ResourcePhase; actions: ResourceAction[] } {
+  switch (status) {
+    case 'downloading': return { status: 'preparing', phase: 'downloading', actions: ['pause'] }
+    case 'paused': return { status: 'paused', phase: 'downloading', actions: ['resume'] }
+    case 'failed': return { status: 'failed', actions: ['retry'] }
+    case 'ready': return { status: 'ready', actions: [] }
+    default: return { status: 'pending', actions: ['prepare'] }
+  }
+}
+
+/** Projects the active variant of a multi-variant model (Whisper, Qwen3-ASR) onto its base resource entry. */
+export function toResourceEntryFromVariant(entry: ResourceEntry, variant: ModelVariantState): ResourceEntry {
+  const { status, phase, actions } = projectDownloadStatus(variant.status)
+  const displayTotal = variant.diskBytes && variant.diskBytes > 0 ? variant.diskBytes : variant.total
+  return {
+    ...entry,
+    downloadId: variant.downloadId,
+    variant: variant.id,
+    status,
+    phase,
+    actions,
+    error: variant.error ?? undefined,
+    source: variant.source ?? entry.source,
+    progress:
+      displayTotal > 0 || variant.received > 0
+        ? { received: variant.received, total: displayTotal, speed: variant.speed }
+        : undefined,
+  }
 }
 
 type ResourceEntriesInput = {
@@ -69,33 +125,14 @@ export function resourceEntries(input: ResourceEntriesInput): ResourceEntry[] {
     reqByModelId.set(key, req)
   }
 
-  const seenModels = new Set<string>()
   for (const model of input.models ?? []) {
-    seenModels.add(model.id)
     const req = reqByModelId.get(model.id)
     const envBlocked = (req?.dependencies ?? []).length > 0 && input.environment?.some((e) => req!.dependencies!.includes(e.id) && e.status !== 'ready')
-    let status: ResourceStatus
-    let phase: ResourcePhase | undefined
-    let actions: ResourceAction[] = []
-    if (model.status === 'downloading') {
-      status = 'preparing'
-      phase = 'downloading'
-      actions = ['pause']
-    } else if (model.status === 'paused') {
-      status = 'paused'
-      phase = 'downloading'
-      actions = ['resume']
-    } else if (model.status === 'failed') {
-      status = 'failed'
-      actions = ['retry']
-    } else if (model.status === 'ready' && input.status !== 'models') {
-      status = 'ready'
-    } else if (envBlocked) {
-      status = 'blocked'
-    } else {
-      status = 'pending'
-      actions = ['prepare']
-    }
+    // While the model phase is still running, a ready model is not yet reported as ready.
+    const projected = projectDownloadStatus(model.status === 'ready' && input.status === 'models' ? 'pending' : (model.status as ModelDownloadStatus))
+    const { status, phase, actions } = projected.status === 'pending' && envBlocked
+      ? { status: 'blocked' as const, phase: undefined, actions: [] as ResourceAction[] }
+      : projected
     entries.push({
       id: model.id,
       downloadId: req?.downloadId ?? model.id,

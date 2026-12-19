@@ -8,6 +8,7 @@ import os
 import stat
 import sys
 import tempfile
+import time
 import urllib.parse
 from pathlib import Path
 from typing import Literal
@@ -146,7 +147,7 @@ def _atomic_write_json(path: Path, payload: object) -> None:
         raise
 
 
-def _is_loopback_host(base_url: str) -> bool:
+def is_loopback_host(base_url: str) -> bool:
     host = (urllib.parse.urlsplit(base_url.strip()).hostname or "").lower()
     return host in {"127.0.0.1", "localhost", "::1"}
 
@@ -154,7 +155,7 @@ def _is_loopback_host(base_url: str) -> bool:
 def provider_requires_api_key(provider: LLMProviderConfig | ImageProviderConfig) -> bool:
     if isinstance(provider, LLMProviderConfig) and provider.preset in {"ollama", "lmstudio"}:
         return False
-    return not _is_loopback_host(provider.base_url)
+    return not is_loopback_host(provider.base_url)
 
 
 def mask_secret(secret: str) -> str:
@@ -215,12 +216,36 @@ class SecretStore:
                     json={"plaintext": plaintext},
                     timeout=3.0,
                 )
-                if response.status_code == 200:
+            except httpx.HTTPError as exc:
+                raise AppError(
+                    503,
+                    "SECRET_STORE_UNAVAILABLE",
+                    f"OS secret store bridge is unavailable ({type(exc).__name__}).",
+                ) from exc
+            if response.status_code == 200:
+                try:
                     data = response.json()
-                    if isinstance(data, dict) and isinstance(data.get("ciphertext"), str):
-                        return {"scheme": "electron-safeStorage", "ciphertext": data["ciphertext"]}
-            except httpx.HTTPError:
-                pass
+                except ValueError as exc:
+                    raise AppError(
+                        503,
+                        "SECRET_STORE_UNAVAILABLE",
+                        "OS secret store bridge returned an invalid response.",
+                    ) from exc
+                if isinstance(data, dict) and isinstance(data.get("ciphertext"), str):
+                    return {"scheme": "electron-safeStorage", "ciphertext": data["ciphertext"]}
+                raise AppError(
+                    503,
+                    "SECRET_STORE_UNAVAILABLE",
+                    "OS secret store bridge returned an invalid ciphertext payload.",
+                )
+            if response.status_code == 503:
+                # Electron explicitly returns 503 when OS encryption is unavailable (e.g. headless Linux).
+                return {"scheme": "local-file", "value": base64.b64encode(plaintext.encode("utf-8")).decode("ascii")}
+            raise AppError(
+                503,
+                "SECRET_STORE_UNAVAILABLE",
+                f"OS secret store bridge rejected encryption request (HTTP {response.status_code}).",
+            )
         return {"scheme": "local-file", "value": base64.b64encode(plaintext.encode("utf-8")).decode("ascii")}
 
     def _decrypt(self, entry: dict[str, str]) -> str | None:
@@ -294,6 +319,16 @@ class SettingsStore:
         self._data_path_cache: tuple[str, Path] | None = None
         self._config = self._load()
 
+    def _backup_corrupt_config(self) -> Path | None:
+        backup = self.config_path.with_name(f"{self.config_path.name}.corrupt.{int(time.time() * 1000)}")
+        try:
+            os.replace(self.config_path, backup)
+            if os.name == "posix":
+                os.chmod(backup, stat.S_IRUSR | stat.S_IWUSR)
+            return backup
+        except OSError:
+            return None
+
     def _load(self) -> AppConfig:
         env_data_dir = os.getenv("YOUDUB_DATA_DIR", "").strip()
         if self.config_path.is_file():
@@ -306,7 +341,9 @@ class SettingsStore:
                 if env_data_dir and not loaded.data_dir:
                     loaded.data_dir = str(Path(env_data_dir).expanduser().resolve())
                 return loaded
-            except (OSError, ValueError):
+            except ValueError:
+                self._backup_corrupt_config()
+            except OSError:
                 pass
         config = AppConfig(
             data_dir=str(Path(env_data_dir).expanduser().resolve()) if env_data_dir else None,
@@ -333,7 +370,7 @@ class SettingsStore:
         self._data_path_cache = (raw, resolved)
         return resolved
 
-    def configure_data_dir(self, raw_path: str) -> Path:
+    def prepare_data_dir(self, raw_path: str) -> Path:
         candidate_str = raw_path.strip()
         if not candidate_str:
             raise AppError(422, "INVALID_DIRECTORY", "Data directory path is required.")
@@ -351,9 +388,23 @@ class SettingsStore:
                 "DIRECTORY_NOT_WRITABLE",
                 f"Cannot write to directory: {candidate} ({exc})",
             ) from exc
-        self._config.data_dir = str(candidate)
-        self.save()
         return candidate
+
+    def commit_data_dir(self, candidate: Path) -> Path:
+        previous = self._config.data_dir
+        self._config.data_dir = str(candidate)
+        self._data_path_cache = (self._config.data_dir, candidate)
+        try:
+            self.save()
+        except BaseException:
+            self._config.data_dir = previous
+            self._data_path_cache = None
+            raise
+        return candidate
+
+    def configure_data_dir(self, raw_path: str) -> Path:
+        candidate = self.prepare_data_dir(raw_path)
+        return self.commit_data_dir(candidate)
 
     YOUTUBE_COOKIES_SECRET_KEY = "youtube_cookies"
 
@@ -384,6 +435,11 @@ class SettingsStore:
             )
         return text + "\n"
 
+    def validate_youtube_cookies(self, youtube_cookies: str | None) -> str | None:
+        if youtube_cookies is None:
+            return None
+        return self._normalize_netscape_cookies(youtube_cookies)
+
     def update_general(
         self,
         *,
@@ -395,6 +451,16 @@ class SettingsStore:
         youtube_cookies: str | None = None,
         clear_youtube_cookies: bool = False,
     ) -> AppConfig:
+        normalized_cookies = None if clear_youtube_cookies else self.validate_youtube_cookies(youtube_cookies)
+        candidate_dir = self.prepare_data_dir(data_dir) if data_dir is not None else None
+        if clear_youtube_cookies:
+            self.secrets.delete(self.YOUTUBE_COOKIES_SECRET_KEY)
+        elif normalized_cookies is not None:
+            if normalized_cookies:
+                self.secrets.set(self.YOUTUBE_COOKIES_SECRET_KEY, normalized_cookies)
+            else:
+                self.secrets.delete(self.YOUTUBE_COOKIES_SECRET_KEY)
+        previous = self._config.model_copy(deep=True)
         if ui_language is not None:
             self._config.ui_language = ui_language
         if theme is not None:
@@ -403,18 +469,15 @@ class SettingsStore:
             self._config.ffmpeg_path = ffmpeg_path.strip()
         if proxy_url is not None:
             self._config.proxy_url = proxy_url.strip()
-        if clear_youtube_cookies:
-            self.secrets.delete(self.YOUTUBE_COOKIES_SECRET_KEY)
-        elif youtube_cookies is not None:
-            normalized = self._normalize_netscape_cookies(youtube_cookies)
-            if normalized:
-                self.secrets.set(self.YOUTUBE_COOKIES_SECRET_KEY, normalized)
-            else:
-                self.secrets.delete(self.YOUTUBE_COOKIES_SECRET_KEY)
-        if data_dir is not None:
-            self.configure_data_dir(data_dir)
-        else:
+        if candidate_dir is not None:
+            self._config.data_dir = str(candidate_dir)
+            self._data_path_cache = (self._config.data_dir, candidate_dir)
+        try:
             self.save()
+        except BaseException:
+            self._config = previous
+            self._data_path_cache = None
+            raise
         return self._config
 
     def get_provider(self, provider_id: str) -> LLMProviderConfig | None:
@@ -427,17 +490,24 @@ class SettingsStore:
         api_key: str | None = None,
         clear_api_key: bool = False,
     ) -> LLMProviderConfig:
+        # Persist secret changes before mutating in-memory provider routing so a
+        # failed encryption bridge never pairs a new base_url with an old key.
+        if clear_api_key:
+            self.secrets.delete(provider.id)
+        elif api_key is not None and api_key.strip():
+            self.secrets.set(provider.id, api_key)
+        previous_list = list(self._config.llm_providers)
         existing = self.get_provider(provider.id)
         if existing is None:
             self._config.llm_providers.append(provider)
         else:
             idx = self._config.llm_providers.index(existing)
             self._config.llm_providers[idx] = provider
-        if clear_api_key:
-            self.secrets.delete(provider.id)
-        elif api_key is not None and api_key.strip():
-            self.secrets.set(provider.id, api_key)
-        self.save()
+        try:
+            self.save()
+        except BaseException:
+            self._config.llm_providers = previous_list
+            raise
         return provider
 
     def delete_provider(self, provider_id: str) -> None:
@@ -490,18 +560,23 @@ class SettingsStore:
         api_key: str | None = None,
         clear_api_key: bool = False,
     ) -> ImageProviderConfig:
+        secret_key = self.image_secret_key(provider.id)
+        if clear_api_key:
+            self.secrets.delete(secret_key)
+        elif api_key is not None and api_key.strip():
+            self.secrets.set(secret_key, api_key)
+        previous_list = list(self._config.image_providers)
         existing = self.get_image_provider(provider.id)
         if existing is None:
             self._config.image_providers.append(provider)
         else:
             idx = self._config.image_providers.index(existing)
             self._config.image_providers[idx] = provider
-        secret_key = self.image_secret_key(provider.id)
-        if clear_api_key:
-            self.secrets.delete(secret_key)
-        elif api_key is not None and api_key.strip():
-            self.secrets.set(secret_key, api_key)
-        self.save()
+        try:
+            self.save()
+        except BaseException:
+            self._config.image_providers = previous_list
+            raise
         return provider
 
     def delete_image_provider(self, provider_id: str) -> None:
@@ -516,7 +591,7 @@ class SettingsStore:
 
     def image_provider_view(self, provider: ImageProviderConfig) -> dict[str, object]:
         secret = self.get_image_api_key(provider.id)
-        return self._build_provider_view(provider, secret, not _is_loopback_host(provider.base_url))
+        return self._build_provider_view(provider, secret, provider_requires_api_key(provider))
 
     def settings_view(self) -> dict[str, object]:
         return {

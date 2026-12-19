@@ -15,7 +15,9 @@ from pathlib import Path
 from typing import Any
 from urllib.request import HTTPRedirectHandler, ProxyHandler, build_opener
 
+from ..process_utils import NO_WINDOW
 from ..v1.errors import ApiError
+from ..v1.subtitles import SUBTITLE_TIMING_RE, parse_timestamp_ms, write_srt_cues
 from .errors import AppError
 
 _ALLOWED_HOSTS = {
@@ -45,7 +47,7 @@ _SABR_OR_FORMAT_TOKENS = (
 )
 
 
-def _is_youtube_url(url: str) -> bool:
+def is_youtube_url(url: str) -> bool:
     host = (urllib.parse.urlsplit(url).hostname or "").lower().rstrip(".")
     return host == "youtu.be" or host == "youtube.com" or host.endswith(".youtube.com")
 
@@ -326,6 +328,7 @@ def _save_thumbnail(work_dir: Path, downloaded_path: Path, ffmpeg_exec: str) -> 
                     [ffmpeg_exec, "-hide_banner", "-loglevel", "error", "-y", "-i", str(thumbnail), "-frames:v", "1", "-f", "mjpeg", str(temporary)],
                     capture_output=True,
                     timeout=15,
+                    creationflags=NO_WINDOW,
                 )
                 if proc.returncode != 0 or not temporary.is_file() or temporary.stat().st_size == 0:
                     continue
@@ -449,7 +452,7 @@ def _download_media(
         try:
             return _run_download(options)
         except yt_dlp.utils.DownloadError as first_exc:
-            if not (_is_youtube_url(target_url) and _is_sabr_or_format_error(first_exc)):
+            if not (is_youtube_url(target_url) and _is_sabr_or_format_error(first_exc)):
                 raise
             _cancel_guard()
             _cleanup_partial_downloads(work_dir)
@@ -477,9 +480,6 @@ _SUBTITLE_LANG_PREFERENCES: dict[str, tuple[str, ...]] = {
     "en": ("en", "en-orig", "en-US", "en-GB"),
     "ja": ("ja", "ja-orig", "ja-JP"),
 }
-_SUBTITLE_TIMING_RE = re.compile(
-    r"^(?:(\d{1,2}):)?(\d{2}):(\d{2})[,.](\d{3})\s*-->\s*(?:(\d{1,2}):)?(\d{2}):(\d{2})[,.](\d{3})(?:\s+.*)?$"
-)
 _INLINE_TAG_RE = re.compile(r"<[^>]+>")
 
 
@@ -502,18 +502,6 @@ def _select_subtitle_lang(available: dict[str, Any] | None, preferred: str) -> s
     return None
 
 
-def _subtitle_ms(hours: str | None, minutes: str, seconds: str, millis: str) -> int:
-    return ((int(hours or 0) * 60 + int(minutes)) * 60 + int(seconds)) * 1000 + int(millis)
-
-
-def _format_srt_ms(ms: int) -> str:
-    clamped = max(0, int(ms))
-    hours, rem = divmod(clamped, 3_600_000)
-    minutes, rem = divmod(rem, 60_000)
-    seconds, millis = divmod(rem, 1000)
-    return f"{hours:02d}:{minutes:02d}:{seconds:02d},{millis:03d}"
-
-
 def parse_subtitle_cues(raw_text: str) -> list[dict[str, Any]]:
     """Parse SRT or WebVTT text into clean, monotonic, non-overlapping cues."""
     normalized = raw_text.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
@@ -526,13 +514,13 @@ def parse_subtitle_cues(raw_text: str) -> list[dict[str, Any]]:
         head = lines[0].upper()
         if head.startswith("WEBVTT") or head.startswith("NOTE") or head.startswith("STYLE") or head.startswith("REGION"):
             continue
-        timing_idx = next((idx for idx, line in enumerate(lines) if _SUBTITLE_TIMING_RE.match(line)), None)
+        timing_idx = next((idx for idx, line in enumerate(lines) if SUBTITLE_TIMING_RE.match(line)), None)
         if timing_idx is None or timing_idx + 1 >= len(lines):
             continue
-        match = _SUBTITLE_TIMING_RE.match(lines[timing_idx])
+        match = SUBTITLE_TIMING_RE.match(lines[timing_idx])
         assert match is not None
-        start_ms = _subtitle_ms(*match.groups()[:4])
-        end_ms = _subtitle_ms(*match.groups()[4:])
+        start_ms = parse_timestamp_ms(*match.groups()[:4])
+        end_ms = parse_timestamp_ms(*match.groups()[4:])
         if end_ms <= start_ms:
             continue
         cleaned_lines: list[str] = []
@@ -582,12 +570,10 @@ def parse_subtitle_cues(raw_text: str) -> list[dict[str, Any]]:
 
 
 def write_cues_as_srt(cues: list[dict[str, Any]], destination: Path) -> Path:
-    blocks = [
-        f"{index}\n{_format_srt_ms(cue['start_ms'])} --> {_format_srt_ms(cue['end_ms'])}\n{cue['text']}\n"
-        for index, cue in enumerate(cues, start=1)
-    ]
-    destination.write_text("\n".join(blocks), encoding="utf-8", newline="\n")
-    return destination
+    return write_srt_cues(
+        destination,
+        ((int(cue["start_ms"]), int(cue["end_ms"]), str(cue["text"])) for cue in cues),
+    )
 
 
 def _find_downloaded_subtitle_file(work_dir: Path, lang_code: str) -> Path | None:

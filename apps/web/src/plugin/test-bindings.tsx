@@ -1,5 +1,6 @@
 import { type ComponentType, type ReactNode } from 'react'
-import { createFeatures, FeatureProvider, NavigationContext, useFeatures } from '@/runtime/features'
+import { createFeatures, FeatureProvider, useFeatures } from '@/runtime/features'
+import { NavigationContext } from '@/runtime/navigation'
 import type { ClientBindings, Request } from './sdk'
 
 export type TestContext = {

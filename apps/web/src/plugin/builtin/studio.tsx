@@ -15,7 +15,7 @@ import { Button } from '@/components/ui/button'
 import { ACTIVE_STATUSES, TaskProgress, TaskState, taskDisplayName } from './task-status'
 import { taskNeedsPolling } from '../runtime/query'
 import { StudioDraftStore } from '@/runtime/studio-draft'
-import { GraphStudio } from './workflows'
+import { GraphStudio } from './graph-studio'
 
 const hasActiveTasks = (page: TaskPage) => page.items.some(taskNeedsPolling)
 

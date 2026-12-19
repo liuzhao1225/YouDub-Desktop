@@ -10,7 +10,7 @@ import { InlineAlert } from '@/components/inline-alert'
 import { describeModel } from '@/lib/model-descriptions'
 import { nodeModel } from '@/runtime/schema-fields'
 import { ConfigEditor } from './schema-form'
-import { canConnect, connect, endpointKey, INPUTS_ID, nodeDefinition, sources, workflowPortLabel } from './workflow-utils'
+import { canConnect, connect, endpointKey, INPUTS_ID, nodeDefinition, removeNodes, sources, workflowPortLabel } from './workflow-utils'
 
 export class NodePluginBoundary extends Component<{ children: ReactNode; fallback: ReactNode }, { error: string; generic: boolean }> {
   state = { error: '', generic: false }
@@ -27,9 +27,9 @@ function FallbackButton({ onClick }: { onClick(): void }) {
 }
 export function SynthesizeNodeEditor({ node, definition, readOnly, onChange, useSlot }: NodeEditorProps & Bindings<'useSlot'>) {
   const tx = useText(), { language } = useI18n()
-  const model = definition.provider.models?.find((model) => typeof model !== 'string' && model.id === node.provider.model)
-  const modes = model && typeof model !== 'string' ? model.voice_modes ?? [] : []
-  const voices = model && typeof model !== 'string' ? (model.voices ?? []).filter((voice) => !voice.languages || voice.languages.includes(String(node.config.targetLanguage))) : []
+  const model = nodeModel(node, definition)
+  const modes = model?.voice_modes ?? []
+  const voices = (model?.voices ?? []).filter((voice) => !voice.languages || voice.languages.includes(String(node.config.targetLanguage)))
   const voice = node.config.voice as { mode?: string; id?: string } | undefined
   const properties = Object.fromEntries(Object.entries(definition.configSchema.properties ?? {}).filter(([name]) => name !== 'voice'))
   return <div className="space-y-4">
@@ -91,7 +91,7 @@ export function NodeSettings({ document, node, types, onChange, onClose, onOpen,
     </section>}
     <div className="flex flex-wrap gap-2 border-t border-border pt-4">
       {onOpen && <Button size="sm" variant="outline" disabled={readOnly} onClick={onOpen}><ExternalLink />{tx("workflow.settings.full.settings")}</Button>}
-      {!readOnly && <><Button size="sm" variant="outline" onClick={() => { const id = crypto.randomUUID(); onChange({ ...document, nodes: [...document.nodes, { ...structuredClone(node), id }], presentation: { ...document.presentation, positions: { ...document.presentation.positions, [id]: { x: (document.presentation.positions[node.id]?.x ?? 0) + 40, y: (document.presentation.positions[node.id]?.y ?? 0) + 80 } } } }) }}><Copy />{tx("workflow.settings.duplicate")}</Button><Button size="sm" variant="ghost" onClick={() => { onChange({ ...document, nodes: document.nodes.filter((item) => item.id !== node.id), edges: document.edges.filter((edge) => edge.source.nodeId !== node.id && edge.target.nodeId !== node.id), outputs: document.outputs.filter((output) => output.source.nodeId !== node.id) }); onClose?.(); onDelete?.() }}><Trash2 />{tx("workflow.settings.delete")}</Button></>}
+      {!readOnly && <><Button size="sm" variant="outline" onClick={() => { const id = crypto.randomUUID(); onChange({ ...document, nodes: [...document.nodes, { ...structuredClone(node), id }], presentation: { ...document.presentation, positions: { ...document.presentation.positions, [id]: { x: (document.presentation.positions[node.id]?.x ?? 0) + 40, y: (document.presentation.positions[node.id]?.y ?? 0) + 80 } } } }) }}><Copy />{tx("workflow.settings.duplicate")}</Button><Button size="sm" variant="ghost" onClick={() => { onChange(removeNodes(document, [node.id])); onClose?.(); onDelete?.() }}><Trash2 />{tx("workflow.settings.delete")}</Button></>}
     </div>
   </div>
 }

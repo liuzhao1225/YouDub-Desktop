@@ -11,12 +11,6 @@ export type JsonSchema = {
   'x-short-title'?: LocalizedText
 }
 export type InputSlot = { name: string; label: LocalizedText; required: boolean; acceptedMimeTypes: string[] }
-export type WorkflowDescription = {
-  id: string; version: string; label: LocalizedText; description?: LocalizedText
-  inputs: InputSlot[]; configSchema: JsonSchema; defaults?: JsonObject
-  ui?: { editor?: string; sourceUrlInput?: string }
-  graphTemplate?: WorkflowDocument
-}
 export type ProviderDescription = {
   id: string; label?: LocalizedText; operations: { id: string }[]; capability?: string; adapter?: string
   execution?: 'local' | 'remote'
@@ -25,7 +19,6 @@ export type ProviderDescription = {
   models?: Array<string | { id: string; name?: string; available?: boolean; unavailableReason?: string; maxTokens?: number; devices?: string[]; languages?: string[]; voice_modes?: string[]; voices?: { id: string; label?: LocalizedText; languages?: string[] }[] }>
   configSchema?: JsonSchema
 }
-export type Catalog = { workflows: WorkflowDescription[]; providers: ProviderDescription[] }
 export type TaskStatus = 'queued' | 'running' | 'waiting' | 'paused' | 'cancelling' | 'cancelled' | 'succeeded' | 'failed'
 export type TaskAction = 'cancel' | 'retry' | 'rerun' | 'delete'
 export type TaskStep = {
@@ -57,6 +50,7 @@ export type GraphNode = {
   provider: { id: string; model?: string; device?: string }; config: JsonObject; autoContinue: boolean
 }
 export type GraphInput = { id: string; label: string; required: boolean; kind: 'artifact'; schemaId: string; acceptedMimeTypes: string[]; maxBytes?: number }
+export type InputFile = { input: GraphInput; file: File }
 export type WorkflowDocument = {
   format: 'youdub.workflow'; formatVersion: 1; id: string; title: string
   nodes: GraphNode[]

@@ -8,7 +8,6 @@
   --xy-controls-button-color: var(--foreground);
   --xy-controls-button-border-color: var(--border);
   --workflow-node-width: 17rem;
-  --workflow-panel-width: 21rem;
   /* Port and edge colors by data type. Labels always accompany the color. */
   --workflow-port-video: #6366f1;
   --workflow-port-audio: #059669;

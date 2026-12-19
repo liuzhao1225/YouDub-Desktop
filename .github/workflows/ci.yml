@@ -40,8 +40,6 @@ jobs:
           sudo apt-get install -y ffmpeg
           python -m venv .venv
           .venv/bin/python -m pip install -r backend/requirements/base.txt -r backend/requirements-test.txt pytest
-          .venv/bin/python -m nltk.downloader -d "$GITHUB_WORKSPACE/.cache/nltk_data" punkt_tab
-          echo "NLTK_DATA=$GITHUB_WORKSPACE/.cache/nltk_data" >> "$GITHUB_ENV"
           node scripts/test-backend.mjs
 
   web:

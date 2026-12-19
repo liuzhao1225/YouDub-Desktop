@@ -182,7 +182,7 @@ def test_overlapping_source_speech_is_explicitly_unsupported(monkeypatch, contex
     payload = json.loads(path.read_text())
     payload["segments"][1]["start_ms"] = 900
     path.write_text(json.dumps(payload))
-    monkeypatch.setattr(media, "_run_media", lambda *args, **kwargs: pytest.fail("overlap reached FFmpeg"))
+    monkeypatch.setattr(media, "run_media", lambda *args, **kwargs: pytest.fail("overlap reached FFmpeg"))
     with pytest.raises(ApiError) as error:
         mix.run(context, lambda value, message: None)
     assert error.value.content["error"]["code"] == "UNSUPPORTED_OVERLAPPING_SPEECH"

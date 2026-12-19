@@ -24,17 +24,21 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+from packaging.version import InvalidVersion, Version
 
 from ..accelerators import detect_devices, hardware, installation_plan, voxcpm_hardware_guidance
 from ..config import has_ffmpeg_dlls
+from ..paths import app_version
+from ..process_utils import NO_WINDOW
+from ..v1.tts import has_voxcpm_mlx_model_files, has_voxcpm_model_files
 from .errors import AppError
 from .events import EventHub
-from .settings import LLMProviderConfig, SettingsStore, default_data_dir
+from .settings import SettingsStore, default_data_dir
 
 MANIFESTS_DIR = Path(__file__).resolve().parents[1] / "manifests"
 REQUIREMENTS_DIR = Path(__file__).resolve().parents[2] / "requirements"
 REPO_ROOT = Path(__file__).resolve().parents[3]
-APP_VERSION = "0.1.3"
+APP_VERSION = app_version()
 _YTDLP_CHECK_TTL_SECONDS = 6 * 3600
 _FAILED_HOST_TTL_SECONDS = 120.0
 _MAX_LOG_BYTES = 64 * 1024
@@ -80,26 +84,32 @@ def _append_state_log(state: DownloadProgressState, line: str) -> None:
     state.log = combined
 
 
-def _version_tuple(version: str | None) -> tuple[int, ...]:
-    if not version:
-        return ()
-    parts: list[int] = []
-    for token in version.strip().split("."):
-        match = re.match(r"^\d+", token)
-        if not match:
-            break
-        parts.append(int(match.group(0)))
-    return tuple(parts)
-
-
 def _is_newer_version(latest: str | None, current: str | None) -> bool:
     if not latest or not current:
         return False
-    latest_parts = _version_tuple(latest)
-    current_parts = _version_tuple(current)
-    if not latest_parts or not current_parts:
+    try:
+        return Version(latest.strip()) > Version(current.strip())
+    except InvalidVersion:
         return latest.strip() != current.strip()
-    return latest_parts > current_parts
+
+
+def _safe_extract_zip(archive: Path, target_dir: Path) -> None:
+    """Validate every zip member path before extraction to prevent zip-slip traversal."""
+    dest_root = target_dir.resolve()
+    with zipfile.ZipFile(archive) as zf:
+        for info in zf.infolist():
+            member = info.filename
+            if not member or "\x00" in member:
+                raise RuntimeError(f"Unsafe zip member path: {member!r}")
+            normalized = member.replace("\\", "/")
+            if normalized.startswith("/") or re.match(r"^[A-Za-z]:", normalized):
+                raise RuntimeError(f"Unsafe zip member path: {member!r}")
+            if stat.S_ISLNK(info.external_attr >> 16):
+                raise RuntimeError(f"Unsafe symlink entry in zip archive: {member!r}")
+            candidate = (dest_root / normalized).resolve()
+            if not candidate.is_relative_to(dest_root):
+                raise RuntimeError(f"Unsafe zip member path escaping target directory: {member!r}")
+        zf.extractall(dest_root)
 
 
 def _load_models_manifest() -> list[dict[str, Any]]:
@@ -173,6 +183,7 @@ class ResourceManager:
         self._state = PreparationState()
         self._prep_task: asyncio.Task[None] | None = None
         self._pending_targets: list[str] = []
+        self._queued_model_targets: list[str] = []
         self._probe_lock = threading.RLock()
         self._ffmpeg_cache: tuple[tuple[object, ...], tuple[str, str, str]] | None = None
         self._pkg_cache: tuple[str, dict[str, str | None]] | None = None
@@ -285,6 +296,7 @@ class ResourceManager:
                 text=True,
                 timeout=10,
                 check=True,
+                creationflags=NO_WINDOW,
             )
             text = proc.stdout.strip()
             parsed: Any = None
@@ -346,6 +358,7 @@ class ResourceManager:
                 text=True,
                 timeout=20,
                 check=True,
+                creationflags=NO_WINDOW,
             )
             lines = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
             parsed = json.loads(lines[-1]) if lines else None
@@ -436,7 +449,7 @@ class ResourceManager:
             }
             # Only cache when underlying probes succeeded (never pin transient probe timeouts/errors).
             probe_failed = any(d.get("id") == "accelerator" and d.get("unavailable_reason") for d in devices)
-            pkg_ok = (not py) or _is_same_python_env(py) or (self._pkg_cache is not None and self._pkg_cache[0].startswith(f"{py}|"))
+            pkg_ok = (not py) or _is_same_python_env(py) or (self._pkg_cache is not None and self._pkg_cache[0] == py)
             dev_ok = (not py) or (self._device_cache is not None and self._device_cache[0].startswith(f"{py}|"))
             if not probe_failed and pkg_ok and dev_ok:
                 self._accel_status_cache = (py, result)
@@ -448,6 +461,7 @@ class ResourceManager:
                 [binary, *args],
                 capture_output=True,
                 timeout=5,
+                creationflags=NO_WINDOW,
             )
             return proc.returncode == 0
         except (OSError, subprocess.SubprocessError):
@@ -731,6 +745,7 @@ class ResourceManager:
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
             env=env,
+            creationflags=NO_WINDOW,
         )
         output_lines: list[str] = []
         if proc.stdout is not None:
@@ -777,7 +792,7 @@ class ResourceManager:
         )
         candidates = [idx for idx, _ in self._pypi_source_candidates()]
         env = self._pip_env(index_url=candidates[0])
-        proc = subprocess.run(cmd_base, capture_output=True, text=True, timeout=180, env=env)
+        proc = subprocess.run(cmd_base, capture_output=True, text=True, timeout=180, env=env, creationflags=NO_WINDOW)
         if proc.returncode != 0:
             for mirror_url in candidates[1:]:
                 mirror_cmd = [*cmd_base, "--index-url", mirror_url]
@@ -787,6 +802,7 @@ class ResourceManager:
                     text=True,
                     timeout=180,
                     env=self._pip_env(index_url=mirror_url),
+                    creationflags=NO_WINDOW,
                 )
                 if proc.returncode == 0:
                     break
@@ -851,41 +867,14 @@ class ResourceManager:
             return None
         return data / "models" / spec["directory"]
 
-    def _voxcpm_files_present(self, root: Path) -> bool:
-        def exists(name: str) -> bool:
-            p = root / name
-            return p.is_file() and p.stat().st_size > 0
-
-        groups = (
-            ("config.json",),
-            ("tokenizer_config.json",),
-            ("tokenizer.json", "tokenizer.model"),
-            ("model.safetensors", "pytorch_model.bin"),
-            ("audiovae.safetensors", "audiovae.pth"),
-        )
-        return all(any(exists(name) for name in choices) for choices in groups)
-
-    def _voxcpm_mlx_files_present(self, root: Path) -> bool:
-        def exists(name: str) -> bool:
-            p = root / name
-            return p.is_file() and p.stat().st_size > 0
-
-        groups = (
-            ("config.json",),
-            ("tokenizer_config.json",),
-            ("tokenizer.json", "tokenizer.model"),
-            ("model.safetensors",),
-        )
-        return all(any(exists(name) for name in choices) for choices in groups)
-
     def is_model_ready(self, base_id: str, variant: str | None = None) -> bool:
         root = self.model_dir(base_id)
         if root is None or not root.is_dir():
             return False
         if base_id == "voxcpm":
-            return self._voxcpm_files_present(root)
+            return has_voxcpm_model_files(root)
         if base_id == "voxcpm_mlx":
-            return self._voxcpm_mlx_files_present(root)
+            return has_voxcpm_mlx_model_files(root)
         download_id = f"{base_id}:{variant}" if variant and self._has_variants(base_id) else base_id
         try:
             _, _, files = self._model_spec(download_id)
@@ -1142,10 +1131,10 @@ class ResourceManager:
             )
         return out
 
-    def _whisper_variants_payload(self) -> list[dict[str, Any]]:
+    def whisper_variants_payload(self) -> list[dict[str, Any]]:
         return self._model_variants_payload("whisper")
 
-    def _qwen_asr_variants_payload(self) -> list[dict[str, Any]]:
+    def qwen_asr_variants_payload(self) -> list[dict[str, Any]]:
         return self._model_variants_payload("qwen_asr")
 
     def setup_state(self) -> dict[str, Any]:
@@ -1178,14 +1167,22 @@ class ResourceManager:
             "canRetry": True,
         }
 
-    def handle_setup_post(self, body: dict[str, Any]) -> dict[str, Any]:
+    def handle_setup_post(
+        self,
+        body: dict[str, Any],
+        *,
+        on_data_dir_ready: Callable[[Path], None] | None = None,
+    ) -> dict[str, Any]:
         action = body.get("action")
         if action == "configure":
             raw_path = str(body.get("path") or "").strip()
             p = Path(raw_path).expanduser()
             if not p.is_absolute():
                 raise AppError(422, "INVALID_DIRECTORY", "Please choose an absolute directory path.")
-            self.settings.configure_data_dir(str(p))
+            candidate = self.settings.prepare_data_dir(str(p))
+            if on_data_dir_ready is not None:
+                on_data_dir_ready(candidate)
+            self.settings.commit_data_dir(candidate)
             self.invalidate_probe_cache()
             self.events.publish("settings.updated", self.settings.settings_view())
             self._emit_updated(force=True)
@@ -1321,11 +1318,55 @@ class ResourceManager:
             "missingPackages": [],
         }
 
+    def _build_download_entry(self) -> dict[str, Any]:
+        yt_ver = self.yt_dlp_version()
+        base: dict[str, Any] = {
+            "id": "youdub.download",
+            "name": "yt-dlp",
+            "variant": yt_ver or "",
+            "group": "environment",
+            "dependencies": ["python"],
+        }
+        if yt_ver:
+            return {**base, "status": "ready", "actions": [], "detail": f"yt-dlp {yt_ver}"}
+        dl_live = self._state.environment.get("youdub.download")
+        deps_live = self._state.environment.get("dependencies")
+        running_live = (
+            dl_live if (dl_live and dl_live.status == "running")
+            else deps_live if (deps_live and deps_live.status == "running")
+            else None
+        )
+        if running_live is not None:
+            return {
+                **base,
+                "status": "preparing",
+                "phase": running_live.phase or "installing",
+                "actions": [],
+                "detail": running_live.activity or running_live.detail or "Installing yt-dlp...",
+                **({"source": running_live.source} if running_live.source else {}),
+                **({"activity": running_live.activity} if running_live.activity else {}),
+            }
+        if dl_live and dl_live.status == "failed":
+            msg = dl_live.error or "yt-dlp installation failed."
+            return {
+                **base,
+                "status": "failed",
+                "actions": ["retry"],
+                "detail": msg,
+                "error": msg,
+                **({"source": dl_live.source} if dl_live.source else {}),
+            }
+        return {
+            **base,
+            "status": "pending",
+            "actions": ["prepare"],
+            "detail": "yt-dlp not installed in compute runtime.",
+        }
+
     def _build_entries(
         self,
         env_steps: list[dict[str, Any]],
         models: list[dict[str, Any]],
-        requirements: list[dict[str, Any]],
     ) -> list[dict[str, Any]]:
         entries: list[dict[str, Any]] = []
         for step in env_steps:
@@ -1353,74 +1394,7 @@ class ResourceManager:
             if step.get("progress"):
                 entry_dict["progress"] = step["progress"]
             entries.append(entry_dict)
-        # Add yt-dlp entry under environment cleanly
-        yt_ver = self.yt_dlp_version()
-        dl_live = self._state.environment.get("youdub.download")
-        deps_live = self._state.environment.get("dependencies")
-        if yt_ver:
-            dl_entry: dict[str, Any] = {
-                "id": "youdub.download",
-                "name": "yt-dlp",
-                "variant": yt_ver,
-                "group": "environment",
-                "status": "ready",
-                "actions": [],
-                "dependencies": ["python"],
-                "detail": f"yt-dlp {yt_ver}",
-            }
-        elif dl_live and dl_live.status == "running":
-            dl_entry = {
-                "id": "youdub.download",
-                "name": "yt-dlp",
-                "variant": "",
-                "group": "environment",
-                "status": "preparing",
-                "phase": dl_live.phase or "installing",
-                "actions": [],
-                "dependencies": ["python"],
-                "detail": dl_live.activity or dl_live.detail or "Installing yt-dlp...",
-                **({"source": dl_live.source} if dl_live.source else {}),
-                **({"activity": dl_live.activity} if dl_live.activity else {}),
-            }
-        elif dl_live and dl_live.status == "failed":
-            dl_entry = {
-                "id": "youdub.download",
-                "name": "yt-dlp",
-                "variant": "",
-                "group": "environment",
-                "status": "failed",
-                "actions": ["retry"],
-                "dependencies": ["python"],
-                "detail": dl_live.error or "yt-dlp installation failed.",
-                "error": dl_live.error or "yt-dlp installation failed.",
-                **({"source": dl_live.source} if dl_live.source else {}),
-            }
-        elif deps_live and deps_live.status == "running":
-            dl_entry = {
-                "id": "youdub.download",
-                "name": "yt-dlp",
-                "variant": "",
-                "group": "environment",
-                "status": "preparing",
-                "phase": deps_live.phase or "installing",
-                "actions": [],
-                "dependencies": ["python"],
-                "detail": deps_live.activity or deps_live.detail or "Installing yt-dlp...",
-                **({"source": deps_live.source} if deps_live.source else {}),
-                **({"activity": deps_live.activity} if deps_live.activity else {}),
-            }
-        else:
-            dl_entry = {
-                "id": "youdub.download",
-                "name": "yt-dlp",
-                "variant": "",
-                "group": "environment",
-                "status": "pending",
-                "actions": ["prepare"],
-                "dependencies": ["python"],
-                "detail": "yt-dlp not installed in compute runtime.",
-            }
-        entries.append(dl_entry)
+        entries.append(self._build_download_entry())
         for model in models:
             status = model["status"]
             if status == "downloading":
@@ -1476,7 +1450,7 @@ class ResourceManager:
             {"providerId": "demucs", "model": "htdemucs", "label": "Demucs", "automatic": True, "downloadId": "demucs"},
             {"providerId": "qwen", "model": "Qwen3-ForcedAligner-0.6B-hf", "label": "Qwen3 Aligner", "automatic": True, "downloadId": "qwen"},
         ]
-        entries = self._build_entries(env_steps, models, [])
+        entries = self._build_entries(env_steps, models)
         active_prep = (
             {"selections": [], "status": self._state.status, "error": self._state.error}
             if self._state.status in {"preparing", "failed"}
@@ -1493,8 +1467,8 @@ class ResourceManager:
             "items": items,
             "ffmpegPath": self.settings.config.ffmpeg_path,
             "models": models,
-            "whisperVariants": self._whisper_variants_payload(),
-            "qwenAsrVariants": self._qwen_asr_variants_payload(),
+            "whisperVariants": self.whisper_variants_payload(),
+            "qwenAsrVariants": self.qwen_asr_variants_payload(),
             "hardwareGuidance": accel.get("guidance"),
             "ytDlp": self.yt_dlp_info(),
             "storage": self._storage_summary(),
@@ -1531,7 +1505,7 @@ class ResourceManager:
         if not selected_models:
             selected_models = self._all_model_dicts()
 
-        entries = self._build_entries(env_steps, selected_models, requirements)
+        entries = self._build_entries(env_steps, selected_models)
         status = (
             "preparing"
             if self._state.status == "preparing"
@@ -1549,8 +1523,8 @@ class ResourceManager:
             "environment": env_steps,
             "models": selected_models,
             "entries": entries,
-            "whisperVariants": self._whisper_variants_payload(),
-            "qwenAsrVariants": self._qwen_asr_variants_payload(),
+            "whisperVariants": self.whisper_variants_payload(),
+            "qwenAsrVariants": self.qwen_asr_variants_payload(),
             "hardwareGuidance": accel.get("guidance"),
             "ytDlp": self.yt_dlp_info(),
             "storage": self._storage_summary(),
@@ -1620,8 +1594,8 @@ class ResourceManager:
                     else:
                         src_node = nodes_by_id.get(src_nid) or {}
                         needs_ffmpeg = src_node.get("type") != "youdub.download" and src_port != "cover"
-                if needs_ffmpeg and ("youdub.media", None, "") not in seen:
-                    seen.add(("youdub.media", None, ""))
+                if needs_ffmpeg and ("youdub.media", None, "", "") not in seen:
+                    seen.add(("youdub.media", None, "", ""))
                     selections.append({"providerId": "youdub.media"})
         return selections
 
@@ -1682,16 +1656,26 @@ class ResourceManager:
         self._emit_updated(force=True)
         return self.check(selections or [])
 
+    @staticmethod
+    def _matches_resource_id(target: str, resource_id: str | None) -> bool:
+        return resource_id is None or target == resource_id or target.startswith(f"{resource_id}:")
+
     def perform_action(self, action: str, resource_id: str | None = None) -> dict[str, Any]:
         if action == "pause":
-            if resource_id is None:
-                self._pending_targets.clear()
-            else:
-                self._pending_targets = [
-                    t for t in self._pending_targets if t != resource_id and not t.startswith(f"{resource_id}:")
-                ]
+            removed_queued = [t for t in self._queued_model_targets if self._matches_resource_id(t, resource_id)]
+            self._queued_model_targets = [
+                t for t in self._queued_model_targets if not self._matches_resource_id(t, resource_id)
+            ]
+            self._pending_targets = [
+                t for t in self._pending_targets if not self._matches_resource_id(t, resource_id)
+            ]
+            for download_id in removed_queued:
+                st = self._state.models.setdefault(download_id, DownloadProgressState())
+                st.pause_requested = True
+                if st.status in {"pending", "downloading"}:
+                    st.status = "paused"
             for key, st in self._state.models.items():
-                if resource_id is None or key == resource_id or key.startswith(f"{resource_id}:"):
+                if self._matches_resource_id(key, resource_id):
                     st.pause_requested = True
                     if st.status == "downloading":
                         st.status = "paused"
@@ -1705,7 +1689,7 @@ class ResourceManager:
                 combined = [*failed_env, *list(self._state.models.keys())]
                 targets = combined or None
             for key in list(self._state.models.keys()):
-                if resource_id is None or key == resource_id or key.startswith(f"{resource_id}:"):
+                if self._matches_resource_id(key, resource_id):
                     self._state.models[key].pause_requested = False
                     self._state.models[key].error = None
             for key in list(self._state.environment.keys()):
@@ -1740,12 +1724,14 @@ class ResourceManager:
             while queue:
                 targets = queue
                 queue = []
+                self._queued_model_targets = [t for t in targets if self._is_model_target(t)]
                 # A working venv may only contain packages for previously prepared models.
                 await self._prepare_environment(targets)
 
-                # Download requested model weights
-                model_targets = [t for t in targets if self._is_model_target(t)]
-                for download_id in model_targets:
+                # Dispatch remaining model targets from shared state so pausing during
+                # environment preparation stops queued models from starting.
+                while self._queued_model_targets:
+                    download_id = self._queued_model_targets.pop(0)
                     if self._state.models.get(download_id) and self._state.models[download_id].pause_requested:
                         continue
                     await self._download_model(download_id)
@@ -1764,6 +1750,7 @@ class ResourceManager:
             self._state.error = str(exc)
         finally:
             self._pending_targets.clear()
+            self._queued_model_targets.clear()
             self._emit_updated(force=True)
 
     def _dependency_groups(self, targets: list[str] | None) -> tuple[str, ...]:
@@ -1785,22 +1772,26 @@ class ResourceManager:
             groups.update(providers[pid]["dependencyGroups"])
         return tuple(group for group in self._req_manifest["groups"] if group in groups)
 
+    def _begin_env_step(self, step_id: str, *, phase: str) -> DownloadProgressState:
+        st = self._state.environment.setdefault(step_id, DownloadProgressState())
+        st.status = "running"
+        st.phase = phase
+        st.error = None
+        st.detail = None
+        st.activity = None
+        st.log = ""
+        st.source = None
+        st.started_at = int(time.time() * 1000)
+        self._emit_updated(force=True)
+        return st
+
     async def _prepare_environment(self, targets: list[str] | None = None) -> None:
         data = self._data_root()
         assert data is not None
         # Check FFmpeg
         ff, fp = self.resolve_ffmpeg()
         if not (ff and fp):
-            st = self._state.environment.setdefault("ffmpeg", DownloadProgressState())
-            st.status = "running"
-            st.phase = "downloading"
-            st.error = None
-            st.detail = None
-            st.activity = None
-            st.log = ""
-            st.source = None
-            st.started_at = int(time.time() * 1000)
-            self._emit_updated(force=True)
+            st = self._begin_env_step("ffmpeg", phase="downloading")
             try:
                 await self._install_ffmpeg(data / "runtime" / "ffmpeg", st)
                 if self.resolve_ffmpeg() == (None, None):
@@ -1820,16 +1811,7 @@ class ResourceManager:
 
         # Check compute venv
         if self.compute_python() is None:
-            st = self._state.environment.setdefault("python", DownloadProgressState())
-            st.status = "running"
-            st.phase = "installing"
-            st.error = None
-            st.detail = None
-            st.activity = None
-            st.log = ""
-            st.source = None
-            st.started_at = int(time.time() * 1000)
-            self._emit_updated(force=True)
+            st = self._begin_env_step("python", phase="installing")
             try:
                 uv = self.find_uv()
                 if not uv:
@@ -1878,16 +1860,7 @@ class ResourceManager:
                         missing.append(group)
                         break
             if missing:
-                st = self._state.environment.setdefault(step_key, DownloadProgressState())
-                st.status = "running"
-                st.phase = "installing"
-                st.error = None
-                st.detail = None
-                st.activity = None
-                st.log = ""
-                st.source = None
-                st.started_at = int(time.time() * 1000)
-                self._emit_updated(force=True)
+                st = self._begin_env_step(step_key, phase="installing")
                 try:
                     await self._install_python_dependencies(py, missing, st)
                     self.invalidate_probe_cache()
@@ -1934,8 +1907,7 @@ class ResourceManager:
                 try:
                     await self._download_asset_with_mirrors(asset, archive, state)
                     if archive.suffix == ".zip":
-                        with zipfile.ZipFile(archive) as zf:
-                            zf.extractall(target_dir)
+                        _safe_extract_zip(archive, target_dir)
                     else:
                         with tarfile.open(archive) as tf:
                             tf.extractall(target_dir, filter="data")

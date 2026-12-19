@@ -1,13 +1,12 @@
 /** Package the YouDub Electron desktop application using electron-builder. */
 import { execFileSync, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { cpSync, existsSync, readdirSync, rmSync } from 'node:fs'
+import { existsSync, readdirSync, rmSync } from 'node:fs'
 import { access, chmod, copyFile, mkdir, readFile, writeFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
-import { homedir } from 'node:os'
 import { join, relative, resolve } from 'node:path'
 import { appVersion } from './release-version.mjs'
-import { desktopUpdateConfig, writeUpdateFeed } from './desktop-update-feed.mjs'
+import { desktopUpdateConfig, hashFile, writeUpdateFeed } from './desktop-update-feed.mjs'
 
 const root = resolve(import.meta.dirname, '..')
 const desktopDir = join(root, 'apps/desktop')
@@ -104,122 +103,106 @@ function extractTarGz(archivePath, destDir) {
   )
 }
 
+const win = process.platform === 'win32'
+const targetArch = win || process.arch !== 'arm64' ? Arch.x64 : Arch.arm64
+const platformKey = `${process.platform}-${Arch[targetArch]}`
+const uvTargets = {
+  'darwin-arm64': 'aarch64-apple-darwin',
+  'darwin-x64': 'x86_64-apple-darwin',
+  'win32-x64': 'x86_64-pc-windows-msvc',
+  'linux-arm64': 'aarch64-unknown-linux-gnu',
+  'linux-x64': 'x86_64-unknown-linux-gnu',
+}
+
+function matchesUv(bin, version) {
+  if (!bin || !existsSync(bin)) return false
+  const result = spawnSync(bin, ['--version'], { encoding: 'utf8' })
+  return result.status === 0 && result.stdout.trim().split(/\s+/)[1] === version
+}
+
+async function stageUv(dir, bin, version) {
+  rmSync(dir, { recursive: true, force: true })
+  await mkdir(dir, { recursive: true })
+  const override = process.env.YOUDUB_UV_BIN
+  if (override) {
+    if (!matchesUv(override, version)) throw new Error(`YOUDUB_UV_BIN must provide uv ${version}`)
+    await copyFile(override, bin)
+  } else {
+    const triple = uvTargets[platformKey]
+    const file = `uv-${triple}.${win ? 'zip' : 'tar.gz'}`
+    const archive = join(cacheDir, file)
+    await downloadVerified([`https://github.com/astral-sh/uv/releases/download/${version}/${file}`], archive)
+    if (win) {
+      execFileSync('powershell', ['-NoProfile', '-Command', `Expand-Archive -Path '${archive}' -DestinationPath '${dir}' -Force`], { stdio: 'inherit' })
+      const extracted = findFileRecursive(dir, 'uv.exe')
+      if (extracted && extracted !== bin) await copyFile(extracted, bin)
+    } else {
+      extractTarGz(archive, dir)
+    }
+  }
+  if (!win) await chmod(bin, 0o755)
+  if (!matchesUv(bin, version)) throw new Error(`Expected bundled uv ${version} for ${platformKey}`)
+}
+
 async function prepareBundledRuntime() {
   const manifest = JSON.parse(await readFile(join(root, 'backend/app/manifests/setup-runtime.json'), 'utf8'))
-  const platformKey =
-    process.platform === 'darwin'
-      ? (process.arch === 'arm64' ? 'darwin-arm64' : 'darwin-x64')
-      : process.platform === 'win32'
-        ? 'win32-x64'
-        : `linux-${process.arch === 'arm64' ? 'arm64' : 'x64'}`
-  const win = process.platform === 'win32'
-  const uvExe = win ? 'uv.exe' : 'uv'
-  const stagedUvDir = join(cacheDir, 'uv-runtime')
-  const stagedUvBin = join(stagedUvDir, uvExe)
-  const appSupportDir = win
-    ? join(process.env.APPDATA || join(homedir(), 'AppData/Roaming'), 'YouDub')
-    : process.platform === 'darwin'
-      ? join(homedir(), 'Library/Application Support/YouDub')
-      : join(process.env.XDG_CONFIG_HOME || join(homedir(), '.config'), 'youdub')
-
-  await mkdir(stagedUvDir, { recursive: true })
-  if (!existsSync(stagedUvBin)) {
-    const localUv =
-      (process.env.YOUDUB_UV_BIN && existsSync(process.env.YOUDUB_UV_BIN) ? process.env.YOUDUB_UV_BIN : null) ||
-      findFileRecursive(join(appSupportDir, 'runtime/uv'), uvExe)
-    if (localUv) {
-      await copyFile(localUv, stagedUvBin)
-    } else {
-      const pathUv = spawnSync(win ? 'where' : 'which', ['uv'], { encoding: 'utf8' })
-      const resolvedPathUv = pathUv.status === 0 ? pathUv.stdout.trim().split(/\r?\n/)[0] : ''
-      if (resolvedPathUv && existsSync(resolvedPathUv)) {
-        await copyFile(resolvedPathUv, stagedUvBin)
-      } else {
-        const uvVer = manifest.uv?.version || '0.13.0'
-        const targetMap = {
-          'darwin-arm64': 'aarch64-apple-darwin',
-          'darwin-x64': 'x86_64-apple-darwin',
-          'win32-x64': 'x86_64-pc-windows-msvc',
-          'linux-arm64': 'aarch64-unknown-linux-gnu',
-          'linux-x64': 'x86_64-unknown-linux-gnu',
-        }
-        const triple = targetMap[platformKey]
-        const ext = win ? 'zip' : 'tar.gz'
-        const archive = join(cacheDir, `uv-${triple}.${ext}`)
-        await downloadVerified(
-          [`https://github.com/astral-sh/uv/releases/download/${uvVer}/uv-${triple}.${ext}`],
-          archive,
-        )
-        if (win) {
-          execFileSync('powershell', ['-NoProfile', '-Command', `Expand-Archive -Path '${archive}' -DestinationPath '${stagedUvDir}' -Force`], { stdio: 'inherit' })
-          const extracted = findFileRecursive(stagedUvDir, uvExe)
-          if (extracted && extracted !== stagedUvBin) await copyFile(extracted, stagedUvBin)
-        } else {
-          extractTarGz(archive, stagedUvDir)
-        }
-      }
-    }
-    if (!win) await chmod(stagedUvBin, 0o755)
+  const pySpec = manifest.python?.[platformKey]
+  const pythonVersion = pySpec?.path.match(/^cpython-(\d+\.\d+\.\d+)\+/)?.[1]
+  const uvVersion = manifest.uv?.version
+  if (!pythonVersion || !pySpec.sha256 || !uvVersion || !uvTargets[platformKey]) {
+    throw new Error(`Incomplete runtime manifest for ${platformKey}`)
   }
-
+  const reqBase = join(root, 'backend/requirements/base.txt')
+  const fingerprint = JSON.stringify({
+    platformKey, uvVersion, python: pySpec.path, pythonSha256: pySpec.sha256,
+    requirementsSha256: await hashFile(reqBase, 'sha256', 'hex'),
+  })
+  const stamp = join(cacheDir, 'runtime-inputs.json')
+  const stagedUvDir = join(cacheDir, 'uv-runtime')
+  const stagedUvBin = join(stagedUvDir, win ? 'uv.exe' : 'uv')
   const stagedPythonDir = join(cacheDir, 'python-runtime')
   const stagedPythonBin = join(stagedPythonDir, win ? 'python.exe' : 'bin/python3')
-  const hasWorkingPython = () => {
-    if (!existsSync(stagedPythonBin)) return false
-    const check = spawnSync(stagedPythonBin, ['-c', 'import fastapi, uvicorn, httpx, pydantic, multipart, sentencex, PIL'], {
-      stdio: 'ignore',
-    })
-    return check.status === 0
+  const expectedMachine = {
+    'darwin-arm64': 'arm64',
+    'darwin-x64': 'x86_64',
+    'linux-arm64': 'aarch64',
+    'linux-x64': 'x86_64',
+    'win32-x64': 'amd64',
+  }[platformKey]
+  const check = ['-I', '-c', [
+    'import sys, platform',
+    'import fastapi, uvicorn, httpx, pydantic, multipart, sentencex, PIL, dotenv, packaging',
+    'actual = (sys.platform, platform.machine().lower(), platform.python_version())',
+    'expected = (sys.argv[1], sys.argv[2], sys.argv[3])',
+    'if actual != expected: raise RuntimeError(f"Expected {expected}, got {actual}")',
+  ].join('\n'), process.platform, expectedMachine, pythonVersion]
+  const staged = { stagedPythonDir, stagedUvDir }
+  if (existsSync(stamp) && await readFile(stamp, 'utf8') === fingerprint &&
+      matchesUv(stagedUvBin, uvVersion) && spawnSync(stagedPythonBin, check, { stdio: 'ignore' }).status === 0) {
+    return staged
   }
 
-  if (!hasWorkingPython()) {
-    rmSync(stagedPythonDir, { recursive: true, force: true })
-    await mkdir(stagedPythonDir, { recursive: true })
-    const localPyRoot = join(appSupportDir, 'runtime/python')
-    let copiedLocal = false
-    if (existsSync(localPyRoot)) {
-      for (const entry of readdirSync(localPyRoot, { withFileTypes: true })) {
-        if (entry.isDirectory() && entry.name.startsWith('cpython-')) {
-          const candidateDir = join(localPyRoot, entry.name)
-          const candidateBin = join(candidateDir, win ? 'python.exe' : 'bin/python3')
-          if (existsSync(join(candidateDir, 'BUILD')) && existsSync(candidateBin)) {
-            if (win) {
-              cpSync(candidateDir, stagedPythonDir, { recursive: true, dereference: true })
-            } else {
-              execFileSync('cp', ['-a', `${candidateDir}/.`, stagedPythonDir], { stdio: 'inherit' })
-            }
-            copiedLocal = true
-            break
-          }
-        }
-      }
-    }
-    if (!copiedLocal) {
-      const pySpec = manifest.python?.[platformKey]
-      if (!pySpec) throw new Error(`No standalone Python manifest entry for ${platformKey}`)
-      const archive = join(cacheDir, pySpec.path)
-      await downloadVerified([pySpec.url, ...(pySpec.mirrors || [])], archive, pySpec.sha256)
-      extractTarGz(archive, stagedPythonDir)
-    }
-    if (!win) execFileSync('chmod', ['-R', 'u+rwX,go+rX', stagedPythonDir], { stdio: 'inherit' })
-
-    const reqBase = join(root, 'backend/requirements/base.txt')
-    const pipArgs = ['pip', 'install', '--python', stagedPythonBin, '--system', '--break-system-packages', '-r', reqBase]
-    let installed = spawnSync(stagedUvBin, pipArgs, { cwd: root, stdio: 'inherit' })
-    if (installed.status !== 0) {
-      installed = spawnSync(
-        stagedUvBin,
-        [...pipArgs, '--index-url', 'https://pypi.tuna.tsinghua.edu.cn/simple'],
-        { cwd: root, stdio: 'inherit' },
-      )
-    }
-    if (installed.status !== 0) throw new Error('Failed to install base Python dependencies into bundled runtime')
-    execFileSync(stagedPythonBin, ['-c', 'import fastapi, uvicorn, httpx, pydantic, multipart, sentencex, PIL'], {
-      stdio: 'inherit',
-    })
+  // Never publish a cache hit for an interrupted staging run.
+  rmSync(stamp, { force: true })
+  await stageUv(stagedUvDir, stagedUvBin, uvVersion)
+  const archive = join(cacheDir, pySpec.path)
+  if (!existsSync(archive) || await hashFile(archive, 'sha256', 'hex') !== pySpec.sha256) {
+    await downloadVerified([pySpec.url, ...(pySpec.mirrors || [])], archive, pySpec.sha256)
   }
+  rmSync(stagedPythonDir, { recursive: true, force: true })
+  await mkdir(stagedPythonDir, { recursive: true })
+  extractTarGz(archive, stagedPythonDir)
+  if (!win) execFileSync('chmod', ['-R', 'u+rwX,go+rX', stagedPythonDir], { stdio: 'inherit' })
 
-  return { stagedPythonDir, stagedUvDir }
+  const pipArgs = ['pip', 'install', '--python', stagedPythonBin, '--system', '--break-system-packages', '-r', reqBase]
+  let installed = spawnSync(stagedUvBin, pipArgs, { cwd: root, stdio: 'inherit' })
+  if (installed.status !== 0) {
+    installed = spawnSync(stagedUvBin, [...pipArgs, '--index-url', 'https://pypi.tuna.tsinghua.edu.cn/simple'], { cwd: root, stdio: 'inherit' })
+  }
+  if (installed.status !== 0) throw installed.error ?? new Error('Failed to install base Python dependencies into bundled runtime')
+  execFileSync(stagedPythonBin, check, { stdio: 'inherit' })
+  await writeFile(stamp, fingerprint)
+  return staged
 }
 
 if (process.argv.includes('--installers-only')) {
@@ -246,7 +229,6 @@ if (process.argv.includes('--installers-only')) {
   await writeUpdateFeed(output, appVersion, 'win32')
 } else {
   if (!process.argv.includes('--skip-build')) {
-    const win = process.platform === 'win32'
     const npmCmd = win ? 'npm.cmd' : 'npm'
     for (const args of [
       ['--prefix', 'apps/web', 'run', 'build'],
@@ -322,13 +304,6 @@ if (process.argv.includes('--installers-only')) {
       : process.platform === 'win32'
         ? Platform.WINDOWS
         : Platform.LINUX
-  const targetArch =
-    process.platform === 'win32'
-      ? Arch.x64
-      : process.arch === 'arm64'
-        ? Arch.arm64
-        : Arch.x64
-
   const config = {
     appId: 'com.youdub.desktop',
     productName: 'YouDub',

@@ -4,47 +4,51 @@ from __future__ import annotations
 
 import asyncio
 import copy
-import hashlib
 import json
 import mimetypes
 import os
 import shutil
-import signal
-import subprocess
-import sys
 import tempfile
-import urllib.parse
+import threading
+import time
 import uuid
 from collections import deque
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 from PIL import Image
 
+from ..accelerators import select_compute_device
 from ..paths import now_iso
+from ..process_utils import NO_WINDOW, STDERR_TAIL_BYTES, terminate_tree
+from ..v1.media import run_media
 from ..v1.segments import Transcript, Translation
+from ..v1.subtitles import format_unmatched_segment_ids as _format_unmatched_ids
+from ..v1.worker_protocol import parse_progress_line
 from .cover_translate import translate_cover
 from .db import Database
 from .errors import AppError, TaskCancelledError
 from .events import EventHub
 from .llm import translate_transcript
 from .resources import ResourceManager
-from .settings import LLMProviderConfig, SettingsStore
-from .video_download import download_audio, download_subtitles, download_video
+from .settings import SettingsStore
+from .video_download import is_youtube_url
 from .whisper_resegment import build_downloaded_subtitle_pair, parse_srt_transcript, parse_srt_translation
 from .workflows import build_node_types, validate_workflow_document
 
-_DEFAULT_DOWNLOAD_VIDEO = download_video
-_DEFAULT_DOWNLOAD_AUDIO = download_audio
-_DEFAULT_DOWNLOAD_SUBTITLES = download_subtitles
 
-
-def _sha256_path(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as f:
-        while chunk := f.read(1024 * 1024):
-            h.update(chunk)
-    return h.hexdigest()
+def workspace_child(root: Path, name: str) -> Path:
+    """Only direct, non-redirected children may be used as workspace paths."""
+    path = root / name
+    if (
+        not name or name in {".", ".."} or any(c in name for c in "/\\:\0")
+        or root.is_symlink() or root.is_junction() or path.is_symlink() or path.is_junction()
+        or not path.resolve().is_relative_to(root.resolve())
+    ):
+        raise AppError(422, "INVALID_REQUEST", "Invalid workspace path component.")
+    return path
 
 
 def _normalize_runtime_input(value: Any) -> dict[str, Any]:
@@ -72,12 +76,6 @@ def _unmatched_transcript_ids(outputs: dict[str, Any] | None) -> list[str]:
         for seg in segments
         if isinstance(seg, dict) and seg.get("source_unmatched")
     ]
-
-
-def _format_unmatched_ids(unmatched_ids: list[str]) -> str:
-    preview = ", ".join(unmatched_ids[:5])
-    suffix = f" (+{len(unmatched_ids) - 5} more)" if len(unmatched_ids) > 5 else ""
-    return f"{preview}{suffix}"
 
 
 def _node_has_downstream_transcript_consumer(graph: dict[str, Any], node_id: str) -> bool:
@@ -120,6 +118,11 @@ _GPU_OPERATIONS = frozenset(
 )
 
 
+# to_thread copies this context, so even a reused task ID has an independent
+# cancellation signal while an earlier thumbnail is winding down.
+_cover_stop: ContextVar[threading.Event] = ContextVar("cover_stop")
+
+
 class TaskRunner:
     """Executes DAG workflow tasks, manages human-in-the-loop review, and supports reruns."""
 
@@ -139,7 +142,7 @@ class TaskRunner:
         self.llm_transport = llm_transport
         self._active_runs: dict[str, asyncio.Task[None]] = {}
         self._pending_starts: dict[str, dict[str, bool]] = {}
-        self._active_procs: dict[str, set[asyncio.subprocess.Process]] = {}
+        self._covers: dict[asyncio.Task[Any], tuple[str, threading.Event]] = {}
         self._cancel_flags: set[str] = set()
         self._cancel_events: dict[str, asyncio.Event] = {}
         self._wake_events: dict[str, asyncio.Event] = {}
@@ -154,20 +157,24 @@ class TaskRunner:
         return root
 
     def has_active_runs(self) -> bool:
-        return bool(self._pending_starts) or any(not task.done() for task in self._active_runs.values())
+        return bool(self._pending_starts or self._covers) or any(not task.done() for task in self._active_runs.values())
 
     def task_dir(self, task_id: str) -> Path:
-        return self._data_root() / "tasks" / task_id
+        return workspace_child(self._data_root() / "tasks", task_id)
 
     def log_path(self, task_id: str) -> Path:
         return self.task_dir(task_id) / "task.log"
 
-    def append_log(self, task_id: str, line: str) -> None:
+    def _write_log(self, task_id: str, line: str) -> str:
         path = self.log_path(task_id)
         path.parent.mkdir(parents=True, exist_ok=True)
         entry = f"[{now_iso()}] {line.rstrip()}\n"
         with path.open("a", encoding="utf-8") as handle:
             handle.write(entry)
+        return entry
+
+    def append_log(self, task_id: str, line: str) -> None:
+        entry = self._write_log(task_id, line)
         self.events.publish("task.log", {"taskId": task_id, "text": entry})
 
     def ensure_seeded_templates(self) -> None:
@@ -193,6 +200,17 @@ class TaskRunner:
         if task_id in self._cancel_flags:
             raise TaskCancelledError("Task cancelled by user.")
 
+    @contextmanager
+    def _new_task_dir(self, task_id: str) -> Iterator[Path]:
+        directory = self.task_dir(task_id)
+        directory.mkdir(parents=True)
+        try:
+            yield directory
+        except BaseException:
+            self._artifact_cache.pop(task_id, None)
+            shutil.rmtree(directory)
+            raise
+
     def _save_input_artifacts(
         self,
         task_id: str,
@@ -206,14 +224,12 @@ class TaskRunner:
         for g_in in graph.get("inputs") or []:
             port_id = g_in["id"]
             src = uploaded_files.get(port_id)
-            if src is not None and src.is_file():
-                dst = inp_dir / f"{port_id}-{src.name}"
-                if not (dst.exists() and dst.samefile(src)):
-                    dst.unlink(missing_ok=True)
-                    try:
-                        os.link(src, dst)
-                    except OSError:
-                        shutil.copy2(src, dst)
+            if src is not None:
+                dst = workspace_child(inp_dir, f"{port_id}-{src.name}")
+                try:
+                    dst.hardlink_to(src)
+                except OSError:
+                    shutil.copy2(src, dst)
                 art_id = f"input:{port_id}"
                 artifacts[art_id] = {
                     "id": art_id,
@@ -234,17 +250,15 @@ class TaskRunner:
         try:
             st = p.stat()
             sig: tuple[int, int, int] | None = (st.st_ino, st.st_mtime_ns, st.st_size)
-        except OSError:
+        except FileNotFoundError:
             self._artifact_cache.pop(task_id, None)
             return {}
         cached = self._artifact_cache.get(task_id)
         if cached is not None and cached[0] == sig:
             return dict(cached[1])
-        try:
-            parsed = json.loads(p.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return {}
-        index = parsed if isinstance(parsed, dict) else {}
+        index = json.loads(p.read_text(encoding="utf-8"))
+        if not isinstance(index, dict):
+            raise AppError(500, "INVALID_ARTIFACT", "Invalid task artifact index.")
         self._artifact_cache[task_id] = (sig, index)
         return dict(index)
 
@@ -320,8 +334,9 @@ class TaskRunner:
         # Idempotent return if submission with exact same task id already exists
         try:
             return self.db.get_task(tid)
-        except AppError:
-            pass
+        except AppError as exc:
+            if exc.code != "TASK_NOT_FOUND":
+                raise
 
         files = uploaded_files or {}
         for gin in graph_document.get("inputs") or []:
@@ -332,35 +347,35 @@ class TaskRunner:
             next((p.name for p in files.values()), "") or graph_document.get("title") or "Workflow task"
         )
         steps = self._make_initial_steps(graph_document, node_types)
-        task = self.db.create_task(
-            {
-                "id": tid,
-                "attempt": 1,
-                "revision": 1,
-                "status": "queued",
-                "sourceName": resolved_source_name,
-                "workflowId": workflow_id,
-                "workflowVersion": workflow_version,
-                "documentId": graph_document.get("id"),
-                "documentRevision": document_revision,
-                "documentTitle": graph_document.get("title"),
-                "config": config or {},
-                "graphSnapshot": graph_document,
-                "nodeRuntimeInputs": runtime_inputs,
-                "steps": steps,
-                "outputs": [],
-            }
-        )
-        artifacts = self._save_input_artifacts(tid, graph_document, files)
+        with self._new_task_dir(tid):
+            artifacts = self._save_input_artifacts(tid, graph_document, files)
+            entry = self._write_log(tid, f"Task queued: {resolved_source_name}")
+            task = self.db.create_task(
+                {
+                    "id": tid,
+                    "attempt": 1,
+                    "revision": 1,
+                    "status": "queued",
+                    "sourceName": resolved_source_name,
+                    "workflowId": workflow_id,
+                    "workflowVersion": workflow_version,
+                    "documentId": graph_document.get("id"),
+                    "documentRevision": document_revision,
+                    "documentTitle": graph_document.get("title"),
+                    "config": config or {},
+                    "graphSnapshot": graph_document,
+                    "nodeRuntimeInputs": runtime_inputs,
+                    "steps": steps,
+                    "outputs": [],
+                }
+            )
         # Extract thumbnail immediately if an input video was uploaded
         video_art = artifacts.get("input:video")
         if video_art:
             pending = {"cancelled": False, "deleted": False}
             self._pending_starts[tid] = pending
             try:
-                cover_bytes, cover_error = await asyncio.to_thread(
-                    self._maybe_extract_cover, Path(video_art["path"])
-                )
+                cover_bytes, cover_error = await self._run_cover(tid, self._maybe_extract_cover, Path(video_art["path"]))
                 if pending["deleted"]:
                     raise AppError(404, "TASK_NOT_FOUND", f"Task {tid!r} does not exist.")
                 if pending["cancelled"]:
@@ -373,11 +388,15 @@ class TaskRunner:
                     task = self.db.update_task(tid, cover_path="cover.jpg")
                 elif cover_error:
                     self.append_log(tid, cover_error)
+            except BaseException:
+                if not pending["deleted"] and not pending["cancelled"]:
+                    self.db.update_task(tid, status="failed", message="Could not prepare task cover.")
+                raise
             finally:
                 if self._pending_starts.get(tid) is pending:
                     self._pending_starts.pop(tid, None)
 
-        self.append_log(tid, f"Task queued: {resolved_source_name}")
+        self.events.publish("task.log", {"taskId": tid, "text": entry})
         self.events.publish("task.updated", {"taskId": tid, "status": "queued"})
         self._spawn_runner(tid)
         return task
@@ -413,14 +432,14 @@ class TaskRunner:
         pending = self._pending_starts.get(task_id)
         if pending is not None:
             pending["cancelled"] = True
+        for owner, stop in self._covers.values():
+            if owner == task_id:
+                stop.set()
         self._cancel_flags.add(task_id)
         cancel_event = self._cancel_events.get(task_id)
         if cancel_event is not None:
             cancel_event.set()
         self.append_log(task_id, "Cancellation requested by user.")
-        for proc in list(self._active_procs.get(task_id) or ()):
-            if proc.returncode is None:
-                self._terminate_process_tree(proc)
 
         # If task was paused awaiting review (no runner running), transition directly to cancelled
         runner = self._active_runs.get(task_id)
@@ -466,12 +485,12 @@ class TaskRunner:
         return updated
 
     def delete_task(self, task_id: str, *, expected_attempt: int | None = None) -> None:
+        tdir = self.task_dir(task_id)
         self.db.delete_task(task_id, expected_attempt=expected_attempt)
         pending = self._pending_starts.pop(task_id, None)
         if pending is not None:
             pending["deleted"] = True
         self._artifact_cache.pop(task_id, None)
-        tdir = self.task_dir(task_id)
         if tdir.is_dir():
             shutil.rmtree(tdir, ignore_errors=True)
         self._cancel_flags.discard(task_id)
@@ -659,59 +678,55 @@ class TaskRunner:
             )
 
     async def approve_node(self, task_id: str, node_id: str, body: dict[str, Any]) -> dict[str, Any]:
-        action_id = str(body.get("actionId") or "")
-        if action_id and self.db.get_action(task_id, action_id):
-            return self.db.get_task(task_id)
-
-        task = self.db.get_task(task_id)
-        self._assert_expected_revisions(task, task_id, node_id, body)
-        revs = self.db.get_node_results(task_id, node_id)
-        if not revs:
-            raise AppError(409, "NO_RESULT", "Node has no computed output to approve.")
-        latest_rev = int(body.get("expectedOutputRevision") or revs[-1]["revision"])
-        target_rev = next((r for r in revs if r["revision"] == latest_rev), revs[-1])
-        self._assert_can_continue_with_outputs(task["graphSnapshot"], node_id, target_rev["outputs"])
-        self.db.mark_node_approved(task_id, node_id, latest_rev, action_id=action_id or None)
-        return self._complete_node_review_and_resume(task, node_id)
+        return self._review_node(task_id, node_id, body, correct=False)
 
     async def correct_node(self, task_id: str, node_id: str, body: dict[str, Any]) -> dict[str, Any]:
-        action_id = str(body.get("actionId") or "")
-        if action_id and self.db.get_action(task_id, action_id):
-            return self.db.get_task(task_id)
+        return self._review_node(task_id, node_id, body, correct=True)
 
-        task = self.db.get_task(task_id)
-        self._assert_expected_revisions(task, task_id, node_id, body)
-        revs = self.db.get_node_results(task_id, node_id)
-        if not revs:
-            raise AppError(409, "NO_RESULT", "Node has no result to correct.")
-        parent_rev = revs[-1]["revision"]
-        patch = body.get("patch") or {}
-        merged = _normalize_correction_outputs({**revs[-1]["outputs"], **patch})
-        self._validate_correction_patch(task_id, task["graphSnapshot"], node_id, merged)
+    def _review_node(
+        self, task_id: str, node_id: str, body: dict[str, Any], *, correct: bool,
+    ) -> dict[str, Any]:
+        action_id = str(body.get("actionId") or "") or None
+        resume = not correct or bool(body.get("continue"))
+        with self.db.transaction():
+            task = self.db.get_task(task_id)
+            if action_id and (previous := self.db.get_action(task_id, action_id)):
+                if previous["node_id"] != node_id:
+                    raise AppError(409, "CONFLICT", "Action ID belongs to a different node.")
+                return task
+            latest = self._assert_expected_revisions(task, task_id, node_id, body)
+            outputs = latest["outputs"]
+            if correct:
+                outputs = _normalize_correction_outputs({**outputs, **(body.get("patch") or {})})
+                self._validate_correction_patch(task_id, task["graphSnapshot"], node_id, outputs)
+            if resume:
+                self._assert_can_continue_with_outputs(task["graphSnapshot"], node_id, outputs)
+                updated = self._complete_node_review(task, node_id)
+            else:
+                updated = self.db.update_task(task_id)
+            if correct:
+                self.db.add_node_result(
+                    task_id, node_id, source="correction", outputs=outputs,
+                    parent_revision=latest["revision"], action_id=action_id, approved=resume,
+                )
+            else:
+                self.db.mark_node_approved(task_id, node_id, latest["revision"], action_id=action_id)
 
-        should_continue = bool(body.get("continue", False))
-        if should_continue:
-            self._assert_can_continue_with_outputs(task["graphSnapshot"], node_id, merged)
-        self.db.add_node_result(
-            task_id,
-            node_id,
-            source="correction",
-            outputs=merged,
-            parent_revision=parent_rev,
-            action_id=action_id or None,
-            approved=should_continue,
-        )
-        self.append_log(task_id, f"Saved manual correction on node '{node_id}'.")
-        if should_continue:
-            return self._complete_node_review_and_resume(task, node_id)
-
-        updated = self.db.update_task(task_id)
+        if resume and updated["status"] == "running":
+            if task_id in self._active_runs:
+                self._wake_events[task_id].set()
+            else:
+                self._spawn_runner(task_id)
         self.events.publish("task.updated", {"taskId": task_id, "status": updated["status"]})
+        if correct:
+            self.append_log(task_id, f"Saved manual correction on node '{node_id}'.")
+        if updated["status"] == "succeeded":
+            self.append_log(task_id, "Task completed after review.")
         return updated
 
     def _assert_expected_revisions(
         self, task: dict[str, Any], task_id: str, node_id: str, body: dict[str, Any]
-    ) -> None:
+    ) -> dict[str, Any]:
         if task["status"] not in {"paused", "running"}:
             raise AppError(409, "INVALID_STATE", "Task is no longer awaiting review.")
         if body.get("expectedAttempt") is not None and body["expectedAttempt"] != task["attempt"]:
@@ -734,43 +749,22 @@ class TaskRunner:
         if body.get("expectedOutputRevision") is not None and body["expectedOutputRevision"] != current_rev:
             raise AppError(409, "CONFLICT", "A newer node output exists; reload before submitting.")
 
-    def _complete_node_review_and_resume(self, task: dict[str, Any], node_id: str) -> dict[str, Any]:
-        task_id = task["id"]
-        runner = self._active_runs.get(task_id)
-        if runner is not None and not runner.done():
-            # Active parallel scheduler owns task status; update only this step atomically and wake the loop.
-            self.db.update_step_fields(
-                task_id, node_id, status="completed", progress=1.0, message="Approved"
-            )
-            wake_event = self._wake_events.get(task_id)
-            if wake_event is not None:
-                wake_event.set()
-            updated = self.db.get_task(task_id)
-            self.events.publish("task.updated", {"taskId": task_id, "status": updated["status"]})
-            return updated
+        if not revs:
+            raise AppError(409, "NO_RESULT", "Node has no computed output to review.")
+        return revs[-1]
 
-        fresh = self.db.get_task(task_id)
-        if fresh["status"] not in {"paused", "running"}:
-            raise AppError(409, "INVALID_STATE", "Task is no longer awaiting review.")
+    def _complete_node_review(self, task: dict[str, Any], node_id: str) -> dict[str, Any]:
+        task_id = task["id"]
         steps = [
             {**s, "status": "completed", "progress": 1.0, "message": "Approved"}
-            if s["id"] == node_id
-            else s
-            for s in fresh["steps"]
+            if s["id"] == node_id else s for s in task["steps"]
         ]
-        all_done = all(s["status"] == "completed" for s in steps)
-        still_paused = any(s["status"] == "awaiting_review" for s in steps)
-        if all_done:
-            outputs = self._build_final_task_outputs(task_id, fresh["graphSnapshot"])
-            updated = self.db.update_task(task_id, status="succeeded", steps=steps, outputs=outputs, message="Completed")
-            self.append_log(task_id, "Task completed after review.")
-        elif still_paused:
-            updated = self.db.update_task(task_id, status="paused", steps=steps, message="Awaiting review")
-        else:
-            updated = self.db.update_task(task_id, status="running", steps=steps, message="Continuing workflow...")
-            self._spawn_runner(task_id)
-        self.events.publish("task.updated", {"taskId": task_id, "status": updated["status"]})
-        return updated
+        if all(s["status"] == "completed" for s in steps):
+            outputs = self._build_final_task_outputs(task_id, task["graphSnapshot"])
+            return self.db.update_task(task_id, status="succeeded", steps=steps, outputs=outputs, message="Completed")
+        if task_id not in self._active_runs and any(s["status"] == "awaiting_review" for s in steps):
+            return self.db.update_task(task_id, status="paused", steps=steps, message="Awaiting review")
+        return self.db.update_task(task_id, status="running", steps=steps, message="Continuing workflow...")
 
     # ------------------------------------------------------------------
     # Rerun preview & derived tasks
@@ -859,8 +853,9 @@ class TaskRunner:
         new_id = str(body.get("id") or uuid.uuid4())
         try:
             return self.db.get_task(new_id)
-        except AppError:
-            pass
+        except AppError as exc:
+            if exc.code != "TASK_NOT_FOUND":
+                raise
 
         preview = self.preview_rerun(source_task_id, body)
         source = self.db.get_task(source_task_id)
@@ -893,58 +888,70 @@ class TaskRunner:
                 self._assert_can_continue_with_outputs(next_doc, nid, outputs)
                 reused_results.append((nid, "computed", outputs))
 
-        derived = self.db.create_task(
-            {
-                "id": new_id,
-                "attempt": 1,
-                "revision": 1,
-                "status": "queued",
-                "sourceName": source["sourceName"],
-                "workflowId": next_doc.get("id", "youdub.graph"),
-                "workflowVersion": "1.0.0",
-                "documentId": next_doc.get("id"),
-                "documentRevision": source.get("workflowSource", {}).get("documentRevision"),
-                "documentTitle": next_doc.get("title"),
-                "config": body.get("config") or {},
-                "graphSnapshot": next_doc,
-                "nodeRuntimeInputs": runtime_inputs,
-                "steps": steps,
-                "outputs": [],
-            }
-        )
+        task = {
+            "id": new_id,
+            "attempt": 1,
+            "revision": 1,
+            "status": "queued",
+            "sourceName": source["sourceName"],
+            "workflowId": next_doc.get("id", "youdub.graph"),
+            "workflowVersion": "1.0.0",
+            "documentId": next_doc.get("id"),
+            "documentRevision": source.get("workflowSource", {}).get("documentRevision"),
+            "documentTitle": next_doc.get("title"),
+            "config": body.get("config") or {},
+            "graphSnapshot": next_doc,
+            "nodeRuntimeInputs": runtime_inputs,
+            "steps": steps,
+            "outputs": [],
+        }
+        with self._new_task_dir(new_id) as directory:
+            src_artifacts = self._load_artifact_index(source_task_id)
+            reused_dir = directory / "reused"
+            reused_dir.mkdir()
+            # Older workers embedded absolute reference paths. Import them once
+            # when crossing the task boundary, without modifying the parent.
+            for nid, _, outputs in reused_results:
+                for idx, ref in enumerate((outputs.get("references") or {}).values(), 1):
+                    if "path" in ref:
+                        path = Path(ref.pop("path")).resolve()
+                        if not path.is_relative_to(self.task_dir(source_task_id).resolve()):
+                            raise AppError(422, "INVALID_ARTIFACT", "Reference outside source task.")
+                        key = f"reference-{idx:06d}"
+                        ref["artifactId"] = key
+                        art_id = f"{nid}:{key}"
+                        src_artifacts[art_id] = {
+                            "id": art_id, "path": str(path), "name": path.name,
+                            "schemaId": "audio/wav/v1", "mimeType": "audio/wav", "size": path.stat().st_size,
+                        }
+                speech = outputs.get("speechAudio") or {}
+                speech.pop("workDir", None)
+                for seg in speech.get("segments", []):
+                    seg.pop("artifactPath", None)
 
-        # Hardlink (zero extra disk blocks) or copy reused artifacts so deleting parent never breaks derived task
-        src_artifacts = self._load_artifact_index(source_task_id)
-        reused_dir = self.task_dir(new_id) / "reused"
-        reused_dir.mkdir(parents=True, exist_ok=True)
-        cloned_artifacts: dict[str, dict[str, Any]] = {}
-        for art_id, entry in src_artifacts.items():
-            owner_nid = art_id.split(":", 1)[0]
-            if art_id.startswith("input:") or owner_nid in reused_set:
-                src_p = Path(entry["path"])
-                if src_p.is_file():
-                    safe_name = f"{art_id.replace(':', '_')}-{src_p.name}"
-                    dst_p = reused_dir / safe_name
-                    if not dst_p.exists():
-                        try:
-                            os.link(src_p, dst_p)
-                        except OSError:
-                            shutil.copy2(src_p, dst_p)
-                    cloned_artifacts[art_id] = {**entry, "path": str(dst_p)}
-        self._persist_artifact_index(new_id, cloned_artifacts)
-        if source.get("cover"):
-            src_cover = self.task_dir(source_task_id) / "cover.jpg"
-            if src_cover.is_file():
-                dst_cover = self.task_dir(new_id) / "cover.jpg"
-                dst_cover.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(src_cover, dst_cover)
-                self.db.update_task(new_id, cover_path="cover.jpg")
+            cloned_artifacts = {}
+            for art_id, entry in src_artifacts.items():
+                if art_id.startswith("input:") or art_id.split(":", 1)[0] in reused_set:
+                    src = Path(entry["path"])
+                    dst = reused_dir / f"{len(cloned_artifacts)}{src.suffix}"
+                    try:
+                        dst.hardlink_to(src)
+                    except OSError:
+                        shutil.copy2(src, dst)
+                    cloned_artifacts[art_id] = {**entry, "path": str(dst)}
+            self._persist_artifact_index(new_id, cloned_artifacts)
+            if source.get("cover"):
+                shutil.copy2(self.task_dir(source_task_id) / "cover.jpg", directory / "cover.jpg")
+                task["coverPath"] = "cover.jpg"
+            log = self._write_log(
+                new_id, f"Derived task created from {source_task_id} (reused: {len(reused_set)}, rerun: {len(preview['dirtySteps'])}).",
+            )
+            with self.db.transaction():
+                self.db.create_task(task)
+                for nid, result_source, outputs in reused_results:
+                    self.db.add_node_result(new_id, nid, source=result_source, outputs=outputs, approved=True)
 
-        # Carry over reused node result revisions + apply correction patches cleanly
-        for nid, result_source, outputs in reused_results:
-            self.db.add_node_result(new_id, nid, source=result_source, outputs=outputs, approved=True)
-
-        self.append_log(new_id, f"Derived task created from {source_task_id} (reused: {len(preview['reusedSteps'])}, rerun: {len(preview['dirtySteps'])}).")
+        self.events.publish("task.log", {"taskId": new_id, "text": log})
         self.events.publish("task.updated", {"taskId": new_id, "status": "queued"})
         self._spawn_runner(new_id)
         return self.db.get_task(new_id)
@@ -953,16 +960,19 @@ class TaskRunner:
     # Internal execution engine
     # ------------------------------------------------------------------
 
-    def _terminate_process_tree(self, proc: asyncio.subprocess.Process) -> None:
-        if proc.returncode is not None:
-            return
-        try:
-            if os.name == "posix":
-                os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
-            else:
-                proc.terminate()
-        except OSError:
-            pass
+    async def shutdown(self) -> None:
+        for task_id in list(self._pending_starts):
+            await self.cancel_task(task_id)
+        runs = list(self._active_runs.values())
+        for task_id, event in self._cancel_events.items():
+            self._cancel_flags.add(task_id)
+            event.set()
+        for _, stop in self._covers.values():
+            stop.set()
+        if runs:
+            await asyncio.gather(*runs)
+        if self._covers:
+            await asyncio.gather(*self._covers, return_exceptions=True)
 
     async def _run_stage_subprocess(self, task_id: str, node_id: str, spec: dict[str, Any]) -> dict[str, Any]:
         py = self.resources.compute_python()
@@ -973,104 +983,62 @@ class TaskRunner:
         spec_path = work_dir / "stage_spec.json"
         result_path = work_dir / "stage_result.json"
         spec_path.write_text(json.dumps(spec, ensure_ascii=False, indent=2), encoding="utf-8")
-        if result_path.exists():
-            result_path.unlink()
+        result_path.unlink(missing_ok=True)
 
         repo_root = Path(__file__).resolve().parents[3]
         env = self.resources.child_process_env()
-        proc = await asyncio.create_subprocess_exec(
-            py,
-            "-m",
-            "backend.app.server.stage_worker",
-            str(spec_path),
-            str(result_path),
-            cwd=str(repo_root),
-            env=env,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            start_new_session=(os.name == "posix"),
-        )
-        procs = self._active_procs.setdefault(task_id, set())
-        procs.add(proc)
-        cancel_event = self._cancel_events.setdefault(task_id, asyncio.Event())
-        if task_id in self._cancel_flags:
-            cancel_event.set()
+        env["YOUDUB_STAGE_WORKER"] = "1"
+        launch = asyncio.create_task(asyncio.create_subprocess_exec(
+            py, "-m", "backend.app.server.stage_worker", str(spec_path), str(result_path),
+            cwd=str(repo_root), env=env, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+            start_new_session=(os.name == "posix"), creationflags=NO_WINDOW,
+        ))
+
+        async def read_stdout(stream: asyncio.StreamReader) -> None:
+            while line := await stream.readline():
+                text = line.decode("utf-8", errors="replace").strip()
+                if not text:
+                    continue
+                evt = parse_progress_line(text)
+                if evt and evt.get("event") == "progress":
+                    text = evt.get("message", "")
+                    self._update_step_progress(task_id, node_id, evt.get("progress"), text)
+                self.append_log(task_id, f"[{node_id}] {text}")
+
+        async def read_stderr(stream: asyncio.StreamReader) -> str:
+            tail = bytearray()
+            while chunk := await stream.read(STDERR_TAIL_BYTES):
+                tail.extend(chunk)
+                del tail[:-STDERR_TAIL_BYTES]
+            return tail.decode("utf-8", errors="replace").strip()
+
+        readers = []
         try:
-            async def _read_stdout() -> None:
-                assert proc.stdout is not None
-                while line := await proc.stdout.readline():
-                    self._check_not_cancelled(task_id)
-                    text = line.decode("utf-8", errors="replace").strip()
-                    if not text:
-                        continue
-                    try:
-                        evt = json.loads(text)
-                        if evt.get("event") == "progress":
-                            self._update_step_progress(task_id, node_id, evt.get("progress"), evt.get("message", ""))
-                            self.append_log(task_id, f"[{node_id}] {evt.get('message', '')}")
-                            continue
-                    except ValueError:
-                        pass
-                    self.append_log(task_id, f"[{node_id}] {text}")
+            proc = await asyncio.shield(launch)
+            assert proc.stdout is not None and proc.stderr is not None
+            readers = [asyncio.create_task(read_stdout(proc.stdout)), asyncio.create_task(read_stderr(proc.stderr))]
+            _, stderr, code = await asyncio.gather(*readers, proc.wait())
+        except BaseException:
+            # Cancellation can race exec itself. Always claim the child before unwinding.
+            proc = await launch
+            for reader in readers:
+                reader.cancel()
+            await asyncio.gather(*readers, return_exceptions=True)
+            await asyncio.to_thread(terminate_tree, proc.pid, lambda: proc.returncode is not None)
+            await proc.communicate()
+            raise
 
-            async def _watch_cancel() -> None:
-                await cancel_event.wait()
-                if proc.returncode is None:
-                    self._terminate_process_tree(proc)
-                raise TaskCancelledError("Cancelled while running stage.")
-
-            stdout_task = asyncio.create_task(_read_stdout())
-            cancel_task = asyncio.create_task(_watch_cancel())
-            wait_task = asyncio.create_task(proc.wait())
-            try:
-                done, _ = await asyncio.wait({wait_task, cancel_task}, return_when=asyncio.FIRST_COMPLETED)
-                if cancel_task in done and not wait_task.done():
-                    wait_task.cancel()
-                    try:
-                        await wait_task
-                    except asyncio.CancelledError:
-                        pass
-                    cancel_task.result()
-                else:
-                    await wait_task
-            except (TaskCancelledError, asyncio.CancelledError):
-                # Terminate the subprocess tree BEFORE draining/cancelling stdout so cancellation never hangs on EOF.
-                if proc.returncode is None:
-                    self._terminate_process_tree(proc)
-                    try:
-                        await asyncio.wait_for(proc.wait(), timeout=2.0)
-                    except asyncio.TimeoutError:
-                        proc.kill()
-                        await proc.wait()
-                stdout_task.cancel()
-                raise
-            finally:
-                for bg in (wait_task, cancel_task):
-                    if not bg.done():
-                        bg.cancel()
-                    try:
-                        await bg
-                    except (asyncio.CancelledError, TaskCancelledError):
-                        pass
-                try:
-                    await stdout_task
-                except (asyncio.CancelledError, TaskCancelledError):
-                    pass
-
-            self._check_not_cancelled(task_id)
-            if not result_path.is_file():
-                stderr_tail = ""
-                if proc.stderr is not None:
-                    stderr_tail = (await proc.stderr.read()).decode("utf-8", errors="replace").strip()[-500:]
-                raise AppError(502, "STAGE_FAILED", stderr_tail or f"Stage process exited with code {proc.returncode}.")
+        self._check_not_cancelled(task_id)
+        try:
             result = json.loads(result_path.read_text(encoding="utf-8"))
-            if not result.get("ok"):
-                raise AppError(502, result.get("code", "STAGE_FAILED"), result.get("message", "Stage failed."))
-            return result
-        finally:
-            procs.discard(proc)
-            if not procs:
-                self._active_procs.pop(task_id, None)
+        except (FileNotFoundError, ValueError) as exc:
+            raise AppError(502, "STAGE_FAILED", stderr or f"Invalid stage result (exit {code}).") from exc
+        if isinstance(result, dict) and result.get("ok") is False:
+            raise AppError(502, result.get("code") or "STAGE_FAILED", result.get("message") or "Stage failed.")
+        if (code != 0 or not isinstance(result, dict) or result.get("ok") is not True
+                or not all(isinstance(result.get(key, {}), dict) for key in ("artifacts", "extraArtifacts", "outputs"))):
+            raise AppError(502, "STAGE_FAILED", stderr or f"Stage failed (exit {code}).")
+        return result
 
     def _update_step_status(
         self,
@@ -1103,23 +1071,49 @@ class TaskRunner:
         if updated is not None:
             self.events.publish("task.updated", {"taskId": task_id, "status": updated[0]})
 
+    async def _run_cover(self, task_id: str, function, *args):
+        stop = threading.Event()
+        token = _cover_stop.set(stop)
+        try:
+            job = asyncio.create_task(asyncio.to_thread(function, *args))
+        finally:
+            _cover_stop.reset(token)
+        self._covers[job] = (task_id, stop)
+        job.add_done_callback(self._covers.pop)
+        try:
+            return await asyncio.shield(job)
+        except asyncio.CancelledError:
+            stop.set()
+            # The thumbnail writer can finish independently inside its temporary
+            # directory. Consume its result even when the waiting node has gone.
+            job.add_done_callback(lambda done: None if done.cancelled() else done.exception())
+            raise
+
     def _extract_cover_frame(self, video_path: Path, output_path: Path) -> None:
         ff, _ = self.resources.resolve_ffmpeg()
         if not ff:
             raise AppError(422, "INVALID_MEDIA", "FFmpeg is required to extract a cover from video.")
         for timestamp in ("1", "0"):
             output_path.unlink(missing_ok=True)
+            deadline = time.monotonic() + 15
+
+            def check_cancel() -> None:
+                if _cover_stop.get().is_set():
+                    raise TaskCancelledError()
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("Cover extraction timed out.")
+
             try:
-                proc = subprocess.run(
+                proc = run_media(
                     [ff, "-hide_banner", "-loglevel", "error", "-y", "-ss", timestamp, "-i", str(video_path),
                      "-vframes", "1", str(output_path)],
-                    capture_output=True, timeout=15,
+                    check_cancel=check_cancel,
                 )
-            except (OSError, subprocess.TimeoutExpired) as exc:
+            except OSError as exc:
                 raise AppError(422, "INVALID_MEDIA", f"Could not extract a video frame: {exc}") from exc
             if proc.returncode == 0 and output_path.is_file() and output_path.stat().st_size:
                 return
-        reason = proc.stderr.decode(errors="replace").strip() or "Video contains no decodable frame."
+        reason = proc.stderr.strip() or "Video contains no decodable frame."
         raise AppError(422, "INVALID_MEDIA", f"Could not extract a video frame: {reason}")
 
     def _maybe_extract_cover(self, video_path: Path) -> tuple[bytes | None, str | None]:
@@ -1127,6 +1121,8 @@ class TaskRunner:
             frame_path = Path(tmp_dir) / "cover.jpg"
             try:
                 self._extract_cover_frame(video_path, frame_path)
+            except TaskCancelledError:
+                return None, None
             except AppError as exc:
                 return None, exc.message
             return frame_path.read_bytes(), None
@@ -1139,7 +1135,7 @@ class TaskRunner:
         for port_name, raw_path in paths.items():
             p = Path(raw_path).resolve()
             if not p.is_file():
-                continue
+                raise AppError(502, "MISSING_OUTPUT", f"Missing file for {node_id}:{port_name}.")
             art_id = f"{node_id}:{port_name}"
             mime = mimetypes.guess_type(p.name)[0] or (
                 "application/x-subrip" if p.suffix.lower() == ".srt" else "application/octet-stream"
@@ -1185,7 +1181,7 @@ class TaskRunner:
             src_nid, src_port = src.get("nodeId"), src.get("portId")
             art_id = f"input:{src_port}" if src_nid == "$inputs" else f"{src_nid}:{src_port}"
             entry = artifacts.get(art_id)
-            if not entry:
+            if not entry or not Path(entry["path"]).is_file():
                 if gout.get("required", True):
                     raise AppError(500, "MISSING_OUTPUT", f"Required workflow output '{gout.get('id')}' was not produced.")
                 continue
@@ -1205,10 +1201,10 @@ class TaskRunner:
         return outputs
 
     def _collect_node_inputs_for_exec(
-        self, task_id: str, graph: dict[str, Any], node_id: str
+        self, task_id: str, graph: dict[str, Any], node_id: str, audio_paths: dict[str, dict[str, str]],
     ) -> dict[str, str]:
         """Materialize file/JSON inputs for one node execution inside its work directory."""
-        node_dir = self.task_dir(task_id) / "nodes" / node_id / "inputs"
+        node_dir = workspace_child(self.task_dir(task_id) / "nodes", node_id) / "inputs"
         node_dir.mkdir(parents=True, exist_ok=True)
         artifacts = self._load_artifact_index(task_id)
         resolved: dict[str, str] = {}
@@ -1235,10 +1231,42 @@ class TaskRunner:
                 if entry:
                     resolved[port_id] = entry["path"]
             elif val is not None:
-                json_file = node_dir / f"{port_id}.json"
+                if port_id == "references":
+                    for ref in val.values():
+                        if "artifactId" in ref:
+                            ref["path"] = artifacts[f"{src_nid}:{ref['artifactId']}"]["path"]
+                elif port_id == "speechAudio":
+                    audio_paths["speechClipPaths"] = {
+                        seg["id"]: artifacts[f"{src_nid}:{seg['artifactId']}"]["path"]
+                        for seg in val.get("segments", [])
+                    }
+                elif port_id == "dubbedTimeline":
+                    # v1.mix writes adjusted WAVs in alignment order. Preserve
+                    # holes so missing clips never shift a later segment forward.
+                    audio_paths["mixAdjustedPaths"] = {
+                        seg["segment_id"]: entry["path"]
+                        for idx, seg in enumerate(val["segments"], 1)
+                        if (entry := artifacts.get(f"{src_nid}:adjusted-{idx:04d}"))
+                    }
+                json_file = workspace_child(node_dir, f"{port_id}.json")
                 json_file.write_text(json.dumps(val, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
                 resolved[port_id] = str(json_file)
         return resolved
+
+    @contextmanager
+    def _download_cookies(self, url: str, work_dir: Path) -> Iterator[str | None]:
+        cookies = self.settings.secrets.get(self.settings.YOUTUBE_COOKIES_SECRET_KEY) if is_youtube_url(url) else None
+        if not cookies:
+            yield None
+            return
+        # mkstemp creates a private file, closed before the Windows worker opens it.
+        fd, path = tempfile.mkstemp(dir=work_dir, suffix=".cookies.txt")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(cookies.rstrip("\n") + "\n")
+            yield path
+        finally:
+            Path(path).unlink(missing_ok=True)
 
     async def _execute_node(
         self, task_id: str, graph: dict[str, Any], node: dict[str, Any],
@@ -1248,9 +1276,10 @@ class TaskRunner:
         ntype = node["type"]
         provider = node.get("provider") or {}
         cfg = node.get("config") or {}
-        work_dir = self.task_dir(task_id) / "nodes" / node_id
+        work_dir = workspace_child(self.task_dir(task_id) / "nodes", node_id)
         work_dir.mkdir(parents=True, exist_ok=True)
-        in_files = self._collect_node_inputs_for_exec(task_id, graph, node_id)
+        audio_paths: dict[str, dict[str, str]] = {}
+        in_files = self._collect_node_inputs_for_exec(task_id, graph, node_id, audio_paths)
         if "transcript" in in_files:
             try:
                 raw_transcript = json.loads(Path(in_files["transcript"]).read_text(encoding="utf-8"))
@@ -1275,67 +1304,41 @@ class TaskRunner:
         )
         port_schemas = {p["name"]: p["schemaId"] for p in (ndef or {}).get("outputs", [])}
         operation = ndef["operation"] if ndef else ntype
-        if ntype in {"youdub.download", "youdub.downloadAudio"}:
+        if ntype in {"youdub.download", "youdub.downloadAudio", "youdub.downloadSubtitles"}:
+            url = str((runtime_inputs.get(node_id) or {}).get("url") or "")
+            self.append_log(task_id, f"[{node_id}] Downloading {operation}: {url}")
+            spec = {
+                "operation": operation, "workDir": str(work_dir), "config": cfg, "provider": provider,
+                "inputFiles": {}, "url": url, "proxyUrl": self.settings.config.proxy_url,
+            }
+            if ntype != "youdub.downloadSubtitles":
+                spec["ffmpegLocation"] = self.resources.resolve_ffmpeg()[0]
+            with self._download_cookies(url, work_dir) as cookiefile:
+                spec["cookiefile"] = cookiefile
+                result = await self._run_stage_subprocess(task_id, node_id, spec)
+            meta = result["outputs"].get("metadata") or {}
+            title = str(meta.get("title") or "").strip()
+            if title:
+                cur_name = str(self.db.get_task(task_id).get("sourceName") or "").strip()
+                if not cur_name or cur_name == str(graph.get("title") or "").strip() or cur_name.startswith(("http://", "https://")):
+                    self.db.update_task(task_id, source_name=title)
+            if ntype == "youdub.downloadSubtitles":
+                target_lang = str(cfg.get("targetLanguage") or "none").strip()
+                transcript, translation = build_downloaded_subtitle_pair(
+                    result["outputs"]["sourceCues"], result["outputs"].get("targetCues"),
+                    source_language=str(cfg.get("sourceLanguage") or "en").strip() or "en",
+                    target_language="" if target_lang.lower() == "none" else target_lang,
+                )
+                outputs = self._register_node_artifacts(task_id, node_id, result["artifacts"], port_schemas=port_schemas)
+                outputs["transcript"] = transcript
+                if translation is not None:
+                    outputs["translation"] = translation
+                return outputs
+
             is_audio = ntype == "youdub.downloadAudio"
             port = "audio" if is_audio else "video"
-            download = download_audio if is_audio else download_video
-            default_download = _DEFAULT_DOWNLOAD_AUDIO if is_audio else _DEFAULT_DOWNLOAD_VIDEO
-            url = str((runtime_inputs.get(node_id) or {}).get("url") or "")
-            proxy_port = int(cfg.get("proxyPort") or 0)
-            self.append_log(task_id, f"[{node_id}] Downloading {port}: {url}")
-            ff, _ = self.resources.resolve_ffmpeg()
-            raw_host = (
-                urllib.parse.urlparse(url if "://" in url else f"https://{url}").hostname or ""
-            ).lower()
-            is_youtube = (
-                raw_host in {"youtu.be", "youtube.com", "youtube-nocookie.com"}
-                or raw_host.endswith((".youtube.com", ".youtube-nocookie.com"))
-                or ("://" not in url and "." not in url and "/" not in url and len(url.strip()) == 11)
-            )
-            cookies_text = (
-                self.settings.secrets.get(self.settings.YOUTUBE_COOKIES_SECRET_KEY)
-                if is_youtube
-                else None
-            )
-            cookie_path: Path | None = None
-            if cookies_text:
-                work_dir.mkdir(parents=True, exist_ok=True)
-                cookie_path = work_dir / ".cookies.txt"
-                cookie_path.write_text(cookies_text.rstrip("\n") + "\n", encoding="utf-8")
-                os.chmod(cookie_path, 0o600)
-            try:
-                if download is not default_download:
-                    media_path, meta = await asyncio.to_thread(
-                        download,
-                        url,
-                        work_dir,
-                        proxy_port=proxy_port,
-                        proxy_url=self.settings.config.proxy_url,
-                        ffmpeg_location=ff,
-                        cookiefile=str(cookie_path) if cookie_path else None,
-                        check_cancel=lambda: self._check_not_cancelled(task_id),
-                        progress=lambda ratio, msg: self._update_step_progress(task_id, node_id, ratio, msg),
-                    )
-                    downloaded_cover = meta.pop("coverPath", None) if not is_audio else None
-                else:
-                    dl_spec: dict[str, Any] = {
-                        "operation": operation,
-                        "workDir": str(work_dir),
-                        "config": cfg,
-                        "provider": provider,
-                        "inputFiles": {},
-                        "url": url,
-                        "proxyUrl": self.settings.config.proxy_url,
-                        "ffmpegLocation": ff,
-                        "cookiefile": str(cookie_path) if cookie_path else None,
-                    }
-                    dl_result = await self._run_stage_subprocess(task_id, node_id, dl_spec)
-                    media_path = Path(dl_result["artifacts"][port]).resolve()
-                    downloaded_cover = dl_result["artifacts"].get("cover")
-                    meta = dl_result.get("outputs", {}).get("metadata") or {}
-            finally:
-                if cookie_path is not None:
-                    cookie_path.unlink(missing_ok=True)
+            media_path = Path(result["artifacts"][port]).resolve()
+            downloaded_cover = result["artifacts"].get("cover")
             artifacts_to_register = {port: str(media_path)}
             if not is_audio:
                 if downloaded_cover and Path(downloaded_cover).is_file():
@@ -1345,7 +1348,7 @@ class TaskRunner:
                         shutil.copy2(cover_path, task_cover)
                     self.db.update_task(task_id, cover_path="cover.jpg")
                 else:
-                    cover_bytes, cover_error = await asyncio.to_thread(self._maybe_extract_cover, media_path)
+                    cover_bytes, cover_error = await self._run_cover(task_id, self._maybe_extract_cover, media_path)
                     self._check_not_cancelled(task_id)
                     if cover_bytes is not None:
                         cover_path = media_path.with_suffix(".cover.jpg")
@@ -1358,108 +1361,8 @@ class TaskRunner:
                             self.append_log(task_id, cover_error)
                 if cover_path is not None:
                     artifacts_to_register["cover"] = str(cover_path)
-            title = str(meta.get("title") or "").strip()
-            if title:
-                cur_task = self.db.get_task(task_id)
-                cur_name = str(cur_task.get("sourceName") or "").strip()
-                doc_title = str(graph.get("title") or "").strip()
-                if not cur_name or cur_name == doc_title or cur_name.startswith(("http://", "https://")):
-                    self.db.update_task(task_id, source_name=title)
             outputs = self._register_node_artifacts(task_id, node_id, artifacts_to_register, port_schemas=port_schemas)
             outputs["metadata"] = meta
-            return outputs
-
-        if ntype == "youdub.downloadSubtitles":
-            url = str((runtime_inputs.get(node_id) or {}).get("url") or "")
-            proxy_port = int(cfg.get("proxyPort") or 0)
-            source_lang = str(cfg.get("sourceLanguage") or "en").strip() or "en"
-            target_lang = str(cfg.get("targetLanguage") or "none").strip()
-            if target_lang.lower() == "none":
-                target_lang = ""
-            include_auto = bool(cfg.get("includeAutoSubtitles", False))
-            self.append_log(task_id, f"[{node_id}] Downloading subtitles ({source_lang}{f' + {target_lang}' if target_lang else ''}): {url}")
-            raw_host = (
-                urllib.parse.urlparse(url if "://" in url else f"https://{url}").hostname or ""
-            ).lower()
-            is_youtube = (
-                raw_host in {"youtu.be", "youtube.com", "youtube-nocookie.com"}
-                or raw_host.endswith((".youtube.com", ".youtube-nocookie.com"))
-                or ("://" not in url and "." not in url and "/" not in url and len(url.strip()) == 11)
-            )
-            cookies_text = (
-                self.settings.secrets.get(self.settings.YOUTUBE_COOKIES_SECRET_KEY)
-                if is_youtube
-                else None
-            )
-            cookie_path: Path | None = None
-            if cookies_text:
-                work_dir.mkdir(parents=True, exist_ok=True)
-                cookie_path = work_dir / ".cookies.txt"
-                cookie_path.write_text(cookies_text.rstrip("\n") + "\n", encoding="utf-8")
-                os.chmod(cookie_path, 0o600)
-            try:
-                if download_subtitles is not _DEFAULT_DOWNLOAD_SUBTITLES:
-                    dl_subs = await asyncio.to_thread(
-                        download_subtitles,
-                        url,
-                        work_dir,
-                        source_language=source_lang,
-                        target_language=target_lang,
-                        include_auto=include_auto,
-                        proxy_port=proxy_port,
-                        proxy_url=self.settings.config.proxy_url,
-                        cookiefile=str(cookie_path) if cookie_path else None,
-                        check_cancel=lambda: self._check_not_cancelled(task_id),
-                        progress=lambda ratio, msg: self._update_step_progress(task_id, node_id, ratio, msg),
-                    )
-                    source_cues = dl_subs["sourceCues"]
-                    target_cues = dl_subs.get("targetCues")
-                    meta = dl_subs.get("metadata") or {}
-                    artifacts_to_register: dict[str, str] = {"sourceSubtitles": dl_subs["sourceSrtPath"]}
-                    if dl_subs.get("translatedSrtPath"):
-                        artifacts_to_register["translatedSubtitles"] = dl_subs["translatedSrtPath"]
-                else:
-                    dl_spec: dict[str, Any] = {
-                        "operation": operation,
-                        "workDir": str(work_dir),
-                        "config": cfg,
-                        "provider": provider,
-                        "inputFiles": {},
-                        "url": url,
-                        "proxyUrl": self.settings.config.proxy_url,
-                        "cookiefile": str(cookie_path) if cookie_path else None,
-                    }
-                    dl_result = await self._run_stage_subprocess(task_id, node_id, dl_spec)
-                    dl_outputs = dl_result.get("outputs") or {}
-                    dl_artifacts = dl_result.get("artifacts") or {}
-                    source_cues = dl_outputs.get("sourceCues") or []
-                    target_cues = dl_outputs.get("targetCues")
-                    meta = dl_outputs.get("metadata") or {}
-                    artifacts_to_register = {
-                        k: str(Path(v).resolve())
-                        for k, v in dl_artifacts.items()
-                        if k in {"sourceSubtitles", "translatedSubtitles"} and v
-                    }
-            finally:
-                if cookie_path is not None:
-                    cookie_path.unlink(missing_ok=True)
-            transcript, translation = build_downloaded_subtitle_pair(
-                source_cues,
-                target_cues,
-                source_language=source_lang,
-                target_language=target_lang,
-            )
-            title = str(meta.get("title") or "").strip()
-            if title:
-                cur_task = self.db.get_task(task_id)
-                cur_name = str(cur_task.get("sourceName") or "").strip()
-                doc_title = str(graph.get("title") or "").strip()
-                if not cur_name or cur_name == doc_title or cur_name.startswith(("http://", "https://")):
-                    self.db.update_task(task_id, source_name=title)
-            outputs = self._register_node_artifacts(task_id, node_id, artifacts_to_register, port_schemas=port_schemas)
-            outputs["transcript"] = transcript
-            if translation is not None:
-                outputs["translation"] = translation
             return outputs
 
         if ntype == "youdub.importSubtitles":
@@ -1483,7 +1386,7 @@ class TaskRunner:
         if ntype == "youdub.translate":
             pid = str(provider.get("id") or "openai")
             llm_cfg = self.settings.get_provider(pid)
-            if llm_cfg is None:
+            if llm_cfg is None or not llm_cfg.enabled:
                 raise AppError(422, "PROVIDER_NOT_CONFIGURED", f"Translation provider {pid!r} is not configured.")
             api_key = self.settings.secrets.get(llm_cfg.id)
             transcript = json.loads(Path(in_files["transcript"]).read_text(encoding="utf-8"))
@@ -1493,6 +1396,7 @@ class TaskRunner:
                 source_language=str(cfg.get("sourceLanguage") or "auto"),
                 target_language=str(cfg.get("targetLanguage") or "zh"),
                 provider=llm_cfg,
+                transport=self.llm_transport,
                 api_key=api_key,
                 checkpoint_root=self.task_dir(task_id),
                 model=provider.get("model"),
@@ -1548,7 +1452,7 @@ class TaskRunner:
                 if source_schema.startswith("image/"):
                     raise AppError(422, "INVALID_MEDIA", f"The connected cover image could not be decoded: {exc}") from exc
                 frame = work_dir / "source_frame.jpg"
-                await asyncio.to_thread(self._extract_cover_frame, source_path, frame)
+                await self._run_cover(task_id, self._extract_cover_frame, source_path, frame)
                 source_path = frame
             if not cover_title and "translation" in in_files:
                 translation = json.loads(Path(in_files["translation"]).read_text(encoding="utf-8"))
@@ -1588,26 +1492,21 @@ class TaskRunner:
             n["type"] == "youdub.export" and n.get("config", {}).get("renderSubtitles")
             for n in graph["nodes"]
         )
-        mix_node = next((n for n in graph["nodes"] if n["type"] == "youdub.mix"), None)
-        synth_node = next((n for n in graph["nodes"] if n["type"] == "youdub.synthesize"), None)
-        artifact_index = self._load_artifact_index(task_id)
         resolved_provider = dict(provider)
         if operation in _GPU_OPERATIONS and resolved_provider.get("device") in (None, "", "auto"):
             allow_mps = operation != "speech.transcribe/v1" or resolved_provider.get("id") == "qwen_asr"
-            avail = [d["id"] for d in self.resources.detect_compute_devices() if d.get("available")]
-            chosen: str | None = None
-            if (
+            allow_mlx = (
                 operation == "speech.synthesize/v1"
                 and resolved_provider.get("id") == "voxcpm"
-                and "mlx" in avail
                 and self.resources.is_model_ready("voxcpm_mlx")
-            ):
-                chosen = "mlx"
-            if chosen is None:
-                chosen = next((d for d in avail if d.startswith("cuda:")), None)
-            if chosen is None and allow_mps and "mps" in avail:
-                chosen = "mps"
-            resolved_provider["device"] = chosen or "cpu"
+            )
+            avail = [d["id"] for d in self.resources.detect_compute_devices() if d.get("available")]
+            resolved_provider["device"] = select_compute_device(
+                avail,
+                resolved_provider.get("device"),
+                allow_mps=allow_mps,
+                allow_mlx=allow_mlx,
+            )
 
         spec: dict[str, Any] = {
             "operation": operation,
@@ -1618,17 +1517,7 @@ class TaskRunner:
             "hasDubbing": has_dubbing,
             "hasSubtitles": has_subtitles,
         }
-        if synth_node:
-            prefix = f"{synth_node['id']}:speech-"
-            speech_keys = sorted(k for k in artifact_index if k.startswith(prefix))
-            if speech_keys:
-                spec["speechClipPaths"] = [artifact_index[k]["path"] for k in speech_keys]
-        if mix_node:
-            spec["mixWorkDir"] = str(self.task_dir(task_id) / "nodes" / mix_node["id"])
-            adj_prefix = f"{mix_node['id']}:adjusted-"
-            adj_keys = sorted(k for k in artifact_index if k.startswith(adj_prefix))
-            if adj_keys:
-                spec["mixAdjustedPaths"] = [artifact_index[k]["path"] for k in adj_keys]
+        spec.update(audio_paths)
 
         if operation in _GPU_OPERATIONS:
             async with self._gpu_lock:
@@ -1638,19 +1527,11 @@ class TaskRunner:
 
         outputs = dict(result.get("outputs") or {})
         outputs.update(self._register_node_artifacts(task_id, node_id, result.get("artifacts") or {}, port_schemas=port_schemas))
-        if result.get("extraArtifacts"):
-            self._register_node_artifacts(task_id, node_id, result["extraArtifacts"], port_schemas=port_schemas)
-        # Also register individual synthesized speech segments as artifacts for inline audio playback
-        if ntype == "youdub.synthesize" and isinstance(outputs.get("speechAudio"), dict):
-            extra_paths = {}
-            for seg in outputs["speechAudio"].get("segments", []):
-                if seg.get("artifactPath"):
-                    extra_paths[seg["artifactId"]] = seg["artifactPath"]
-            reg = self._register_node_artifacts(task_id, node_id, extra_paths, port_schemas=port_schemas)
-            for seg in outputs["speechAudio"].get("segments", []):
-                art = reg.get(seg.get("artifactId"))
-                if art:
-                    seg["audio"] = {"id": art["id"], "schemaId": "audio/wav/v1"}
+        if extra := result.get("extraArtifacts"):
+            reg = self._register_node_artifacts(task_id, node_id, extra)
+            for seg in outputs.get("speechAudio", {}).get("segments", []):
+                art = reg[seg["artifactId"]]
+                seg["audio"] = {"id": art["id"], "schemaId": "audio/wav/v1"}
         return outputs
 
     async def _execute_task(self, task_id: str) -> None:
@@ -1784,7 +1665,7 @@ class TaskRunner:
             self.db.update_task(task_id, status="succeeded", outputs=final_outputs, message="Completed")
             self.append_log(task_id, "Workflow finished successfully.")
             self.events.publish("task.updated", {"taskId": task_id, "status": "succeeded"})
-        except TaskCancelledError:
+        except (TaskCancelledError, asyncio.CancelledError):
             for sibling in list(in_flight):
                 sibling.cancel()
             if in_flight:

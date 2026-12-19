@@ -1,10 +1,8 @@
 /** Anchor-preserving tooltips; an optional body portal escapes clipping containers and stacking contexts that cap the bubble's z-index. */
 
-import { cloneElement, createContext, useCallback, useContext, useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
+import { cloneElement, createContext, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { FocusEventHandler, MouseEventHandler, ReactElement, Ref } from 'react'
 import { createPortal } from 'react-dom'
-import { ShortcutKeys } from './ShortcutKeys.tsx'
-import { useDismissOnOutsidePointer } from './useDismissOnOutsidePointer.ts'
 import css from './Tooltip.module.css'
 // Tooltips take the wide answer — any key returns to the keyboard. Focus rings read the
 // narrower `data-input-modality` attribute the same module publishes.
@@ -32,30 +30,18 @@ interface AnchorProps {
 
 /**
  * Attach a hover/focus tooltip to an anchor element.
- * @param props.label - bubble text; an empty string shows only shortcut keys.
- * @param props.shortcutKeys - effective key labels rendered as platform-formatted keycaps after optional text.
+ * @param props.label - bubble text.
  * @param props.side - placement relative to the anchor (default 'right').
  * @param props.portal - render the bubble under document.body, so an ancestor's clipping or its
  * stacking context (which confines the bubble's z-index to that context) cannot hide it.
  * @param props.delayMs - hover delay in milliseconds (default 0).
- * @param props.focusDelayMs - keyboard focus delay in milliseconds (default 0); blur, click,
- * mouse leave, disabling, and unmount cancel a pending show.
  * @param props.disabled - suppress the bubble while true; the anchor renders identically so
  * toggling never remounts it (which would cut its CSS transitions).
- * @param props.maxWidth - bubble width cap in pixels, for labels long enough that the default
- * half-viewport cap would render a slab wider than the surface the anchor sits on.
- * @param props.openOnClick - clicking also pins the bubble for reading; another click, Escape,
- * Tab, or an outside pointerdown dismisses it. Defaults to false for ordinary action tooltips.
  * @param props.children - a single anchor element; its own ref (callback or object) is forwarded alongside the tooltip's.
  * @returns the cloned anchor plus a fixed-position bubble, optionally portaled to the body.
- * The bubble stays hidden until ResizeObserver supplies its size for viewport fitting; clicking the
- * anchor dismisses the bubble unless openOnClick is enabled, and focus arriving after a pointer
- * interaction (a closing menu refocusing its trigger) never raises it.
  */
-export function Tooltip({ label, shortcutKeys, side = 'right', delayMs = 0, focusDelayMs = 0, disabled = false, portal = false, maxWidth, openOnClick = false, children }: { label: string; shortcutKeys?: readonly string[] | undefined; side?: TooltipSide; delayMs?: number; focusDelayMs?: number; disabled?: boolean; portal?: boolean; maxWidth?: number; openOnClick?: boolean; children: ReactElement<AnchorProps> }) {
+export function Tooltip({ label, side = 'right', delayMs = 0, disabled = false, portal = false, children }: { label: string; side?: TooltipSide; delayMs?: number; disabled?: boolean; portal?: boolean; children: ReactElement<AnchorProps> }) {
   const gap = 8
-  const id = useId()
-  const [pinned, setPinned] = useState(false)
   const anchor = useRef<HTMLElement | null>(null)
   const childRef = children.props.ref
   const childRefHolder = useRef<Ref<HTMLElement> | undefined>(undefined)
@@ -138,14 +124,13 @@ export function Tooltip({ label, shortcutKeys, side = 'right', delayMs = 0, focu
     showTimer.current = null
   }, [])
   useEffect(() => {
-    if (pinned && (disabled || !openOnClick)) queueMicrotask(() => setPinned(false))
     if (disabled) {
       cancelShow()
       triggers.current = { hover: false, focus: false }
       queueMicrotask(() => setPos(null))
     }
     return cancelShow
-  }, [cancelShow, disabled, openOnClick, pinned])
+  }, [cancelShow, disabled])
 
   const show = () => {
     if (disabled) return
@@ -172,46 +157,24 @@ export function Tooltip({ label, shortcutKeys, side = 'right', delayMs = 0, focu
     }, delay)
   }
   const withdraw = useCallback(() => {
-    setPinned(false)
     setPos(null)
     announce(false)
   }, [announce])
   const hide = () => {
     cancelShow()
-    if (!triggers.current.hover && !triggers.current.focus && !pinned) withdraw()
+    if (!triggers.current.hover && !triggers.current.focus) withdraw()
   }
-  const dismiss = useCallback(() => {
-    cancelShow()
-    triggers.current = { hover: false, focus: false }
-    withdraw()
-  }, [cancelShow, withdraw])
-  useDismissOnOutsidePointer(anchor, openOnClick && visible, dismiss, bubble)
-  useEffect(() => {
-    if (!openOnClick || !visible) return
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape' && event.key !== 'Tab') return
-      if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation() }
-      dismiss()
-    }
-    document.addEventListener('keydown', onKeyDown, true)
-    return () => { document.removeEventListener('keydown', onKeyDown, true) }
-  }, [dismiss, openOnClick, visible])
 
   const content = visible && !suppressed && (
     <span
       ref={bubble}
-      id={openOnClick ? id : undefined}
       className={css.bubble}
       data-side={side}
       data-portal={portal || undefined}
-      data-pinned={pinned || undefined}
-      data-has-shortcut={shortcutKeys?.length ? true : undefined}
-      style={{ left: pos.x, top: y, visibility: 'hidden', ...maxWidth === undefined ? {} : { maxWidth } }}
+      style={{ left: pos.x, top: y, visibility: 'hidden' }}
       role="tooltip"
-      aria-label={shortcutKeys?.length ? [label, shortcutKeys.join(' ')].filter(Boolean).join(' ') : undefined}
     >
       {label && <span className={css.label}>{label}</span>}
-      {shortcutKeys !== undefined && shortcutKeys.length > 0 && <ShortcutKeys keys={shortcutKeys} variant="tooltip" />}
     </span>
   )
 
@@ -224,20 +187,19 @@ export function Tooltip({ label, shortcutKeys, side = 'right', delayMs = 0, focu
     children.props.onMouseLeave?.(e)
     triggers.current.hover = false
     cancelShow()
-    if (!pinned) withdraw()
+    withdraw()
   }
   const handleClick: MouseEventHandler = (e) => {
     children.props.onClick?.(e)
     triggers.current.focus = false
     cancelShow()
-    if (openOnClick && !disabled && !pinned) { setPinned(true); show() }
-    else withdraw()
+    withdraw()
   }
   const handleFocus: FocusEventHandler = (e) => {
     children.props.onFocus?.(e)
     if (pointerModality()) return
     triggers.current.focus = true
-    showAfterDelay(focusDelayMs)
+    show()
   }
   const handleBlur: FocusEventHandler = (e) => {
     children.props.onBlur?.(e)
@@ -250,9 +212,6 @@ export function Tooltip({ label, shortcutKeys, side = 'right', delayMs = 0, focu
       {/* eslint-disable-next-line react-hooks/refs -- cloneElement attaches a ref callback to the cloned anchor without reading ref.current during render. */}
       {cloneElement(children, {
         ref: setAnchorRef,
-        'aria-describedby': openOnClick && visible
-          ? [children.props['aria-describedby'], id].filter(Boolean).join(' ')
-          : children.props['aria-describedby'],
         onMouseEnter: handleMouseEnter,
         onMouseLeave: handleMouseLeave,
         onClick: handleClick,

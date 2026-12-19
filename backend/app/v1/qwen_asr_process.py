@@ -8,7 +8,6 @@ releasing the ASR model's memory so peak VRAM stays bounded on 8 GB GPUs.
 from __future__ import annotations
 
 import argparse
-import gc
 import json
 import os
 import sys
@@ -17,22 +16,10 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
-
-def _fail(code: str, message: str, field: str | None = None) -> int:
-    print(json.dumps({"code": code, "message": message, "field": field}), file=sys.stderr)
-    return 1
-
-
-def _release_memory(device: str) -> None:
-    gc.collect()
-    torch = sys.modules.get("torch")
-    if torch is None:
-        return
-    backend = device.partition(":")[0]
-    if backend == "cuda" and torch.cuda.is_available():
-        torch.cuda.empty_cache()
-    elif backend == "mps" and torch.backends.mps.is_available():
-        torch.mps.empty_cache()
+try:
+    from .worker_protocol import emit_worker_error as _fail, release_torch_memory as _release_memory
+except ImportError:
+    from worker_protocol import emit_worker_error as _fail, release_torch_memory as _release_memory
 
 
 def _select_asr_dtype(torch, device: str):
@@ -86,7 +73,7 @@ def main(argv: list[str] | None = None) -> int:
     os.environ["TRANSFORMERS_OFFLINE"] = "1"
     sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
-    from backend.app.v1.forced_alignment_process import mask_out_of_range_timestamp_logits
+    from backend.app.v1.forced_alignment_process import align_audio_chunk, load_forced_aligner
     from backend.app.v1.qwen_asr import (
         align_words_to_display_tokens,
         map_language_to_iso,
@@ -99,7 +86,6 @@ def main(argv: list[str] | None = None) -> int:
         import soundfile as sf
         import torch
         from transformers import (
-            AutoModelForTokenClassification,
             AutoProcessor,
             Qwen3ASRForConditionalGeneration,
         )
@@ -210,54 +196,35 @@ def main(argv: list[str] | None = None) -> int:
         final_lang = _infer_fallback_language(full_text)
 
     # Optionally align word timestamps using Qwen3-ForcedAligner after releasing ASR weights.
+    alignment_warnings: list[dict[str, Any]] = []
     aligner_path = options.aligner_path.resolve() if options.aligner_path else None
     if aligner_path and aligner_path.is_dir() and _can_run_forced_aligner(final_lang):
         print(json.dumps({"event": "aligning", "language": final_lang}), flush=True)
         aligner_model = None
         aligner_processor = None
         try:
-            aligner_processor = AutoProcessor.from_pretrained(str(aligner_path), local_files_only=True)
-            aligner_model = (
-                AutoModelForTokenClassification.from_pretrained(
-                    str(aligner_path),
-                    local_files_only=True,
-                    dtype=torch.float32,
-                )
-                .to(options.device)
-                .eval()
-            )
+            aligner_processor, aligner_model = load_forced_aligner(aligner_path, options.device)
             with torch.inference_mode():
-                for item in chunk_results:
+                for chunk_idx, item in enumerate(chunk_results, start=1):
                     chunk_audio = mono[item["start_idx"] : item["end_idx"]]
                     duration_ms = round((item["end_idx"] - item["start_idx"]) * 1000 / sample_rate)
                     if duration_ms <= 0 or duration_ms > 300_000:
                         continue
                     try:
-                        a_inputs, word_lists = aligner_processor.prepare_forced_aligner_inputs(
+                        aligned_words = align_audio_chunk(
+                            aligner_processor,
+                            aligner_model,
                             audio=chunk_audio,
                             transcript=item["text"],
                             language=final_lang,
-                            return_tensors="pt",
-                        )
-                        if not word_lists or not word_lists[0]:
-                            continue
-                        a_inputs = a_inputs.to(options.device, dtype=aligner_model.dtype)
-                        a_out = aligner_model(**a_inputs)
-                        step_ms = float(getattr(aligner_processor, "timestamp_segment_time", 80.0) or 80.0)
-                        masked_logits = mask_out_of_range_timestamp_logits(
-                            a_out.logits,
+                            device=options.device,
                             audio_duration_ms=float(duration_ms),
-                            step_ms=step_ms,
                         )
-                        aligned = aligner_processor.decode_forced_alignment(
-                            masked_logits,
-                            a_inputs["input_ids"],
-                            word_lists,
-                            aligner_model.config.timestamp_token_id,
-                        )
+                        if not aligned_words:
+                            continue
                         words = align_words_to_display_tokens(
                             item["text"],
-                            aligned[0],
+                            aligned_words,
                             chunk_start_ms=round(item["start_idx"] * 1000 / sample_rate),
                             chunk_duration_ms=duration_ms,
                         )
@@ -265,11 +232,19 @@ def main(argv: list[str] | None = None) -> int:
                             item["words"] = words
                             item["start_s"] = words[0]["start"]
                             item["end_s"] = max(words[-1]["end"], round(words[0]["start"] + 0.001, 3))
-                    except Exception:
+                    except Exception as exc:
                         traceback.print_exc()
+                        detail = f"{type(exc).__name__}: {exc}"
+                        warning = {"chunk": chunk_idx, "error": detail}
+                        alignment_warnings.append(warning)
+                        print(json.dumps({"event": "alignment_warning", **warning}, ensure_ascii=False), flush=True)
                         continue
-        except Exception:
+        except Exception as exc:
             traceback.print_exc()
+            detail = f"{type(exc).__name__}: {exc}"
+            warning = {"chunk": None, "error": detail}
+            alignment_warnings.append(warning)
+            print(json.dumps({"event": "alignment_error", "error": detail}, ensure_ascii=False), flush=True)
         finally:
             if aligner_model is not None:
                 del aligner_model
@@ -288,11 +263,13 @@ def main(argv: list[str] | None = None) -> int:
             seg["words"] = item["words"]
         segments.append(seg)
 
-    payload = {
+    payload: dict[str, Any] = {
         "language": final_lang,
         "text": "".join(seg["text"] for seg in segments) if final_lang in {"zh", "ja", "ko"} else " ".join(seg["text"] for seg in segments),
         "segments": segments,
     }
+    if alignment_warnings:
+        payload["alignment_warnings"] = alignment_warnings
     options.output_path.write_text(
         json.dumps(payload, ensure_ascii=False, allow_nan=False, indent=2),
         encoding="utf-8",

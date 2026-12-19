@@ -175,7 +175,7 @@ def test_align_passes_complete_adjusted_clips_device_and_retains_raw_word_eviden
         Path(command[command.index("--output-path") + 1]).write_text(raw, encoding="utf-8")
         return subprocess.CompletedProcess(command, 0, "", "")
 
-    monkeypatch.setattr(media, "_run_media", infer)
+    monkeypatch.setattr(media, "run_media", infer)
     progress = []
     cues = forced_alignment.align(context, rows, export._display_parts, lambda value, message: progress.append(message), audio_paths=sorted((context.work_dir / "adjusted").glob("*.wav")))
 
@@ -200,7 +200,7 @@ def test_align_worker_failure_and_wrong_segment_result_are_visible(monkeypatch, 
         ]}))
         return subprocess.CompletedProcess(command, 0, "", "")
 
-    monkeypatch.setattr(media, "_run_media", infer)
+    monkeypatch.setattr(media, "run_media", infer)
     rows = [(Segment(id="first", start_ms=1000, end_ms=2000, text="Original"), "字幕")]
     with pytest.raises(ApiError) as error:
         forced_alignment.align(alignment_context, rows, export._display_parts, lambda *args: None, audio_paths=sorted((alignment_context.work_dir / "adjusted").glob("*.wav")))

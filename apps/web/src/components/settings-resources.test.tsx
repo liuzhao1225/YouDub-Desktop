@@ -4,6 +4,7 @@ import { afterEach, expect, it, vi } from 'vitest'
 import { LanguageProvider } from '@/test/language-provider'
 import { resourceEntries } from '@/runtime/setup-contracts'
 import type { ResourceInventory, ResourcePreparation } from '@/runtime/setup-contracts'
+import { ResourcesController } from '@/plugin/runtime/workflow-resources'
 import { SettingsResources } from './settings-resources'
 
 afterEach(cleanup)
@@ -554,4 +555,20 @@ it('saves a custom FFmpeg path, refreshes its source, and clears it for auto-det
   await save()
   expect(await row.findByText('已复用系统 FFmpeg')).toBeVisible()
   expect(input()).toHaveValue('')
+})
+
+it('subscribes to invalidating SSE events only for a controller it owns', async () => {
+  const request = vi.fn(async (path: string) => (path === '/api/resources' ? inventory : inspection))
+  const events = { on: vi.fn((_name: string) => () => {}) }
+
+  const standalone = render(<LanguageProvider><SettingsResources title="资源" request={request as never} events={events as never} /></LanguageProvider>)
+  await screen.findByRole('group', { name: 'FFmpeg' })
+  expect(events.on.mock.calls.map(([name]) => name).sort()).toEqual(['providers.updated', 'resources.updated', 'settings.updated'])
+  standalone.unmount()
+
+  events.on.mockClear()
+  const shared = new ResourcesController(request as never)
+  render(<LanguageProvider><SettingsResources title="资源" request={request as never} controller={shared} events={events as never} /></LanguageProvider>)
+  await screen.findByRole('group', { name: 'FFmpeg' })
+  expect(events.on).not.toHaveBeenCalled()
 })

@@ -9,6 +9,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterable, Iterator
 
+from .. import runtime_security
 from ..paths import now_iso
 from .errors import AppError
 
@@ -105,26 +106,32 @@ class Database:
             ).fetchone()
             return int(row[0])
 
-    def open(self, db_path: Path) -> None:
-        resolved = db_path.expanduser().resolve()
+    def open(self, db_path: Path) -> bool:
+        resolved = db_path.expanduser().absolute()
         with self._lock:
             if self._conn is not None and self.db_path == resolved:
-                return
+                return False
+            runtime_security.secure_sqlite_database_file(resolved)
+            conn = sqlite3.connect(str(resolved), check_same_thread=False, timeout=30.0)
+            try:
+                runtime_security.secure_sqlite_database_file(resolved)
+                conn.row_factory = sqlite3.Row
+                conn.execute("PRAGMA journal_mode=WAL")
+                conn.execute("PRAGMA synchronous=NORMAL")
+                conn.execute("PRAGMA foreign_keys=ON")
+                conn.execute("PRAGMA temp_store=MEMORY")
+                conn.execute("PRAGMA cache_size=-16000")
+                conn.execute("PRAGMA mmap_size=67108864")
+                conn.executescript(SCHEMA_SQL)
+                conn.commit()
+            except BaseException:
+                conn.close()
+                raise
             if self._conn is not None:
                 self._conn.close()
-            resolved.parent.mkdir(parents=True, exist_ok=True)
-            conn = sqlite3.connect(str(resolved), check_same_thread=False, timeout=30.0)
-            conn.row_factory = sqlite3.Row
-            conn.execute("PRAGMA journal_mode=WAL")
-            conn.execute("PRAGMA synchronous=NORMAL")
-            conn.execute("PRAGMA foreign_keys=ON")
-            conn.execute("PRAGMA temp_store=MEMORY")
-            conn.execute("PRAGMA cache_size=-16000")
-            conn.execute("PRAGMA mmap_size=67108864")
-            conn.executescript(SCHEMA_SQL)
-            conn.commit()
             self._conn = conn
             self.db_path = resolved
+            return True
 
     def close(self) -> None:
         with self._lock:
@@ -151,6 +158,11 @@ class Database:
     def transaction(self) -> Iterator[sqlite3.Connection]:
         with self._lock:
             conn = self._require_conn()
+            # Repository writes inside a larger operation join its transaction.
+            if conn.in_transaction:
+                yield conn
+                return
+            conn.execute("BEGIN IMMEDIATE")
             try:
                 yield conn
                 conn.commit()
@@ -556,7 +568,7 @@ class Database:
                     if error is not ...:
                         step["error"] = {"message": error} if error else None
                     break
-            next_revision = int(row["revision"]) + (1 if status is not ... else 0)
+            next_revision = int(row["revision"]) + (1 if status is not None else 0)
             next_message = row["message"] if (message is ... or not message) else message
             conn.execute(
                 "UPDATE tasks SET revision = ?, steps_json = ?, message = ?, updated_at = ? WHERE id = ?",
@@ -654,6 +666,16 @@ class Database:
                 raise AppError(409, "CONFLICT", "Task attempt does not match.")
             conn.execute("DELETE FROM tasks WHERE id = ?", (task_id,))
 
+    @staticmethod
+    def _record_action(conn: sqlite3.Connection, action_id: str, task_id: str, node_id: str, now: str) -> None:
+        inserted = conn.execute(
+            "INSERT INTO task_actions (action_id, task_id, node_id, created_at) "
+            "VALUES (?, ?, ?, ?) ON CONFLICT(action_id) DO NOTHING",
+            (action_id, task_id, node_id, now),
+        )
+        if not inserted.rowcount:
+            raise AppError(409, "CONFLICT", "Action ID already used.")
+
     def add_node_result(
         self,
         task_id: str,
@@ -696,11 +718,7 @@ class Database:
                 ),
             )
             if action_id:
-                conn.execute(
-                    "INSERT OR IGNORE INTO task_actions (action_id, task_id, node_id, created_at) "
-                    "VALUES (?, ?, ?, ?)",
-                    (action_id, task_id, node_id, now),
-                )
+                self._record_action(conn, action_id, task_id, node_id, now)
         return {
             "revision": next_rev,
             "parentRevision": parent_revision,
@@ -721,11 +739,7 @@ class Database:
                 (revision, task_id, node_id),
             )
             if action_id:
-                conn.execute(
-                    "INSERT OR IGNORE INTO task_actions (action_id, task_id, node_id, created_at) "
-                    "VALUES (?, ?, ?, ?)",
-                    (action_id, task_id, node_id, now),
-                )
+                self._record_action(conn, action_id, task_id, node_id, now)
 
     def get_node_results(self, task_id: str, node_id: str) -> list[dict[str, Any]]:
         with self._read() as conn:

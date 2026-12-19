@@ -24,6 +24,10 @@ def test_node_detail_exposes_uploaded_and_downloaded_source_video_and_omits_audi
         op = spec["operation"]
         work_dir = Path(spec["workDir"])
         work_dir.mkdir(parents=True, exist_ok=True)
+        if op == "video.download/v1":
+            video = work_dir / "downloaded.mp4"
+            video.write_bytes(b"\x00\x00\x00\x18ftypmp42")
+            return {"artifacts": {"video": str(video)}, "outputs": {"metadata": {"title": "Demo Video", "url": spec["url"]}}}
         if op == "media.prepare/v1":
             audio = work_dir / "source.wav"
             audio.write_bytes(b"RIFF" + b"\x00" * 40)
@@ -85,13 +89,6 @@ def test_node_detail_exposes_uploaded_and_downloaded_source_video_and_omits_audi
         assert detail["sourceVideo"]["name"].endswith("lecture.mp4")
 
         # 2. Downloaded video workflow -> recognize node detail exposes sourceVideo = download:video
-        def fake_download(url: str, output_dir: Path, **kwargs):
-            output_dir.mkdir(parents=True, exist_ok=True)
-            v = output_dir / "downloaded.mp4"
-            v.write_bytes(b"\x00\x00\x00\x18ftypmp42")
-            return v, {"title": "Demo Video", "url": url}
-
-        monkeypatch.setattr("backend.app.server.dag.download_video", fake_download)
         dl_doc = {
             "format": "youdub.workflow",
             "formatVersion": 1,

@@ -13,12 +13,14 @@ import css from './Switch.module.css'
  * @param props.title - localized hover text, typically why the toggle is locked.
  * @returns the switch element.
  */
-export function Switch({ checked, onChange, label, disabled = false, title }: {
+export function Switch({ checked, onChange, label, labelledBy, disabled = false, title, className }: {
   checked: boolean
   onChange: (next: boolean) => void
   label: string
+  labelledBy?: string | undefined
   disabled?: boolean
   title?: string | undefined
+  className?: string | undefined
 }) {
   return (
     <button
@@ -26,9 +28,10 @@ export function Switch({ checked, onChange, label, disabled = false, title }: {
       role="switch"
       aria-checked={checked}
       aria-label={label}
+      aria-labelledby={labelledBy}
       title={title}
       disabled={disabled}
-      className={css.switch}
+      className={className ? `${css.switch} ${className}` : css.switch}
       onClick={() => { onChange(!checked) }}
     >
       <span className={css.thumb} />

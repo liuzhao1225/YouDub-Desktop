@@ -242,14 +242,3 @@
     transition: none;
   }
 }
-
-.overlayLayer {
-  position: absolute;
-  inset: 0;
-  z-index: 20;
-  pointer-events: none;
-}
-
-.overlayLayer > * {
-  pointer-events: auto;
-}

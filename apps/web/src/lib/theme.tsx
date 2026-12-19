@@ -1,13 +1,7 @@
 import { getDesktopBridge } from '@/lib/desktop-bridge'
-import { createContext, useContext, useEffect, useState, useSyncExternalStore, type ReactNode } from 'react'
+import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from 'react'
 
 export type ThemePreference = 'system' | 'light' | 'dark'
-
-export interface ThemeSource {
-  getSnapshot: () => { preference: ThemePreference | string }
-  subscribe: (listener: () => void) => () => void
-  setTheme: (preference: ThemePreference) => void
-}
 
 type ThemeContextValue = {
   theme: ThemePreference
@@ -16,9 +10,6 @@ type ThemeContextValue = {
 }
 
 const STORAGE_KEY = 'youdub-theme'
-const NOOP_SUBSCRIBE = () => () => {}
-const FALLBACK_SNAPSHOT = { preference: 'system' }
-const getFallbackSnapshot = () => FALLBACK_SNAPSHOT
 const ThemeContext = createContext<ThemeContextValue | null>(null)
 
 function systemPrefersDark(): boolean {
@@ -40,21 +31,13 @@ function readStoredTheme(): ThemePreference {
   return 'system'
 }
 
-export function ThemeProvider({ children, source, onChangeTheme }: {
+export function ThemeProvider({ children, onChangeTheme }: {
   children: ReactNode
-  source?: ThemeSource
   onChangeTheme?: (preference: ThemePreference) => void
 }) {
-  const [localTheme, setLocalTheme] = useState<ThemePreference>(() => source ? 'system' : readStoredTheme())
-  const [systemDark, setSystemDark] = useState<boolean>(() => systemPrefersDark())
+  const [theme, setLocalTheme] = useState<ThemePreference>(readStoredTheme)
+  const [systemDark, setSystemDark] = useState<boolean>(systemPrefersDark)
 
-  const externalSnapshot = useSyncExternalStore(
-    source?.subscribe ?? NOOP_SUBSCRIBE,
-    source?.getSnapshot ?? getFallbackSnapshot,
-    source?.getSnapshot ?? getFallbackSnapshot,
-  )
-
-  const theme = (source ? externalSnapshot.preference : localTheme) as ThemePreference
   const resolvedTheme: 'light' | 'dark' = theme === 'dark' ? 'dark' : theme === 'light' ? 'light' : systemDark ? 'dark' : 'light'
 
   useEffect(() => {
@@ -75,18 +58,16 @@ export function ThemeProvider({ children, source, onChangeTheme }: {
     getDesktopBridge()?.setTheme?.(theme)
   }, [theme])
 
-  const setTheme = (next: ThemePreference) => {
-    if (source) {
-      source.setTheme(next)
-      return
-    }
+  const setTheme = useCallback((next: ThemePreference) => {
     setLocalTheme(next)
     try { window.localStorage.setItem(STORAGE_KEY, next) } catch { /* ignore */ }
     onChangeTheme?.(next)
-  }
+  }, [onChangeTheme])
+
+  const value = useMemo(() => ({ theme, resolvedTheme, setTheme }), [theme, resolvedTheme, setTheme])
 
   return (
-    <ThemeContext.Provider value={{ theme, resolvedTheme, setTheme }}>
+    <ThemeContext.Provider value={value}>
       {children}
     </ThemeContext.Provider>
   )

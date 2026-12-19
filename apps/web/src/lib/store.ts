@@ -1,16 +1,20 @@
-/** Preserve domain-controller partial updates while Harness owns snapshot storage. */
-import { createSnapshotStore } from './harness-store'
-
 export function createStore<T>(initial: () => T) {
-  const state = createSnapshotStore(initial())
+  let current = initial()
+  const listeners = new Set<() => void>()
   return {
-    getState: state.getSnapshot,
-    subscribe: state.subscribe,
-    setState(next: Partial<T> | T | ((current: T) => Partial<T> | T), replace = false) {
-      const current = state.getSnapshot()
+    getState: () => current,
+    subscribe(listener: () => void) {
+      listeners.add(listener)
+      return () => { listeners.delete(listener) }
+    },
+    setState(next: Partial<T> | T | ((state: T) => Partial<T> | T), replace = false) {
       const update = typeof next === 'function' ? (next as (value: T) => Partial<T> | T)(current) : next
-      state.set(replace ? update as T : { ...current, ...update })
+      const resolved = replace ? (update as T) : { ...current, ...update }
+      if (Object.is(resolved, current)) return
+      current = resolved
+      listeners.forEach((listener) => listener())
     },
   }
 }
+
 export type StoreApi<T> = ReturnType<typeof createStore<T>>

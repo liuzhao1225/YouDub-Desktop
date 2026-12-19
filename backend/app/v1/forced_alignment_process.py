@@ -7,6 +7,7 @@ import json
 import math
 import os
 from pathlib import Path
+from typing import Any
 
 
 def mask_out_of_range_timestamp_logits(logits, *, audio_duration_ms: float, step_ms: float = 80.0):
@@ -29,6 +30,52 @@ def mask_out_of_range_timestamp_logits(logits, *, audio_duration_ms: float, step
     return masked
 
 
+def load_forced_aligner(model_path: Path, device: str):
+    """Load Qwen3-ForcedAligner processor and model strictly from local files."""
+    import torch
+    from transformers import AutoModelForTokenClassification, AutoProcessor
+
+    processor = AutoProcessor.from_pretrained(str(model_path), local_files_only=True)
+    model = (
+        AutoModelForTokenClassification.from_pretrained(
+            str(model_path), local_files_only=True, dtype=torch.float32,
+        )
+        .to(device)
+        .eval()
+    )
+    return processor, model
+
+
+def align_audio_chunk(
+    processor: Any,
+    model: Any,
+    *,
+    audio: Any,
+    transcript: str,
+    language: str,
+    device: str,
+    audio_duration_ms: float,
+) -> list[dict[str, Any]]:
+    """Run masked Qwen3-ForcedAligner decoding on a 16 kHz mono audio array."""
+    inputs, words = processor.prepare_forced_aligner_inputs(
+        audio=audio, transcript=transcript, language=language, return_tensors="pt",
+    )
+    if not words or not words[0]:
+        return []
+    inputs = inputs.to(device, dtype=model.dtype)
+    output = model(**inputs)
+    step_ms = float(getattr(processor, "timestamp_segment_time", 80.0) or 80.0)
+    masked_logits = mask_out_of_range_timestamp_logits(
+        output.logits,
+        audio_duration_ms=audio_duration_ms,
+        step_ms=step_ms,
+    )
+    aligned = processor.decode_forced_alignment(
+        masked_logits, inputs["input_ids"], words, model.config.timestamp_token_id,
+    )
+    return aligned[0]
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--model-path", type=Path, required=True)
@@ -42,13 +89,9 @@ def main() -> None:
     import numpy as np
     import soundfile as sf
     import torch
-    from transformers import AutoModelForTokenClassification, AutoProcessor
 
     request = json.loads(options.request_path.read_text(encoding="utf-8"))
-    processor = AutoProcessor.from_pretrained(str(options.model_path), local_files_only=True)
-    model = AutoModelForTokenClassification.from_pretrained(
-        str(options.model_path), local_files_only=True, dtype=torch.float32,
-    ).to(options.device).eval()
+    processor, model = load_forced_aligner(options.model_path, options.device)
     results = []
     with torch.inference_mode():
         for clip in request["clips"]:
@@ -56,23 +99,21 @@ def main() -> None:
             if not samples.size or not np.isfinite(samples).all() or len(samples) / rate > 300:
                 raise ValueError("Invalid or over-five-minute alignment audio")
             audio = librosa.resample(samples.mean(axis=1), orig_sr=rate, target_sr=16000)
-            inputs, words = processor.prepare_forced_aligner_inputs(
-                audio=audio, transcript=clip["text"], language=request["language"], return_tensors="pt",
-            )
-            inputs = inputs.to(options.device, dtype=model.dtype)
-            output = model(**inputs)
             audio_duration_ms = len(samples) * 1000.0 / rate
-            step_ms = float(getattr(processor, "timestamp_segment_time", 80.0) or 80.0)
-            masked_logits = mask_out_of_range_timestamp_logits(
-                output.logits,
+            aligned_words = align_audio_chunk(
+                processor,
+                model,
+                audio=audio,
+                transcript=clip["text"],
+                language=request["language"],
+                device=options.device,
                 audio_duration_ms=audio_duration_ms,
-                step_ms=step_ms,
             )
-            aligned = processor.decode_forced_alignment(
-                masked_logits, inputs["input_ids"], words, model.config.timestamp_token_id,
-            )
-            results.append({"segment_id": clip["segment_id"], "words": aligned[0]})
-    options.output_path.write_text(json.dumps({"model": "Qwen3-ForcedAligner-0.6B-hf", "clips": results}, ensure_ascii=False, indent=2), encoding="utf-8")
+            results.append({"segment_id": clip["segment_id"], "words": aligned_words})
+    options.output_path.write_text(
+        json.dumps({"model": "Qwen3-ForcedAligner-0.6B-hf", "clips": results}, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
 
 
 if __name__ == "__main__":

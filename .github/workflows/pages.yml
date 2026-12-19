@@ -3,7 +3,7 @@ name: GitHub Pages 官网
 on:
   push:
     branches: [main]
-    paths: ['site/**', 'scripts/download-releases.mjs', 'scripts/verify-update-feed.mjs', '.github/workflows/pages.yml']
+    paths: ['site/**', 'scripts/desktop-update-feed.mjs', 'scripts/download-releases.mjs', 'scripts/verify-update-feed.mjs', '.github/workflows/pages.yml']
   workflow_run:
     workflows: [桌面版本发布]
     types: [completed]

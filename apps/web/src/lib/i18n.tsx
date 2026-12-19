@@ -1,16 +1,9 @@
-import { createContext, useCallback, useContext, useEffect, useMemo, useState, useSyncExternalStore, type ReactNode } from 'react'
+import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from 'react'
 import { LANGUAGE_OPTIONS, languagePacks, sharedMessages, translateMessage, type Text, type UiLanguage } from '@/locales'
 import { getDesktopBridge } from './desktop-bridge'
 
 export { LANGUAGE_OPTIONS }
 export type { Text, UiLanguage }
-
-export interface LanguageSource {
-  getSnapshot: () => { active: UiLanguage; revision: number }
-  subscribe: (listener: () => void) => () => void
-  text: Text
-  setLanguage: (language: UiLanguage) => void
-}
 
 type I18nContextValue = {
   language: UiLanguage
@@ -20,9 +13,6 @@ type I18nContextValue = {
 }
 
 const STORAGE_KEY = 'youdub-ui-language'
-const NOOP_SUBSCRIBE = () => () => {}
-const FALLBACK_LANG_SNAPSHOT: { active: UiLanguage; revision: number } = { active: 'zh', revision: 0 }
-const getFallbackLangSnapshot = () => FALLBACK_LANG_SNAPSHOT
 const I18nContext = createContext<I18nContextValue | null>(null)
 
 function readInitialLanguage(): UiLanguage {
@@ -34,39 +24,23 @@ function readInitialLanguage(): UiLanguage {
   return 'zh'
 }
 
-export function LanguageProvider({ children, source, onChangeLanguage }: {
+export function LanguageProvider({ children, onChangeLanguage }: {
   children: ReactNode
-  source?: LanguageSource
   onChangeLanguage?: (language: UiLanguage) => void
 }) {
-  const [localLanguage, setLocalLanguage] = useState<UiLanguage>(() => source ? 'zh' : readInitialLanguage())
-
-  const externalSnapshot = useSyncExternalStore(
-    source?.subscribe ?? NOOP_SUBSCRIBE,
-    source?.getSnapshot ?? getFallbackLangSnapshot,
-    source?.getSnapshot ?? getFallbackLangSnapshot,
-  )
-
-  const language = source ? externalSnapshot.active : localLanguage
+  const [language, setLocalLanguage] = useState<UiLanguage>(readInitialLanguage)
 
   useEffect(() => {
     getDesktopBridge()?.setLanguage?.(language)
   }, [language])
 
   const setLanguage = useCallback((next: UiLanguage) => {
-    if (source) {
-      source.setLanguage(next)
-      return
-    }
     setLocalLanguage(next)
     try { window.localStorage.setItem(STORAGE_KEY, next) } catch { /* ignore */ }
     onChangeLanguage?.(next)
-  }, [source, onChangeLanguage])
+  }, [onChangeLanguage])
 
-  const text = useCallback<Text>((key, params) => {
-    if (source) return source.text(key, params)
-    return translateMessage(language, key, params)
-  }, [source, language])
+  const text = useCallback<Text>((key, params) => translateMessage(language, key, params), [language])
 
   const value = useMemo<I18nContextValue>(() => ({
     language,

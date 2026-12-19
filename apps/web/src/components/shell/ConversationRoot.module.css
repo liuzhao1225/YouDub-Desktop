@@ -96,7 +96,3 @@
 :global([data-platform='darwin']) .headerActions {
   -webkit-app-region: no-drag;
 }
-
-button.crumb:hover {
-  background: var(--dsw-alias-interactive-bg-hover);
-}

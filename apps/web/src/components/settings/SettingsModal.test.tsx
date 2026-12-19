@@ -5,7 +5,9 @@ import { LanguageProvider } from '@/test/language-provider'
 import { createMockDesktopBridge } from '@/test/desktop-bridge'
 import { ThemeProvider } from '@/lib/theme'
 import type { DesktopUpdateState } from '@/lib/desktop-bridge'
-import { SettingsModal, type ImageProviderView, type LLMProviderView, type SettingsTab } from './SettingsModal'
+import type { SettingsTab } from '@/lib/settings-navigation'
+import type { ImageProviderView, LLMProviderView } from './provider-types'
+import { SettingsModal } from './SettingsModal'
 
 afterEach(() => {
   cleanup()
@@ -239,8 +241,8 @@ it('adds from preset, discovers models, tests connection, saves, clears API key,
   )
 })
 
-it('offers the ModelBest preset (also when the server omits it) with pre-filled Base URL, model and a newcomer hint', async () => {
-  mountModal('llm')
+it('offers the server-provided ModelBest preset with pre-filled Base URL, model and a newcomer hint', async () => {
+  mountModal('llm', [openaiProvider], [...defaultPresets, modelbestPreset])
   const user = userEvent.setup()
   expect(await screen.findByRole('button', { name: /OpenAI/ })).toBeInTheDocument()
 
@@ -252,6 +254,24 @@ it('offers the ModelBest preset (also when the server omits it) with pre-filled 
   expect(screen.getByLabelText('服务地址 (Base URL)')).toHaveValue('https://api.modelbest.cn/v1')
   expect(screen.getByLabelText('默认模型')).toHaveValue('MiniCPM5-2B')
   expect(screen.getByText(/已预填服务地址和推荐模型/)).toBeInTheDocument()
+})
+
+it('uses the server preset list as-is and only falls back to built-in presets when the server returns none', async () => {
+  mountModal('llm', [openaiProvider], defaultPresets)
+  const user = userEvent.setup()
+  expect(await screen.findByRole('button', { name: /OpenAI/ })).toBeInTheDocument()
+  await user.click(screen.getByLabelText('服务预设'))
+  expect(await screen.findByRole('menuitem', { name: 'DeepSeek' })).toBeInTheDocument()
+  expect(screen.queryByRole('menuitem', { name: 'Custom' })).not.toBeInTheDocument()
+  expect(screen.queryByRole('menuitem', { name: 'ModelBest (面壁智能)' })).not.toBeInTheDocument()
+  cleanup()
+
+  mountModal('llm', [openaiProvider], [])
+  const fallbackUser = userEvent.setup()
+  expect(await screen.findByRole('button', { name: /OpenAI/ })).toBeInTheDocument()
+  await fallbackUser.click(screen.getByLabelText('服务预设'))
+  expect(await screen.findByRole('menuitem', { name: 'Custom' })).toBeInTheDocument()
+  expect(screen.queryByRole('menuitem', { name: 'DeepSeek' })).not.toBeInTheDocument()
 })
 
 it('uses the server-provided ModelBest preset and hides the newcomer hint for Custom and saved providers', async () => {
@@ -465,4 +485,30 @@ it('switches a new image provider to the opt-in OpenRouter protocol and saves it
     default_model: 'bytedance-seed/seedream-5-5',
     api_key: 'sk-or-img',
   })
+})
+
+it('disables adding providers while initial server providers are loading', async () => {
+  let resolveProviders!: (value: { items: LLMProviderView[] }) => void
+  const request = vi.fn(async (path: string) => {
+    if (path === '/api/settings') {
+      return { ui_language: 'zh', theme: 'system', data_dir: '/data', default_data_dir: '/data', proxy_url: '', ffmpeg_path: '' }
+    }
+    if (path === '/api/llm/presets') return { items: defaultPresets }
+    if (path === '/api/llm/providers') return await new Promise<{ items: LLMProviderView[] }>((r) => { resolveProviders = r })
+    throw new Error(`Unexpected request: ${path}`)
+  })
+
+  render(
+    <ThemeProvider>
+      <LanguageProvider>
+        <SettingsModal open onClose={() => {}} initialTab="llm" request={request as never} />
+      </LanguageProvider>
+    </ThemeProvider>,
+  )
+
+  expect(screen.getByRole('button', { name: '添加服务商' })).toBeDisabled()
+  expect(screen.getByRole('button', { name: '添加生图服务' })).toBeDisabled()
+
+  resolveProviders({ items: [openaiProvider] })
+  await waitFor(() => expect(screen.getByRole('button', { name: '添加服务商' })).toBeEnabled())
 })

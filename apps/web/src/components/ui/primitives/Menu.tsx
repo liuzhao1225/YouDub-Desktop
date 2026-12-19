@@ -21,45 +21,6 @@ export interface MenuItem {
   icon?: ReactNode
 }
 
-/** Props for one component-rendered menu row. */
-export interface MenuItemButtonProps {
-  /** Visible row label. */
-  children: ReactNode
-  /** Leading icon (figma .Menu_cell gap 8). */
-  icon?: ReactNode
-  /** Row activation (click, Enter, or Tab on the focused row). */
-  onSelect: () => void
-}
-
-/**
- * Render one `role="menuitem"` row for a {@link Menu} whose rows are
- * components rather than `items` data: the same markup and styling as a data
- * row, so it joins the list's keyboard walk and post-selection focus return
- * without any shared state. Closing the menu stays the owner's decision, as
- * it is for data rows.
- * @param props.children - visible row label.
- * @param props.icon - optional leading icon.
- * @param props.onSelect - row activation callback.
- * @returns one menu-item row.
- */
-export function MenuItemButton({
-  children, icon, onSelect,
-}: MenuItemButtonProps) {
-  return (
-    <div className={css.itemWrap}>
-      <button
-        type="button"
-        role="menuitem"
-        className={css.item}
-        onClick={onSelect}
-      >
-        {icon !== undefined && <span className={css.itemIcon}>{icon}</span>}
-        <span className={css.itemLabel}>{children}</span>
-      </button>
-    </div>
-  )
-}
-
 /** Unplaced portal list: hidden but laid out at a fixed origin so offsetWidth/offsetHeight are real. */
 const MEASURE_STYLE: CSSProperties = { visibility: 'hidden', left: 0, top: 0 }
 

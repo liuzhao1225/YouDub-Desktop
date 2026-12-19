@@ -6,13 +6,21 @@ import copy
 from collections import deque
 from typing import Any
 
+from ..accelerators import select_compute_device
 from .resources import ResourceManager
-from .settings import LLMProviderConfig, SEEDREAM_MODEL_PRESETS, SettingsStore
+from .settings import SEEDREAM_MODEL_PRESETS, SettingsStore
 
-_LANG_ZH = "中文"
-_LANG_EN = "English"
-_LANG_JA = "日本語"
-_LANG_AUTO = {"default": "Auto-detect", "translations": {"zh": "自动识别", "ja": "自動検出"}}
+_LANG_LABELS: dict[str, Any] = {
+    "zh": "中文",
+    "en": "English",
+    "ja": "日本語",
+    "auto": {"default": "Auto-detect", "translations": {"zh": "自动识别", "ja": "自動検出"}},
+    "none": {"default": "Do not download", "translations": {"zh": "不下载", "ja": "ダウンロードしない"}},
+}
+
+
+def _lang_options(*codes: str) -> list[dict[str, Any]]:
+    return [{"value": code, "label": _LANG_LABELS[code]} for code in codes]
 
 
 def _lt(default: str, *, zh: str, ja: str) -> dict[str, Any]:
@@ -30,7 +38,85 @@ def _resolve_model_devices(
         and (allow_mps or d["id"] != "mps")
         and (allow_mlx or d["id"] != "mlx")
     ]
-    return out or ["cpu"]
+    if not out:
+        return ["cpu"]
+    preferred = select_compute_device(out, allow_mps=allow_mps, allow_mlx=allow_mlx)
+    if preferred in out and out[0] != preferred:
+        return [preferred, *(d for d in out if d != preferred)]
+    return out
+
+
+def _transcribe_node_def(
+    *,
+    provider_id: str,
+    provider_label: dict[str, Any],
+    available: bool,
+    models: list[dict[str, Any]],
+    source_language_order: tuple[str, ...],
+) -> dict[str, Any]:
+    return {
+        "type": "youdub.transcribe",
+        "version": "1.0.0",
+        "label": _lt("Transcribe Speech", zh="语音识别", ja="音声認識"),
+        "category": "speech",
+        "providerId": provider_id,
+        "operation": "speech.transcribe/v1",
+        "provider": {
+            "id": provider_id,
+            "label": provider_label,
+            "operations": [{"id": "speech.transcribe/v1"}],
+            "execution": "local",
+            "ready": available,
+            "available": available,
+            "models": models,
+        },
+        "inputs": [
+            {
+                "id": "audio",
+                "label": _lt("Audio", zh="音频", ja="音声"),
+                "kind": "artifact",
+                "acceptedSchemaIds": ["audio/wav/v1"],
+                "required": True,
+            },
+            {
+                "id": "mediaInfo",
+                "label": _lt("Media info", zh="媒体信息", ja="メディア情報"),
+                "kind": "json",
+                "acceptedSchemaIds": ["youdub.mediaInfo/v1"],
+                "required": False,
+            },
+        ],
+        "outputs": [
+            {
+                "name": "transcript",
+                "label": _lt("Transcript", zh="识别文稿", ja="文字起こし"),
+                "kind": "json",
+                "schemaId": "youdub.transcript/v1",
+                "required": True,
+            }
+        ],
+        "configSchema": {
+            "type": "object",
+            "properties": {
+                "sourceLanguage": {
+                    "type": "string",
+                    "default": "auto",
+                    "x-title": _lt("Source language", zh="原文语言", ja="元の言語"),
+                    "x-short-title": _lt("Source", zh="原文语言", ja="元の言語"),
+                    "x-optionsFrom": "source_languages",
+                    "x-options": _lang_options(*source_language_order),
+                },
+                "initialPrompt": {
+                    "type": "string",
+                    "default": "",
+                    "x-title": _lt("Recognition prompt", zh="识别提示词", ja="認識プロンプト"),
+                },
+            },
+        },
+        "defaults": {"sourceLanguage": "auto"},
+        "ui": {"quickFields": ["sourceLanguage"]},
+        "corrections": {"outputPorts": ["transcript"], "schemaIds": ["youdub.transcript/v1"]},
+    }
 
 
 def _download_node(
@@ -108,7 +194,7 @@ def build_node_types(settings: SettingsStore, resources: ResourceManager) -> lis
     if voxcpm_mlx_ready and not voxcpm_torch_ready:
         voxcpm_devices = ["mlx"]
     elif voxcpm_mlx_ready:
-        voxcpm_devices = ["mlx", *[d for d in local_devices if d != "mlx"]]
+        voxcpm_devices = _resolve_model_devices(resources, allow_mps=True, allow_mlx=True)
     else:
         voxcpm_devices = local_devices
     demucs_ready = resources.is_model_ready("demucs")
@@ -165,7 +251,7 @@ def build_node_types(settings: SettingsStore, resources: ResourceManager) -> lis
                 models=models,
             )
         )
-    if not any(n["providerId"] == "openai" for n in translation_nodes) and not translation_nodes:
+    if not translation_nodes:
         translation_nodes.append(
             _translate_node_def(
                 provider_id="openai",
@@ -274,23 +360,14 @@ def build_node_types(settings: SettingsStore, resources: ResourceManager) -> lis
                         "default": "en",
                         "x-title": _lt("Source subtitle language", zh="原文字幕语言", ja="元の字幕言語"),
                         "x-short-title": _lt("Source", zh="原文", ja="原文"),
-                        "x-options": [
-                            {"value": "en", "label": _LANG_EN},
-                            {"value": "zh", "label": _LANG_ZH},
-                            {"value": "ja", "label": _LANG_JA},
-                        ],
+                        "x-options": _lang_options("en", "zh", "ja"),
                     },
                     "targetLanguage": {
                         "type": "string",
                         "default": "none",
                         "x-title": _lt("Translated subtitle language", zh="译文字幕语言", ja="翻訳字幕言語"),
                         "x-short-title": _lt("Target", zh="译文", ja="翻訳"),
-                        "x-options": [
-                            {"value": "none", "label": _lt("Do not download", zh="不下载", ja="ダウンロードしない")},
-                            {"value": "zh", "label": _LANG_ZH},
-                            {"value": "en", "label": _LANG_EN},
-                            {"value": "ja", "label": _LANG_JA},
-                        ],
+                        "x-options": _lang_options("none", "zh", "en", "ja"),
                     },
                     "includeAutoSubtitles": {
                         "type": "boolean",
@@ -357,11 +434,7 @@ def build_node_types(settings: SettingsStore, resources: ResourceManager) -> lis
                         "default": "en",
                         "x-title": _lt("Subtitle language", zh="字幕语言", ja="字幕言語"),
                         "x-short-title": _lt("Language", zh="语言", ja="言語"),
-                        "x-options": [
-                            {"value": "en", "label": _LANG_EN},
-                            {"value": "zh", "label": _LANG_ZH},
-                            {"value": "ja", "label": _LANG_JA},
-                        ],
+                        "x-options": _lang_options("en", "zh", "ja"),
                     }
                 },
             },
@@ -417,11 +490,7 @@ def build_node_types(settings: SettingsStore, resources: ResourceManager) -> lis
                         "default": "zh",
                         "x-title": _lt("Target language", zh="译文语言", ja="翻訳先言語"),
                         "x-short-title": _lt("Target", zh="译文语言", ja="翻訳先"),
-                        "x-options": [
-                            {"value": "zh", "label": _LANG_ZH},
-                            {"value": "en", "label": _LANG_EN},
-                            {"value": "ja", "label": _LANG_JA},
-                        ],
+                        "x-options": _lang_options("zh", "en", "ja"),
                     }
                 },
             },
@@ -525,142 +594,20 @@ def build_node_types(settings: SettingsStore, resources: ResourceManager) -> lis
             "configSchema": {"type": "object", "properties": {}},
             "defaults": {},
         },
-        {
-            "type": "youdub.transcribe",
-            "version": "1.0.0",
-            "label": _lt("Transcribe Speech", zh="语音识别", ja="音声認識"),
-            "category": "speech",
-            "providerId": "whisper",
-            "operation": "speech.transcribe/v1",
-            "provider": {
-                "id": "whisper",
-                "label": _lt("Whisper", zh="Whisper 本地识别", ja="Whisper"),
-                "operations": [{"id": "speech.transcribe/v1"}],
-                "execution": "local",
-                "ready": bool(installed_whisper),
-                "available": bool(installed_whisper),
-                "models": whisper_models,
-            },
-            "inputs": [
-                {
-                    "id": "audio",
-                    "label": _lt("Audio", zh="音频", ja="音声"),
-                    "kind": "artifact",
-                    "acceptedSchemaIds": ["audio/wav/v1"],
-                    "required": True,
-                },
-                {
-                    "id": "mediaInfo",
-                    "label": _lt("Media info", zh="媒体信息", ja="メディア情報"),
-                    "kind": "json",
-                    "acceptedSchemaIds": ["youdub.mediaInfo/v1"],
-                    "required": False,
-                },
-            ],
-            "outputs": [
-                {
-                    "name": "transcript",
-                    "label": _lt("Transcript", zh="识别文稿", ja="文字起こし"),
-                    "kind": "json",
-                    "schemaId": "youdub.transcript/v1",
-                    "required": True,
-                }
-            ],
-            "configSchema": {
-                "type": "object",
-                "properties": {
-                    "sourceLanguage": {
-                        "type": "string",
-                        "default": "auto",
-                        "x-title": _lt("Source language", zh="原文语言", ja="元の言語"),
-                        "x-short-title": _lt("Source", zh="原文语言", ja="元の言語"),
-                        "x-optionsFrom": "source_languages",
-                        "x-options": [
-                            {"value": "auto", "label": _LANG_AUTO},
-                            {"value": "en", "label": _LANG_EN},
-                            {"value": "zh", "label": _LANG_ZH},
-                            {"value": "ja", "label": _LANG_JA},
-                        ],
-                    },
-                    "initialPrompt": {
-                        "type": "string",
-                        "default": "",
-                        "x-title": _lt("Recognition prompt", zh="识别提示词", ja="認識プロンプト"),
-                    },
-                },
-            },
-            "defaults": {"sourceLanguage": "auto"},
-            "ui": {"quickFields": ["sourceLanguage"]},
-            "corrections": {"outputPorts": ["transcript"], "schemaIds": ["youdub.transcript/v1"]},
-        },
-        {
-            "type": "youdub.transcribe",
-            "version": "1.0.0",
-            "label": _lt("Transcribe Speech", zh="语音识别", ja="音声認識"),
-            "category": "speech",
-            "providerId": "qwen_asr",
-            "operation": "speech.transcribe/v1",
-            "provider": {
-                "id": "qwen_asr",
-                "label": _lt("Qwen3-ASR", zh="Qwen3-ASR 本地识别", ja="Qwen3-ASR"),
-                "operations": [{"id": "speech.transcribe/v1"}],
-                "execution": "local",
-                "ready": bool(installed_qwen_asr),
-                "available": bool(installed_qwen_asr),
-                "models": qwen_asr_models,
-            },
-            "inputs": [
-                {
-                    "id": "audio",
-                    "label": _lt("Audio", zh="音频", ja="音声"),
-                    "kind": "artifact",
-                    "acceptedSchemaIds": ["audio/wav/v1"],
-                    "required": True,
-                },
-                {
-                    "id": "mediaInfo",
-                    "label": _lt("Media info", zh="媒体信息", ja="メディア情報"),
-                    "kind": "json",
-                    "acceptedSchemaIds": ["youdub.mediaInfo/v1"],
-                    "required": False,
-                },
-            ],
-            "outputs": [
-                {
-                    "name": "transcript",
-                    "label": _lt("Transcript", zh="识别文稿", ja="文字起こし"),
-                    "kind": "json",
-                    "schemaId": "youdub.transcript/v1",
-                    "required": True,
-                }
-            ],
-            "configSchema": {
-                "type": "object",
-                "properties": {
-                    "sourceLanguage": {
-                        "type": "string",
-                        "default": "auto",
-                        "x-title": _lt("Source language", zh="原文语言", ja="元の言語"),
-                        "x-short-title": _lt("Source", zh="原文语言", ja="元の言語"),
-                        "x-optionsFrom": "source_languages",
-                        "x-options": [
-                            {"value": "auto", "label": _LANG_AUTO},
-                            {"value": "zh", "label": _LANG_ZH},
-                            {"value": "en", "label": _LANG_EN},
-                            {"value": "ja", "label": _LANG_JA},
-                        ],
-                    },
-                    "initialPrompt": {
-                        "type": "string",
-                        "default": "",
-                        "x-title": _lt("Recognition prompt", zh="识别提示词", ja="認識プロンプト"),
-                    },
-                },
-            },
-            "defaults": {"sourceLanguage": "auto"},
-            "ui": {"quickFields": ["sourceLanguage"]},
-            "corrections": {"outputPorts": ["transcript"], "schemaIds": ["youdub.transcript/v1"]},
-        },
+        _transcribe_node_def(
+            provider_id="whisper",
+            provider_label=_lt("Whisper", zh="Whisper 本地识别", ja="Whisper"),
+            available=bool(installed_whisper),
+            models=whisper_models,
+            source_language_order=("auto", "en", "zh", "ja"),
+        ),
+        _transcribe_node_def(
+            provider_id="qwen_asr",
+            provider_label=_lt("Qwen3-ASR", zh="Qwen3-ASR 本地识别", ja="Qwen3-ASR"),
+            available=bool(installed_qwen_asr),
+            models=qwen_asr_models,
+            source_language_order=("auto", "zh", "en", "ja"),
+        ),
         *translation_nodes,
         *cover_nodes,
         {
@@ -775,11 +722,7 @@ def build_node_types(settings: SettingsStore, resources: ResourceManager) -> lis
                         "x-title": _lt("Speech language", zh="配音语言", ja="音声言語"),
                         "x-short-title": _lt("Voice lang", zh="配音语言", ja="音声言語"),
                         "x-optionsFrom": "target_languages",
-                        "x-options": [
-                            {"value": "zh", "label": _LANG_ZH},
-                            {"value": "en", "label": _LANG_EN},
-                            {"value": "ja", "label": _LANG_JA},
-                        ],
+                        "x-options": _lang_options("zh", "en", "ja"),
                     },
                     "voice": {
                         "type": "object",
@@ -938,11 +881,7 @@ def build_node_types(settings: SettingsStore, resources: ResourceManager) -> lis
                         "type": "string",
                         "default": "zh",
                         "x-title": _lt("Alignment language", zh="对齐语言", ja="調整言語"),
-                        "x-options": [
-                            {"value": "zh", "label": _LANG_ZH},
-                            {"value": "en", "label": _LANG_EN},
-                            {"value": "ja", "label": _LANG_JA},
-                        ],
+                        "x-options": _lang_options("zh", "en", "ja"),
                     }
                 },
             },
@@ -1052,22 +991,13 @@ def build_node_types(settings: SettingsStore, resources: ResourceManager) -> lis
                         "type": "string",
                         "default": "auto",
                         "x-title": _lt("Source language", zh="源语言", ja="元の言語"),
-                        "x-options": [
-                            {"value": "auto", "label": _LANG_AUTO},
-                            {"value": "en", "label": _LANG_EN},
-                            {"value": "zh", "label": _LANG_ZH},
-                            {"value": "ja", "label": _LANG_JA},
-                        ],
+                        "x-options": _lang_options("auto", "en", "zh", "ja"),
                     },
                     "targetLanguage": {
                         "type": "string",
                         "default": "zh",
                         "x-title": _lt("Target language", zh="目标语言", ja="翻訳先"),
-                        "x-options": [
-                            {"value": "zh", "label": _LANG_ZH},
-                            {"value": "en", "label": _LANG_EN},
-                            {"value": "ja", "label": _LANG_JA},
-                        ],
+                        "x-options": _lang_options("zh", "en", "ja"),
                     },
                     "renderSubtitles": {
                         "type": "boolean",
@@ -1134,12 +1064,7 @@ def _translate_node_def(
                     "type": "string",
                     "default": "auto",
                     "x-title": _lt("Source language", zh="源语言", ja="元の言語"),
-                    "x-options": [
-                        {"value": "auto", "label": _LANG_AUTO},
-                        {"value": "en", "label": _LANG_EN},
-                        {"value": "zh", "label": _LANG_ZH},
-                        {"value": "ja", "label": _LANG_JA},
-                    ],
+                    "x-options": _lang_options("auto", "en", "zh", "ja"),
                 },
                 "targetLanguage": {
                     "type": "string",
@@ -1147,11 +1072,7 @@ def _translate_node_def(
                     "x-title": _lt("Target language", zh="译文语言", ja="翻訳先"),
                     "x-short-title": _lt("Target", zh="译文语言", ja="翻訳先"),
                     "x-optionsFrom": "target_languages",
-                    "x-options": [
-                        {"value": "zh", "label": _LANG_ZH},
-                        {"value": "en", "label": _LANG_EN},
-                        {"value": "ja", "label": _LANG_JA},
-                    ],
+                    "x-options": _lang_options("zh", "en", "ja"),
                 },
                 "maxCompletionTokens": {
                     "type": "integer",
@@ -1225,10 +1146,7 @@ def _translate_cover_node_def(
                     "type": "string", "default": "zh",
                     "x-title": _lt("Target language", zh="译文语言", ja="翻訳先"),
                     "x-short-title": _lt("Cover lang", zh="封面语言", ja="カバー言語"),
-                    "x-options": [
-                        {"value": "zh", "label": _LANG_ZH}, {"value": "en", "label": _LANG_EN},
-                        {"value": "ja", "label": _LANG_JA},
-                    ],
+                    "x-options": _lang_options("zh", "en", "ja"),
                 },
                 "aspectRatio": {
                     "type": "string", "default": "16:9",

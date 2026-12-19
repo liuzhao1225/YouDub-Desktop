@@ -1,10 +1,4 @@
-"""Original YouDub subtitle sentence splitting, copied verbatim.
-
-Source: /Users/liuzhao/code/youdub-backend/youdub/utils.py
-Commit: 2f30b06902e8ebc7a6469eb74ba0fcc58d279673
-Function source SHA-256 (without final newline): 30a3ce6efac89f855c05041eee2422c6a00364713c1d89e6561f00159fadd4bf
-Only the original pure function is copied; no application initialization runs.
-"""
+"""Subtitle sentence splitting preserving bracketed phrases."""
 
 import re
 from typing import List

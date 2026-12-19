@@ -1,15 +1,12 @@
 import { createStore } from '@/lib/store'
-import type { JsonObject } from '@/plugin/sdk'
-import type { InputFile } from '@/plugin/builtin/workflow-launch'
+import type { InputFile, JsonObject, TaskView } from '@/plugin/contracts'
 import type { Request } from '@/plugin/runtime/types'
-import type { TaskView } from '@/plugin/contracts'
 
 export type NodeOverride = { provider?: { id: string; model?: string; device?: string }; autoContinue?: boolean }
 export type WorkflowRunDraft = { selectedFiles: InputFile[]; sourceUrl: string; proxyPort?: number; runtimeByDocument: Record<string, Record<string, JsonObject>> }
-export type ComposerDraft = { files: Record<string, File>; sourceUrl: string; config: JsonObject }
 export type Submission = { id: string; path: string; body: FormData | string; busy: boolean; error: string; failure?: unknown; task?: TaskView }
-type StudioDraft = { selected: string; selectedGraph: string; draft: WorkflowRunDraft; overrides: Record<string, Record<string, JsonObject>>; nodeOverrides: Record<string, Record<string, NodeOverride>>; composers: Record<string, ComposerDraft>; submissions: Record<string, Submission> }
-const empty = (): StudioDraft => ({ selected: '', selectedGraph: '', draft: { selectedFiles: [], sourceUrl: '', runtimeByDocument: {} }, overrides: {}, nodeOverrides: {}, composers: {}, submissions: {} })
+type StudioDraft = { selected: string; selectedGraph: string; draft: WorkflowRunDraft; overrides: Record<string, Record<string, JsonObject>>; nodeOverrides: Record<string, Record<string, NodeOverride>>; submissions: Record<string, Submission> }
+const empty = (): StudioDraft => ({ selected: '', selectedGraph: '', draft: { selectedFiles: [], sourceUrl: '', runtimeByDocument: {} }, overrides: {}, nodeOverrides: {}, submissions: {} })
 
 /** Owned by the studio plugin so visiting settings retains File objects and task options. */
 export class StudioDraftStore {

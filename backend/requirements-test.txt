@@ -4,7 +4,6 @@
 # are mocked or lazily imported by tests and intentionally do not belong here.
 pydantic
 python-dotenv
-nltk==3.10.3
 numpy
 soundfile
 pytest

@@ -1,5 +1,6 @@
 import { createContext, useContext } from 'react'
-import type { SettingsTab } from '@/components/settings/SettingsModal'
+
+export type SettingsTab = 'general' | 'llm'
 
 export type SettingsFocusSection = 'youtube-cookies' | 'proxy' | 'volcengine'
 

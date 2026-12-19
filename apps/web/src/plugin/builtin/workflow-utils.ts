@@ -1,5 +1,5 @@
 import type { Endpoint, GraphNode, NodeTypeDefinition, WorkflowDocument } from '../contracts'
-import { text } from '../sdk'
+import { text } from '../domain-helpers'
 import { translateMessage, type MessageKey, type Text } from '@/locales'
 
 const templateTitles: Record<string, MessageKey> = {

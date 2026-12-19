@@ -19,13 +19,13 @@ it('retains uncertain submissions and retries their frozen request until explici
   expect(store.getSnapshot().submissions).toEqual({})
 })
 
-it('clears only the graph that started and keeps other workflow configuration and composer files', () => {
-  const store = new StudioDraftStore(), file = new File(['text'], 'draft.txt')
-  store.set('composers', { external: { files: { input: file }, sourceUrl: '', config: { mode: 'keep' } } })
+it('clears only the graph that started and keeps other workflow configuration', () => {
+  const store = new StudioDraftStore()
   store.set('draft', { selectedFiles: [], sourceUrl: 'https://youtu.be/jNQXAC9IVRw', runtimeByDocument: { current: { node: { value: 1 } }, other: { node: { value: 2 } } } })
   store.set('overrides', { current: { node: { value: 1 } }, other: { node: { value: 2 } } })
+  store.set('nodeOverrides', { current: { node: { autoContinue: false } }, other: { node: { autoContinue: true } } })
   store.clearGraph('current')
-  expect(store.getSnapshot().composers.external.files.input).toBe(file)
   expect(store.getSnapshot().draft).toEqual({ selectedFiles: [], sourceUrl: '', runtimeByDocument: { other: { node: { value: 2 } } } })
   expect(store.getSnapshot().overrides).toEqual({ other: { node: { value: 2 } } })
+  expect(store.getSnapshot().nodeOverrides).toEqual({ other: { node: { autoContinue: true } } })
 })

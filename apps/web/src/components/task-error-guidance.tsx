@@ -1,5 +1,5 @@
 import { InlineAlert } from '@/components/inline-alert'
-import { type SettingsTab } from '@/components/settings/SettingsModal'
+import type { SettingsTab } from '@/lib/settings-navigation'
 import { Button } from '@/components/ui/button'
 import { Disclosure } from '@/components/ui/disclosure'
 import { useText } from '@/lib/i18n'

@@ -7,7 +7,8 @@ import userEvent from '@testing-library/user-event'
 import { afterEach, expect, it, vi } from 'vitest'
 import { LanguageProvider } from '@/test/language-provider'
 import { type NodeTypeDefinition, type WorkflowDocument, type WorkflowDocumentRecord } from './sdk'
-import { GraphStudio as GraphStudioView, WorkflowLibrary, WorkflowRoute } from './builtin/workflows'
+import { GraphStudio as GraphStudioView } from './builtin/graph-studio'
+import { WorkflowLibrary, WorkflowRoute } from './builtin/workflows'
 import { bindTestComponent } from './test-bindings'
 const GraphStudio = bindTestComponent(GraphStudioView, ['draftStore', 'request', 'navigate', 'useQuery', 'useSlot', 'useWorkflowDocuments', 'useWorkflowResources'])
 const WorkflowsPage = bindTestComponent(WorkflowLibrary, ['request', 'navigate', 'useWorkflowDocuments'])

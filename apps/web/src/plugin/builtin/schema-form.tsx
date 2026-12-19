@@ -5,30 +5,14 @@ import type { Bindings } from '../sdk'
 import { useId } from 'react'
 import { text, type EditorProps, type JsonObject, type JsonSchema } from '../sdk'
 import { fieldOptions, fieldType, fieldValue } from '@/runtime/schema-fields'
-export { fieldType } from '@/runtime/schema-fields'
 import { useI18n, useText } from '@/lib/i18n'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 
-export function schemaProblems(schema: JsonSchema, path = ''): string[] {
+function schemaProblems(schema: JsonSchema, path = ''): string[] {
   const object = schema as Record<string, unknown>
   if (['oneOf', 'anyOf', 'allOf', '$ref'].some((key) => key in object) || !['object', 'string', 'number', 'integer', 'boolean'].includes(fieldType(schema) ?? (schema.enum ? 'string' : 'object'))) return [path || 'config']
   return Object.entries(schema.properties ?? {}).flatMap(([key, child]) => schemaProblems(child, path ? `${path}.${key}` : key))
-}
-export function defaultConfig(schema: JsonSchema): unknown {
-  if (schema.default !== undefined) return structuredClone(schema.default)
-  if (schema.type === 'object' || schema.properties) return Object.fromEntries(Object.entries(schema.properties ?? {}).filter(([, child]) => child.default !== undefined || child.type === 'object').map(([key, child]) => [key, defaultConfig(child)]))
-  return undefined
-}
-export function validateConfig(schema: JsonSchema, value: unknown, path = ''): string[] {
-  if (schema.type === 'object' || schema.properties) {
-    const object = (value ?? {}) as JsonObject
-    const missing = (schema.required ?? []).filter((key) => object[key] === undefined || object[key] === null || object[key] === '').map((key) => `${path}${key}`)
-    return [...missing, ...Object.entries(schema.properties ?? {}).filter(([key]) => object[key] !== undefined).flatMap(([key, child]) => validateConfig(child, object[key], `${path}${key}.`))]
-  }
-  if (schema.enum && !schema.enum.includes(value)) return [path.replace(/\.$/, '')]
-  if (typeof value === 'number' && ((schema.minimum !== undefined && value < schema.minimum) || (schema.maximum !== undefined && value > schema.maximum))) return [path.replace(/\.$/, '')]
-  return []
 }
 function Fields({ schema, value, onChange, readOnly, prefix = '', model }: EditorProps & { prefix?: string; model?: Record<string, unknown> }) {
   const { language } = useI18n(), tx = useText()
@@ -52,7 +36,4 @@ export function ConfigEditor({ ownerId, useSlot, ...props }: EditorProps & { own
   const unsupported = schemaProblems(props.schema)
   if (unsupported.length) return <InlineAlert>{tx('schema.form.plugin.editor.required', { fields: unsupported.join(', ') })}</InlineAlert>
   return <Fields {...props} />
-}
-export function useEditorSupported(useSlot: Bindings<'useSlot'>['useSlot'], ownerId: string, schema: JsonSchema) {
-  return useSlot('config.editors').some((entry) => entry.id === ownerId) || schemaProblems(schema).length === 0
 }

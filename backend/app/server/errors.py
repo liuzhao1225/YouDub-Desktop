@@ -2,54 +2,22 @@
 
 from __future__ import annotations
 
-from typing import Any
-
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
-from ..v1.errors import ApiError
+from ..v1.errors import AppError, OperationCancelledError
 
 
-class AppError(Exception):
-    """Structured HTTP error emitted using the standard YouDub error envelope."""
-
-    def __init__(
-        self,
-        status_code: int,
-        code: str,
-        message: str,
-        details: Any = None,
-    ) -> None:
-        super().__init__(message)
-        self.status_code = status_code
-        self.code = code
-        self.message = message
-        self.details = details
-
-    def to_payload(self) -> dict[str, Any]:
-        error: dict[str, Any] = {"code": self.code, "message": self.message}
-        if self.details is not None:
-            error["details"] = self.details
-        return {"error": error}
-
-
-class TaskCancelledError(Exception):
-    """Raised internally when an active task is cancelled."""
-
+class TaskCancelledError(OperationCancelledError):
     def __init__(self, message: str = "Task cancelled.") -> None:
-        super().__init__(message)
-        self.message = message
+        super().__init__(message=message)
 
 
 def install_error_handlers(app: FastAPI) -> None:
     @app.exception_handler(AppError)
     async def _handle_app_error(_request: Request, exc: AppError) -> JSONResponse:
         return JSONResponse(status_code=exc.status_code, content=exc.to_payload())
-
-    @app.exception_handler(ApiError)
-    async def _handle_api_error(_request: Request, exc: ApiError) -> JSONResponse:
-        return JSONResponse(status_code=exc.status_code, content=exc.content)
 
     @app.exception_handler(RequestValidationError)
     async def _handle_validation_error(

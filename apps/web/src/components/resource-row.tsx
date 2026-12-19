@@ -6,10 +6,10 @@ import { useText } from '@/lib/i18n'
 import { cn } from '@/lib/utils'
 import type { MessageKey } from '@/locales'
 import type { ResourceAction, ResourceEntry } from '@/runtime/setup-contracts'
+import { ENV_DISPLAY_NAMES } from '@/lib/resource-state'
 import { Progress } from './ui/progress'
 import { sizeLabel } from '@/lib/format'
 
-const names: Record<string, MessageKey> = { acceleration: 'resource.inference', dependencies: 'resource.pythonDeps', resources: 'setup.resources', 'youdub.download': 'resource.videoDownload' }
 const purposes: Record<string, MessageKey> = { whisper: 'setup.whisper', qwen_asr: 'setup.qwen_asr', voxcpm: 'setup.voxcpm', voxcpm_mlx: 'setup.voxcpm', demucs: 'setup.demucs', qwen: 'setup.qwen' }
 const icons = { prepare: Download, retry: RotateCcw, pause: Pause, resume: Play }
 export function ResourceRow({
@@ -38,7 +38,7 @@ export function ResourceRow({
   onAction?: (action: ResourceAction, entry: ResourceEntry) => void
 }) {
   const tx = useText()
-  const name = names[entry.id] ? tx(names[entry.id]) : entry.name
+  const name = ENV_DISPLAY_NAMES[entry.id] ? tx(ENV_DISPLAY_NAMES[entry.id]) : entry.name
   const inProgress = entry.status === 'preparing' || entry.status === 'checking'
   const failed = entry.status === 'failed' || entry.status === 'blocked'
   const progress = entry.progress
@@ -108,7 +108,7 @@ export function ResourceRow({
     </div>
     {children}
     {entry.error && <p className="line-clamp-3 break-words text-xs text-status-danger-fg">{errorSummary}</p>}
-    {entry.status === 'blocked' && entry.dependencies.length > 0 && <div className="flex flex-wrap gap-2 text-xs">{entry.dependencies.map(id => <a key={id} className="text-link hover:underline" href={`#resource-${id}`}>{tx('resource.dependency', { name: names[id] ? tx(names[id]) : id === 'python' ? 'Python' : id === 'ffmpeg' ? 'FFmpeg' : id })}</a>)}</div>}
+    {entry.status === 'blocked' && entry.dependencies.length > 0 && <div className="flex flex-wrap gap-2 text-xs">{entry.dependencies.map(id => <a key={id} className="text-link hover:underline" href={`#resource-${id}`}>{tx('resource.dependency', { name: ENV_DISPLAY_NAMES[id] ? tx(ENV_DISPLAY_NAMES[id]) : id === 'python' ? 'Python' : id === 'ffmpeg' ? 'FFmpeg' : id })}</a>)}</div>}
     {showProgress && <div className="space-y-1"><Progress value={progress.total > 0 ? progress.received / progress.total : undefined} label={tx('setup.modelProgress', { model: name })} paused={entry.status === 'paused'} /><p className="text-xs tabular-nums text-muted-foreground">{sizeLabel(progress.received)}{progress.total > 0 && <> / {sizeLabel(progress.total)}</>}{entry.phase === 'downloading' && progress.speed ? ` · ${sizeLabel(progress.speed)}/s` : ''}</p></div>}
     {showDiagnostics && <Disclosure contained={false} title={tx('settings.resources.diagnostics')}><div className="mt-2 space-y-1 break-words">{entry.error && <pre tabIndex={0} aria-label={`${tx('settings.resources.diagnostics')} ${name}`} className="max-h-64 overflow-auto whitespace-pre-wrap break-words font-sans">{entry.error}</pre>}{entry.detail && entry.detail !== entry.error && <p className="whitespace-pre-wrap">{entry.detail}</p>}{entry.source && <p>{entry.source}</p>}{progress && !showProgress && <p>{sizeLabel(progress.received)}{progress.total > 0 && <> / {sizeLabel(progress.total)}</>}</p>}</div></Disclosure>}
   </div>

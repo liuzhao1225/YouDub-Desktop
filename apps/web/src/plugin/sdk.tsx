@@ -38,6 +38,6 @@ export type SlotMap = {
   'workflow.node.editors': { id: string; component: ComponentType<NodeEditorProps> }
   'workflow.node.details': { id: string; component: ComponentType<NodeDetailProps> }
 }
-export { Link } from '@/runtime/features'
+export { Link } from '@/runtime/navigation'
 
-export {text,matchRoute} from './domain-helpers'
+export { text, matchRoute } from './domain-helpers'

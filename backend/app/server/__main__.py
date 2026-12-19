@@ -26,7 +26,10 @@ def main(argv: list[str] | None = None) -> int:
         os.environ["YOUDUB_CONFIG_DIR"] = str(args.config_dir.expanduser().resolve())
 
     app = create_app(config_dir=args.config_dir, web_dist=args.web_dist)
-    uvicorn.run(app, host=args.host, port=args.port, log_level="warning")
+    config = uvicorn.Config(app, host=args.host, port=args.port, log_level="warning")
+    server = uvicorn.Server(config)
+    app.state.request_shutdown = lambda: setattr(server, "should_exit", True)
+    server.run()
     return 0
 
 

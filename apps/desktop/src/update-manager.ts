@@ -23,10 +23,10 @@ export interface UpdaterLike {
   } | null>
   downloadUpdate(): Promise<unknown>
   quitAndInstall(isSilent?: boolean, isForceRunAfter?: boolean): void
-  on(event: 'download-progress', listener: (info: { readonly percent?: number }) => void): unknown
+  on(event: 'download-progress', listener: (info: { readonly percent?: number; readonly version?: string }) => void): unknown
   on(event: 'update-downloaded', listener: (info: { readonly version?: string }) => void): unknown
   on(event: 'error', listener: (error: Error) => void): unknown
-  off(event: 'download-progress', listener: (info: { readonly percent?: number }) => void): unknown
+  off(event: 'download-progress', listener: (info: { readonly percent?: number; readonly version?: string }) => void): unknown
   off(event: 'update-downloaded', listener: (info: { readonly version?: string }) => void): unknown
   off(event: 'error', listener: (error: Error) => void): unknown
 }
@@ -79,21 +79,26 @@ export class DesktopUpdateManager {
   private installPhase: 'idle' | 'confirming' | 'stopped' | 'failed' = 'idle'
   private checkPromise: Promise<DesktopUpdateState> | undefined
   private downloadPromise: Promise<void> | undefined
+  private reportedVersion?: string
   private lastUpdaterError: Error | undefined
   private disposed = false
   private pollTimer: ReturnType<typeof setTimeout> | undefined
   private nextCheckAt = 0
 
-  private readonly onDownloadProgress = (info: { readonly percent?: number }): void => {
-    if (this.disposed || this.installPhase !== 'idle' || this.state.status !== 'downloading') return
+  private readonly onDownloadProgress = (info: { readonly percent?: number; readonly version?: string }): void => {
+    if (this.disposed || this.lastUpdaterError || this.state.status !== 'downloading') return
+    if (info.version !== undefined && info.version.trim() !== this.state.version) return
     const numeric = typeof info?.percent === 'number' && Number.isFinite(info.percent) ? info.percent : 0
     const percent = Math.max(0, Math.min(100, Math.round(numeric)))
     if (this.state.percent === percent) return
     this.setState({ status: 'downloading', version: this.state.version, percent })
   }
 
+  // Events may arrive late, even during a retry. Only the current download promise
+  // can authorize installation. Check the reported version when it settles.
   private readonly onUpdateDownloaded = (info: { readonly version?: string }): void => {
-    this.finishDownload(info?.version)
+    if (this.disposed || this.lastUpdaterError || this.state.status !== 'downloading') return
+    if (this.reportedVersion !== this.state.version && info.version) this.reportedVersion = info.version.trim()
   }
 
   private readonly onUpdaterError = (error: Error): void => {
@@ -269,30 +274,28 @@ export class DesktopUpdateManager {
     this.lastUpdaterError = undefined
     this.setState({ status: 'downloading', version, percent: 0 })
 
-    this.downloadPromise = (async () => {
-      try {
-        await updater.downloadUpdate()
-        if (this.disposed) return
-        if (this.lastUpdaterError) throw this.lastUpdaterError
-        this.finishDownload(version)
-      } catch (error) {
-        if (this.disposed) return
-        const message = formatErrorMessage(error)
-        this.downloadFailed = true
-        console.error(`[updater] Update download failed (${version}): ${message}`)
-        this.setState({ status: 'error', version, error: message })
-      } finally {
-        this.downloadPromise = undefined
-      }
-    })()
+    this.reportedVersion = undefined
+    this.downloadPromise = this.download(updater, version).finally(() => {
+      this.downloadPromise = undefined
+    })
   }
 
-  private finishDownload(version?: string): void {
-    if (this.disposed || this.state.status === 'downloaded') return
-    const resolved = version?.trim() || this.state.version
-    this.downloadFailed = false
-    this.setState({ status: 'downloaded', version: resolved })
-    if (resolved) this.options.onReady?.(resolved)
+  private async download(updater: UpdaterLike, version: string): Promise<void> {
+    try {
+      await updater.downloadUpdate()
+      if (this.disposed) return
+      if (this.lastUpdaterError) throw this.lastUpdaterError
+      const actual = this.reportedVersion
+      if (actual !== undefined && actual !== version) throw new Error(`Expected update ${version}, received ${actual}`)
+      this.setState({ status: 'downloaded', version })
+      this.options.onReady?.(version)
+    } catch (error) {
+      if (this.disposed) return
+      const message = formatErrorMessage(error)
+      this.downloadFailed = true
+      console.error(`[updater] Update download failed (${version}): ${message}`)
+      this.setState({ status: 'error', version, error: message })
+    }
   }
 
   private handlePostStopInstallError(error: unknown): void {

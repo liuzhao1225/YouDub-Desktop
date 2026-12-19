@@ -1,4 +1,5 @@
 import { assetUrl } from './asset-url'
+import { getDesktopBridge } from './desktop-bridge'
 import { responseBody } from '@/runtime/http'
 import type { Request as ApiRequest } from '@/plugin/runtime/types'
 
@@ -12,8 +13,9 @@ export type ServerEvent =
 
 export function createApiRequest(): ApiRequest {
   return async function apiRequest<T>(path: string, init: RequestInit = {}): Promise<T> {
-    const token = typeof window !== 'undefined' ? window.youdubDesktop?.authToken : undefined
-    const backendUrl = typeof window !== 'undefined' ? window.youdubDesktop?.backendUrl?.replace(/\/+$/, '') : undefined
+    const bridge = getDesktopBridge()
+    const token = bridge?.authToken
+    const backendUrl = bridge?.backendUrl?.replace(/\/+$/, '')
     const base = backendUrl && path.startsWith('/api/')
       ? `${backendUrl}${path}`
       : path
@@ -90,13 +92,19 @@ export class EventStreamClient {
     const set = this.listeners.get(eventType) ?? new Set()
     set.add(listener)
     this.listeners.set(eventType, set)
-    return () => { set.delete(listener) }
+    return () => {
+      set.delete(listener)
+      if (set.size === 0) this.listeners.delete(eventType)
+    }
   }
 
   onTaskLog(taskId: string, listener: (chunk: string) => void): () => void {
     const set = this.logListeners.get(taskId) ?? new Set()
     set.add(listener)
     this.logListeners.set(taskId, set)
-    return () => { set.delete(listener) }
+    return () => {
+      set.delete(listener)
+      if (set.size === 0) this.logListeners.delete(taskId)
+    }
   }
 }

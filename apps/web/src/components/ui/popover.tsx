@@ -17,6 +17,6 @@ export function FieldPopover({ label, trigger, disabled, className, children }: 
       {trigger}
     </Button>
   }>
-    <div role="group" aria-label={label} className="yd-quick-fields">{children}</div>
+    <div role="group" aria-label={label}>{children}</div>
   </Menu>
 }

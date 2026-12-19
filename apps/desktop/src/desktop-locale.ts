@@ -25,6 +25,7 @@ export interface DesktopMessages {
   exitApplicationButton: string
 
   quitActiveTasksMessage: string
+  quitUnknownTasksMessage: string
   quitActiveTasksDetail: string
   quitButton: string
   cancelButton: string
@@ -55,6 +56,7 @@ const MESSAGES: Record<DesktopLocaleId, DesktopMessages> = {
     updateCloseButton: '关闭',
     exitApplicationButton: '退出应用',
 
+    quitUnknownTasksMessage: '无法确认是否有任务正在运行',
     quitActiveTasksMessage: '仍有任务正在运行或排队中',
     quitActiveTasksDetail: '现在退出 YouDub 将中断正在进行的任务。',
     quitButton: '仍然退出',
@@ -84,6 +86,7 @@ const MESSAGES: Record<DesktopLocaleId, DesktopMessages> = {
     updateCloseButton: 'Close',
     exitApplicationButton: 'Quit YouDub',
 
+    quitUnknownTasksMessage: 'Could not verify whether tasks are running',
     quitActiveTasksMessage: 'Tasks are still running or queued',
     quitActiveTasksDetail: 'Quitting YouDub now will interrupt active tasks.',
     quitButton: 'Quit',
@@ -113,6 +116,7 @@ const MESSAGES: Record<DesktopLocaleId, DesktopMessages> = {
     updateCloseButton: '閉じる',
     exitApplicationButton: 'YouDub を終了',
 
+    quitUnknownTasksMessage: 'タスクの実行状況を確認できません',
     quitActiveTasksMessage: '実行中または待機中のタスクがあります',
     quitActiveTasksDetail: '今すぐ YouDub を終了すると、進行中のタスクが中断されます。',
     quitButton: '終了',

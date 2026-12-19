@@ -13,6 +13,7 @@ import soundfile as sf
 
 from backend.app.config import ffmpeg_binary
 from backend.app.v1 import export, media
+from backend.app.v1.subtitles import format_srt_ms
 from backend.app.v1.contracts import TaskConfig
 from backend.app.v1.errors import ApiError, OperationCancelledError
 from backend.app.v1.steps import StageContext
@@ -53,7 +54,7 @@ def test_srt_splits_display_only_preserves_inputs_and_joins_translation_by_id(mo
         Path(command[-1]).write_bytes(b"rendered-video")
         return subprocess.CompletedProcess(command, 0, "", "")
 
-    monkeypatch.setattr(media, "_run_media", render)
+    monkeypatch.setattr(media, "run_media", render)
     result = export.run(context, lambda value, message: None, output_dir=context.work_dir / "output")
     assert result.output_files["source_subtitles"].read_text() == (
         "1\n00:00:00,000 --> 00:00:00,200\nHello\n\n"
@@ -85,7 +86,7 @@ def test_invalid_translation_is_rejected_before_rendering(monkeypatch, context, 
     data = json.loads(path.read_text())
     change(data)
     path.write_text(json.dumps(data))
-    monkeypatch.setattr(media, "_run_media", lambda *args, **kwargs: pytest.fail("invalid input reached FFmpeg"))
+    monkeypatch.setattr(media, "run_media", lambda *args, **kwargs: pytest.fail("invalid input reached FFmpeg"))
     with pytest.raises(ApiError) as error:
         export.run(context, lambda value, message: None, output_dir=context.work_dir / "output")
     assert error.value.content["error"]["code"] == "INVALID_PROVIDER_RESULT"
@@ -101,7 +102,7 @@ def test_dubbing_requires_mix_artifacts(context, mode):
 
 @pytest.mark.parametrize("returncode,code", [(1, "INTERNAL_ERROR"), (0, "STAGE_OUTPUT_MISSING")])
 def test_render_failure_is_not_reported_as_completion(monkeypatch, context, returncode, code):
-    monkeypatch.setattr(media, "_run_media", lambda command, **kwargs:
+    monkeypatch.setattr(media, "run_media", lambda command, **kwargs:
                         subprocess.CompletedProcess(command, returncode, "", "private/path/source.mp4"))
     with pytest.raises(ApiError) as error:
         export.run(context, lambda value, message: None, output_dir=context.work_dir / "output")
@@ -157,7 +158,7 @@ def test_dubbing_outputs_use_the_final_wav_and_separate_subtitle_timelines(monke
         Path(command[-1]).write_bytes(b"rendered-video")
         return subprocess.CompletedProcess(command, 0, "", "")
 
-    monkeypatch.setattr(media, "_run_media", render)
+    monkeypatch.setattr(media, "run_media", render)
     result = export.run(context, lambda value, message: None, output_dir=context.work_dir / "output")
     expected = {"video", "audio"} | ({"source_subtitles", "translated_subtitles"} if mode == "both" else set())
     assert set(result.output_files) == expected
@@ -166,7 +167,7 @@ def test_dubbing_outputs_use_the_final_wav_and_separate_subtitle_timelines(monke
     assert [command[index + 1] for index, value in enumerate(command) if value == "-map"] == ["0:v:0", "1:a:0"]
     assert str(result.output_files["audio"].resolve()) in command
     if mode == "both":
-        assert f"00:00:00,650 --> {export._srt_time(source_end_ms)}" in result.output_files["source_subtitles"].read_text()
+        assert f"00:00:00,650 --> {format_srt_ms(source_end_ms)}" in result.output_files["source_subtitles"].read_text()
         translated = result.output_files["translated_subtitles"].read_text()
         assert "00:00:00,000 --> 00:00:00,320\n你好，世界" in translated
         assert "00:00:00,720 --> 00:00:00,980\n结束了" in translated
@@ -235,7 +236,7 @@ def test_complete_utterance_produces_multiple_cues_inside_its_final_dubbed_span(
         Path(command[-1]).write_bytes(b"rendered-video")
         return subprocess.CompletedProcess(command, 0, "", "")
 
-    monkeypatch.setattr(media, "_run_media", render)
+    monkeypatch.setattr(media, "run_media", render)
     result = export.run(context, lambda *args: None, output_dir=context.work_dir / "output")
     blocks = result.output_files["translated_subtitles"].read_text().strip().split("\n\n")
     assert [block.splitlines()[2] for block in blocks] == [
@@ -295,7 +296,7 @@ def test_qwen_export_changes_only_translated_cue_times_and_preserves_final_audio
         return subprocess.CompletedProcess(command, 0, "", "")
 
     monkeypatch.setattr(forced_alignment, "available_models", lambda: [forced_alignment.MODEL_NAME])
-    monkeypatch.setattr(media, "_run_media", infer_and_render)
+    monkeypatch.setattr(media, "run_media", infer_and_render)
     from backend.app.v1.segments import Transcript, Translation
     transcript = Transcript.model_validate_json(context.input_files["transcript"].read_text())
     translation = Translation.model_validate_json(context.input_files["translation"].read_text()).match(transcript)
@@ -383,8 +384,8 @@ def test_real_export_preserves_video_tail_and_first_audio_and_burns_tail_subtitl
     ], check=True, capture_output=True)
     digest = hashlib.sha256(source.read_bytes()).digest()
     result = export.run(context, lambda value, message: None, output_dir=context.work_dir / "output")
-    assert f"00:00:00,650 --> {export._srt_time(source_end_ms)}" in result.output_files["source_subtitles"].read_text()
-    assert f"00:00:00,650 --> {export._srt_time(source_end_ms)}" in result.output_files["translated_subtitles"].read_text()
+    assert f"00:00:00,650 --> {format_srt_ms(source_end_ms)}" in result.output_files["source_subtitles"].read_text()
+    assert f"00:00:00,650 --> {format_srt_ms(source_end_ms)}" in result.output_files["translated_subtitles"].read_text()
     video = result.output_files["video"]
     output_info = json.loads(subprocess.run([
         media.ffprobe_binary(), "-v", "error", "-show_streams", "-show_format", "-of", "json", str(video),
@@ -417,7 +418,7 @@ def test_real_export_preserves_video_tail_and_first_audio_and_burns_tail_subtitl
     # A nonempty last frame with changed pixels proves the last cue was burned
     # through the end of the clip, beyond merely writing a valid SRT file.
     assert sum(output_frame) > sum(source_frame) + 200
-    assert f"{export._srt_time(source_end_ms)}\n结束了" in result.output_files["translated_subtitles"].read_text()
+    assert f"{format_srt_ms(source_end_ms)}\n结束了" in result.output_files["translated_subtitles"].read_text()
 
 
 @pytest.mark.parametrize("cues", [
@@ -429,7 +430,7 @@ def test_real_export_preserves_video_tail_and_first_audio_and_burns_tail_subtitl
 ])
 def test_external_aligned_cues_must_preserve_full_translation_and_video_timeline(monkeypatch, context, cues):
     context = add_dubbing(context, "both")
-    monkeypatch.setattr(media, "_run_media", lambda *_args, **_kwargs: pytest.fail("invalid cues must not render"))
+    monkeypatch.setattr(media, "run_media", lambda *_args, **_kwargs: pytest.fail("invalid cues must not render"))
     with pytest.raises(ApiError) as error:
         export.run(context, lambda *_: None, output_dir=context.work_dir / "output", prepared_cues=cues)
     assert error.value.content["error"]["code"] == "INVALID_PROVIDER_RESULT"
@@ -440,7 +441,7 @@ def test_external_aligned_cues_must_preserve_full_translation_and_video_timeline
 def audio_only_context(context, monkeypatch):
     del context.input_files["video"]
     context.input_files["media_info"].write_text(json.dumps({"duration_ms": 1000, "audio_codec": "aac"}))
-    monkeypatch.setattr(media, "_run_media", lambda *args, **kwargs: pytest.fail("Audio-only export invoked FFmpeg"))
+    monkeypatch.setattr(media, "run_media", lambda *args, **kwargs: pytest.fail("Audio-only export invoked FFmpeg"))
     return context
 
 
@@ -466,8 +467,8 @@ def test_audio_only_export_produces_requested_files(audio_only_context, mode):
         )
         first_end, last_start, last_end = (320, 720, 980) if mode == "both" else (400, 650, 1000)
         assert expected["translated_subtitles"].read_text() == (
-            f"1\n00:00:00,000 --> {export._srt_time(first_end)}\n你好，世界\n\n"
-            f"2\n{export._srt_time(last_start)} --> {export._srt_time(last_end)}\n结束了\n"
+            f"1\n00:00:00,000 --> {format_srt_ms(first_end)}\n你好，世界\n\n"
+            f"2\n{format_srt_ms(last_start)} --> {format_srt_ms(last_end)}\n结束了\n"
         )
     assert result.output_files == expected
     assert set(output.iterdir()) == set(expected.values())
@@ -558,7 +559,7 @@ def test_hardware_encoder_failure_cleans_partial_file_and_falls_back_to_libx264(
         out.write_bytes(b"clean-cpu-video")
         return subprocess.CompletedProcess(command, 0, "", "")
 
-    monkeypatch.setattr(media, "_run_media", fake_run_media)
+    monkeypatch.setattr(media, "run_media", fake_run_media)
     result = export.run(context, lambda *_: None, output_dir=context.work_dir / "output")
     assert [cmd[cmd.index("-c:v") + 1] for cmd in attempts] == ["h264_nvenc", "libx264"]
     assert result.output_files["video"].read_bytes() == b"clean-cpu-video"
@@ -572,7 +573,7 @@ def test_hardware_encoder_cancellation_does_not_fall_back_to_cpu(monkeypatch, co
         attempts.append(command[command.index("-c:v") + 1])
         raise OperationCancelledError("export cancelled")
 
-    monkeypatch.setattr(media, "_run_media", fake_run_media)
+    monkeypatch.setattr(media, "run_media", fake_run_media)
     with pytest.raises(OperationCancelledError):
         export.run(context, lambda *_: None, output_dir=context.work_dir / "output")
     assert attempts == ["h264_nvenc"]
@@ -635,7 +636,7 @@ def test_export_without_translation_burns_source_srt_or_skips_burn_when_disabled
         Path(command[-1]).write_bytes(b"rendered-source-video")
         return subprocess.CompletedProcess(command, 0, "", "")
 
-    monkeypatch.setattr(media, "_run_media", fake_run_media)
+    monkeypatch.setattr(media, "run_media", fake_run_media)
 
     res_burn = export.run(ctx, lambda *_: None, output_dir=ctx.work_dir / "out_burn", burn_subtitles=True)
     assert set(res_burn.output_files) == {"source_subtitles", "video"}

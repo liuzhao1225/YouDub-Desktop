@@ -9,8 +9,7 @@ import pytest
 
 from backend.app.server.errors import AppError
 from backend.app.server.whisper_resegment import parse_srt_transcript, parse_srt_translation, resegment_whisper
-from backend.app.v1 import asr
-from backend.app.v1.segments import Transcript, Translation
+from backend.app.v1.segments import Transcript, Translation, normalize_asr_result
 
 
 def test_resegment_whisper_splits_english_into_sentences_and_preserves_word_contract():
@@ -38,7 +37,7 @@ def test_resegment_whisper_splits_english_into_sentences_and_preserves_word_cont
             }
         ],
     }
-    normalized = asr.normalize_result(raw)
+    normalized = normalize_asr_result(raw)
     resegmented = resegment_whisper(raw["text"], normalized)
     validated = Transcript.model_validate(resegmented)
     assert [s.text.strip() for s in validated.segments] == [
@@ -72,7 +71,7 @@ def test_resegment_merges_zero_duration_sentence_into_nearest_neighbor():
             }
         ],
     }
-    normalized = asr.normalize_result(raw)
+    normalized = normalize_asr_result(raw)
     resegmented = resegment_whisper(raw["text"], normalized)
     validated = Transcript.model_validate(resegmented)
     assert len(validated.segments) == 2
@@ -83,7 +82,7 @@ def test_resegment_real_issue_184_fixtures():
     fixtures_dir = Path(__file__).resolve().parents[1] / "fixtures"
     for name in ("asr_issue_184.json", "asr_issue_184_english.json"):
         raw = json.loads((fixtures_dir / name).read_text(encoding="utf-8"))
-        normalized = asr.normalize_result(raw)
+        normalized = normalize_asr_result(raw)
         raw_text = raw.get("text") or "".join(s["text"] for s in raw["segments"])
         resegmented = resegment_whisper(raw_text, normalized)
         validated = Transcript.model_validate(resegmented)
@@ -265,3 +264,98 @@ def test_parse_srt_translation_rejects_blank_target_language():
         parse_srt_translation(zh_srt, transcript, target_language="   ")
     assert exc_info.value.status_code == 422
     assert exc_info.value.code == "INVALID_SUBTITLES"
+
+
+def test_resegment_never_merges_across_distinct_speakers():
+    # 1. Sentence splitter sees "Hello world." as one sentence, but words belong to two speakers.
+    transcript = {
+        "detected_language": "en",
+        "segments": [
+            {
+                "id": "segment-000001",
+                "start_ms": 0,
+                "end_ms": 1000,
+                "text": "Hello",
+                "speaker_id": "spk-1",
+                "words": [{"text": "Hello", "start_ms": 0, "end_ms": 1000}],
+            },
+            {
+                "id": "segment-000002",
+                "start_ms": 1100,
+                "end_ms": 2200,
+                "text": " world. Next sentence.",
+                "speaker_id": "spk-2",
+                "words": [
+                    {"text": " world.", "start_ms": 1100, "end_ms": 1500},
+                    {"text": " Next", "start_ms": 1600, "end_ms": 1900},
+                    {"text": " sentence.", "start_ms": 1900, "end_ms": 2200},
+                ],
+            },
+        ],
+    }
+    result = resegment_whisper("Hello world. Next sentence.", transcript)
+    validated = Transcript.model_validate(result)
+    assert [(s.speaker_id, s.text.strip()) for s in validated.segments] == [
+        ("spk-1", "Hello"),
+        ("spk-2", "world."),
+        ("spk-2", "Next sentence."),
+    ]
+
+    # 2. Zero-duration and overlapping tail segments must also never merge across distinct speakers.
+    overlap_transcript = {
+        "detected_language": "en",
+        "segments": [
+            {
+                "id": "segment-000001",
+                "start_ms": 0,
+                "end_ms": 1000,
+                "text": "First.",
+                "speaker_id": "spk-1",
+                "words": [{"text": "First.", "start_ms": 0, "end_ms": 1000}],
+            },
+            {
+                "id": "segment-000002",
+                "start_ms": 1000,
+                "end_ms": 1000,
+                "text": " Wait.",
+                "speaker_id": "spk-2",
+                "words": [{"text": " Wait.", "start_ms": 1000, "end_ms": 1000}],
+            },
+        ],
+    }
+    overlap_res = resegment_whisper("First. Wait.", overlap_transcript)
+    overlap_validated = Transcript.model_validate(overlap_res)
+    assert [(s.speaker_id, s.text.strip()) for s in overlap_validated.segments] == [
+        ("spk-1", "First."),
+        ("spk-2", "Wait."),
+    ]
+    assert overlap_validated.segments[-1].end_ms <= 1000
+
+    # 3. Cross-speaker tail overlap (A 0..1000, B 900..1000) stays within audio duration (<= 1000).
+    tail_overlap = {
+        "detected_language": "en",
+        "segments": [
+            {
+                "id": "segment-000001",
+                "start_ms": 0,
+                "end_ms": 1000,
+                "text": "Speaker A.",
+                "speaker_id": "spk-A",
+                "words": [{"text": "Speaker A.", "start_ms": 0, "end_ms": 1000}],
+            },
+            {
+                "id": "segment-000002",
+                "start_ms": 900,
+                "end_ms": 1000,
+                "text": "Speaker B.",
+                "speaker_id": "spk-B",
+                "words": [{"text": "Speaker B.", "start_ms": 900, "end_ms": 1000}],
+            },
+        ],
+    }
+    tail_res = resegment_whisper("Speaker A. Speaker B.", tail_overlap)
+    tail_validated = Transcript.model_validate(tail_res)
+    assert [(s.speaker_id, s.start_ms, s.end_ms) for s in tail_validated.segments] == [
+        ("spk-A", 0, 900),
+        ("spk-B", 900, 1000),
+    ]

@@ -1,37 +1,17 @@
-import { createContext, useContext, useSyncExternalStore, type AnchorHTMLAttributes, type FocusEvent, type MouseEvent, type PointerEvent, type ReactNode } from 'react'
+import { createContext, useContext, useSyncExternalStore, type ReactNode } from 'react'
 import type { ClientBindings, SlotMap, UseQuery } from '@/plugin/sdk'
 import type { Request as ApiRequest } from '@/plugin/runtime/types'
 import type { WorkflowDocument } from '@/plugin/contracts'
+import { matchRoute } from '@/plugin/domain-helpers'
 import { QueryClient, QueryResource, type WorkflowDocuments } from '@/plugin/runtime/query'
 import { ResourcesController, WorkflowResourceChecks, changesResources } from '@/plugin/runtime/workflow-resources'
 import { StudioDraftStore } from '@/runtime/studio-draft'
 import { EventStreamClient } from '@/lib/api'
 import { preloadRouteChunks } from '@/lib/route-preload'
+import { EventsContext, type NavigateFn } from './navigation'
 
-export type NavigateFn = (path: string) => void
-export const NavigationContext = createContext<NavigateFn>(() => {})
-export const PrefetchContext = createContext<(href: string) => void>(() => {})
-
-export function Link({ href, onClick, onPointerEnter, onFocus, target, rel, ...rest }: { href: string } & Omit<AnchorHTMLAttributes<HTMLAnchorElement>, 'href'>) {
-  const navigate = useContext(NavigationContext)
-  const prefetch = useContext(PrefetchContext)
-  function handleClick(event: MouseEvent<HTMLAnchorElement>) {
-    onClick?.(event)
-    if (event.defaultPrevented || target === '_blank' || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0) return
-    if (/^(?:https?:|mailto:|tel:)/i.test(href)) return
-    event.preventDefault()
-    navigate(href)
-  }
-  function handlePointerEnter(event: PointerEvent<HTMLAnchorElement>) {
-    onPointerEnter?.(event)
-    if (target !== '_blank' && !/^(?:https?:|mailto:|tel:)/i.test(href)) prefetch(href)
-  }
-  function handleFocus(event: FocusEvent<HTMLAnchorElement>) {
-    onFocus?.(event)
-    if (target !== '_blank' && !/^(?:https?:|mailto:|tel:)/i.test(href)) prefetch(href)
-  }
-  return <a href={href} target={target} rel={rel} onClick={handleClick} onPointerEnter={handlePointerEnter} onFocus={handleFocus} {...rest} />
-}
+const NOOP_SUBSCRIBE = () => () => {}
+const ZERO_SNAPSHOT = () => 0
 
 export type SlotRegistry = {
   list<K extends keyof SlotMap>(slot: K): SlotMap[K][]
@@ -47,9 +27,6 @@ export function createFeatures(
   events?: EventStreamClient,
 ): ClientBindings {
   const queries = new Map<string, QueryResource<unknown>>()
-  const resourceChecks = new WorkflowResourceChecks(rawRequest, () => {
-    window.dispatchEvent(new CustomEvent('youdub:resources-ready'))
-  })
   const resourcesController = new ResourcesController(rawRequest)
 
   // Coalesce synchronous same-turn invalidations so each subscribed resource refreshes once per microtask.
@@ -66,6 +43,10 @@ export function createFeatures(
       batch.forEach((resource) => resource.refresh())
     })
   }
+
+  const resourceChecks = new WorkflowResourceChecks(rawRequest, () => {
+    refreshQueries((p) => p.startsWith('/api/node-types'))
+  })
 
   const request: ApiRequest = async <T,>(path: string, init?: RequestInit) => {
     const result = await rawRequest<T>(path, init)
@@ -85,7 +66,7 @@ export function createFeatures(
         refreshQueries((p) => p.startsWith('/api/tasks'))
       }
       if (path.startsWith('/api/workflow-documents')) {
-        refreshQueries((p) => p.startsWith('/api/workflow-documents'))
+        refreshQueries((p) => p.startsWith('/api/workflow-documents') || p === 'workflow-documents')
       }
     }
     return result
@@ -160,14 +141,14 @@ export function createFeatures(
       getQuery('/api/tasks?limit=20&offset=0').prefetch()
       return
     }
-    const taskNodeMatch = /^\/tasks\/([^/]+)\/nodes\/([^/]+)$/.exec(pathname)
-    if (taskNodeMatch) {
-      getQuery(`/api/tasks/${encodeURIComponent(decodeURIComponent(taskNodeMatch[1]))}/nodes/${encodeURIComponent(decodeURIComponent(taskNodeMatch[2]))}`).prefetch()
+    const taskNodeParams = matchRoute(pathname, '/tasks/:id/nodes/:nodeId')
+    if (taskNodeParams) {
+      getQuery(`/api/tasks/${encodeURIComponent(taskNodeParams.id)}/nodes/${encodeURIComponent(taskNodeParams.nodeId)}`).prefetch()
       return
     }
-    const taskMatch = /^\/tasks\/([^/]+)$/.exec(pathname)
-    if (taskMatch) {
-      getQuery(`/api/tasks/${encodeURIComponent(decodeURIComponent(taskMatch[1]))}`).prefetch()
+    const taskParams = matchRoute(pathname, '/tasks/:id')
+    if (taskParams) {
+      getQuery(`/api/tasks/${encodeURIComponent(taskParams.id)}`).prefetch()
       return
     }
     if (pathname === '/workflows') {
@@ -175,12 +156,11 @@ export function createFeatures(
       getQuery('/api/node-types').prefetch()
       return
     }
-    const wfMatch = /^\/workflows\/([^/]+)(?:\/nodes\/[^/]+)?$/.exec(pathname)
-    if (wfMatch) {
+    const wfParams = matchRoute(pathname, '/workflows/:id/nodes/:nodeId') ?? matchRoute(pathname, '/workflows/:id')
+    if (wfParams) {
       getQuery('/api/node-types').prefetch()
-      const id = decodeURIComponent(wfMatch[1])
-      if (id !== 'new') {
-        getQuery(`/api/workflow-documents/${encodeURIComponent(id)}`).prefetch()
+      if (wfParams.id !== 'new') {
+        getQuery(`/api/workflow-documents/${encodeURIComponent(wfParams.id)}`).prefetch()
       }
       return
     }
@@ -196,7 +176,7 @@ export function createFeatures(
   }
 
   const useWorkflowDocuments = () => {
-    const resource = getQuery<any>('workflow-documents')
+    const resource = getQuery<WorkflowDocuments>('workflow-documents')
     const snapshot = useSyncExternalStore(resource.subscribe, resource.getSnapshot, resource.getSnapshot)
     return { ...snapshot, refresh: resource.refresh }
   }
@@ -216,9 +196,9 @@ export function createFeatures(
 
   const useSlot = <K extends keyof SlotMap>(slot: K): SlotMap[K][] => {
     useSyncExternalStore(
-      slots.subscribe ?? (() => () => {}),
-      slots.getSnapshot ?? (() => 0),
-      slots.getSnapshot ?? (() => 0),
+      slots.subscribe ?? NOOP_SUBSCRIBE,
+      slots.getSnapshot ?? ZERO_SNAPSHOT,
+      slots.getSnapshot ?? ZERO_SNAPSHOT,
     )
     return slots.list(slot)
   }
@@ -243,15 +223,17 @@ export function createFeatures(
 const FeatureContext = createContext<ClientBindings | null>(null)
 
 export function FeatureProvider({ value, children }: { value: ClientBindings; children: ReactNode }) {
-  return <FeatureContext.Provider value={value}>{children}</FeatureContext.Provider>
+  return (
+    <FeatureContext.Provider value={value}>
+      <EventsContext.Provider value={value.events}>
+        {children}
+      </EventsContext.Provider>
+    </FeatureContext.Provider>
+  )
 }
 
 export function useFeatures(): ClientBindings {
   const ctx = useContext(FeatureContext)
   if (!ctx) throw new Error('useFeatures must be used inside FeatureProvider')
   return ctx
-}
-
-export function useEvents(): EventStreamClient | undefined {
-  return useContext(FeatureContext)?.events
 }

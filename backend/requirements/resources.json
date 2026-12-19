@@ -1,7 +1,6 @@
 {
   "groups": {
     "acceleration": { "accelerated": true, "modules": { "torch": "torch", "torchaudio": "torchaudio" } },
-    "punkt": { "modules": { "nltk": "nltk" } },
     "base": { "modules": { "dotenv": "python-dotenv", "pydantic": "pydantic", "packaging": "packaging", "sentencex": "sentencex" } },
     "media": { "modules": { "soundfile": "soundfile", "numpy": "numpy" } },
     "download": { "modules": { "yt_dlp": "yt-dlp" } },
@@ -11,7 +10,6 @@
     "demucs": { "accelerated": true, "modules": { "torch": "torch", "torchaudio": "torchaudio", "julius": "julius", "dora": "dora-search", "omegaconf": "omegaconf", "einops": "einops", "openunmix": "openunmix", "tqdm": "tqdm" } },
     "qwen_forced_aligner": { "accelerated": true, "modules": { "torch": "torch", "torchcodec": "torchcodec", "transformers": "transformers", "librosa": "librosa" } }
   },
-  "supportedVersions": { "voxcpm": ">=2.0.3", "mlx-audio": ">=0.6.11,<0.7", "transformers": ">=5.17,<6", "nltk": "==3.10.3", "pydantic": ">=2", "yt-dlp": ">=2026.8.19" },
   "providers": {
     "youdub.media": { "dependencyGroups": ["base", "media"] },
     "youdub.download": { "dependencyGroups": ["download", "media"] },

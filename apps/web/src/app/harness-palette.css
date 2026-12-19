@@ -42,7 +42,6 @@ body {
   --status-neutral-fg: var(--dsw-alias-label-secondary);
   --scrollbar: var(--dsw-alias-scrollbar-bg-l2);
   --radius: var(--dsw-radius-md);
-  --primary-glow: none;
   --card-shadow: var(--dsw-elevation-panel);
   --float-shadow: var(--dsw-elevation-prominent);
   --grid-dot: var(--dsw-alias-border-l1);

@@ -15,7 +15,45 @@ from .audio import audio_info
 from .errors import ApiError
 from .segments import LANGUAGES, Transcript, read_transcript, read_translation
 from .steps import Completed, StageContext
+from .subtitles import reject_unmatched_segments
+from .worker_protocol import decode_worker_error, parse_progress_line
 from ..paths import data_directory
+
+_VOXCPM_ASSET_GROUPS: tuple[tuple[str, ...], ...] = (
+    ("config.json",),
+    ("tokenizer_config.json",),
+    ("tokenizer.json", "tokenizer.model"),
+    ("model.safetensors", "pytorch_model.bin"),
+    ("audiovae.safetensors", "audiovae.pth"),
+)
+_VOXCPM_MLX_ASSET_GROUPS: tuple[tuple[str, ...], ...] = (
+    ("config.json",),
+    ("tokenizer_config.json",),
+    ("tokenizer.json", "tokenizer.model"),
+    ("model.safetensors",),
+)
+
+
+def _has_asset_groups(root: Path, groups: tuple[tuple[str, ...], ...]) -> bool:
+    if not root.is_dir():
+        return False
+
+    def present(name: str) -> bool:
+        path = root / name
+        return path.is_file() and path.stat().st_size > 0
+
+    return all(any(present(name) for name in choices) for choices in groups)
+
+
+def has_voxcpm_model_files(root: Path) -> bool:
+    """Single source of truth for checking local VoxCPM2 PyTorch model files."""
+    return _has_asset_groups(root, _VOXCPM_ASSET_GROUPS)
+
+
+def has_voxcpm_mlx_model_files(root: Path) -> bool:
+    """Single source of truth for checking local VoxCPM2 MLX 8-bit model files."""
+    return _has_asset_groups(root, _VOXCPM_MLX_ASSET_GROUPS)
+
 
 def model_directory() -> Path:
     configured = os.getenv("YOUDUB_VOXCPM_MODEL_DIR", "").strip()
@@ -29,28 +67,12 @@ def mlx_model_directory() -> Path:
 
 def available_models() -> list[str]:
     """Inspect only local asset metadata; never import or download a model."""
-    root = model_directory()
-
-    def present(name: str) -> bool:
-        path = root / name
-        return path.is_file() and path.stat().st_size > 0
-
-    groups = (("config.json",), ("tokenizer_config.json",), ("tokenizer.json", "tokenizer.model"),
-              ("model.safetensors", "pytorch_model.bin"), ("audiovae.safetensors", "audiovae.pth"))
-    return ["VoxCPM2"] if all(any(present(name) for name in choices) for choices in groups) else []
+    return ["VoxCPM2"] if has_voxcpm_model_files(model_directory()) else []
 
 
 def available_mlx_models() -> list[str]:
     """Inspect only local MLX 8-bit asset metadata; never import or download a model."""
-    root = mlx_model_directory()
-
-    def present(name: str) -> bool:
-        path = root / name
-        return path.is_file() and path.stat().st_size > 0
-
-    groups = (("config.json",), ("tokenizer_config.json",), ("tokenizer.json", "tokenizer.model"),
-              ("model.safetensors",))
-    return ["VoxCPM2"] if all(any(present(name) for name in choices) for choices in groups) else []
+    return ["VoxCPM2"] if has_voxcpm_mlx_model_files(mlx_model_directory()) else []
 
 
 def _reference_error(message: str) -> ApiError:
@@ -58,23 +80,13 @@ def _reference_error(message: str) -> ApiError:
 
 
 def _reject_unmatched_segments(transcript: Transcript) -> None:
-    unmatched = transcript.unmatched_segment_ids()
-    if unmatched:
-        preview = ", ".join(unmatched[:5])
-        suffix = f" (+{len(unmatched) - 5} more)" if len(unmatched) > 5 else ""
-        raise ApiError(
-            422,
-            "UNMATCHED_SOURCE_SUBTITLES",
-            f"Transcript contains {len(unmatched)} unmatched source subtitle segment(s) ({preview}{suffix}); "
-            "review and resolve them before dubbing.",
-            stage="tts",
-        )
+    reject_unmatched_segments(transcript, stage="tts", action_label="dubbing")
 
 
 def prepare_reference_audio(context: StageContext, transcript: Transcript, progress: Callable) -> dict:
     """Prepare cloning inputs independently of a speech model invocation."""
     from ..config import ffmpeg_binary
-    from .media import _run_media
+    from .media import run_media
 
     _reject_unmatched_segments(transcript)
     vocals = context.input_files["vocals"]
@@ -100,7 +112,7 @@ def prepare_reference_audio(context: StageContext, transcript: Transcript, progr
             temp = stack.enter_context(TemporaryDirectory(dir=output_dir))
             source = Path(temp) / "reference.wav"
             try:
-                result = _run_media(
+                result = run_media(
                     [ffmpeg_binary(), "-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-xerror",
                      "-i", str(vocals.resolve()), "-map", "0:a:0", "-vn", "-ac", "1", "-ar", str(rate),
                      "-c:a", "pcm_s16le", str(source.resolve())], check_cancel=context.check_cancel,
@@ -144,7 +156,7 @@ def prepare_reference_audio(context: StageContext, transcript: Transcript, progr
 
 def run(context: StageContext, progress: Callable[[float | None, str], None], *,
         prepared_references: dict) -> Completed:
-    from .media import _run_media
+    from .media import run_media
 
     context.check_cancel()
     selection = context.config.tts
@@ -192,14 +204,8 @@ def run(context: StageContext, progress: Callable[[float | None, str], None], *,
     progress(0.0, f"Loading VoxCPM2 on {selection.device} ({total_clips} clips)")
 
     def _on_tts_stdout(line: str) -> None:
-        text = line.strip()
-        if not text.startswith("{"):
-            return
-        try:
-            payload = json.loads(text)
-        except ValueError:
-            return
-        if not isinstance(payload, dict):
+        payload = parse_progress_line(line)
+        if payload is None:
             return
         event = payload.get("event")
         if event == "loaded":
@@ -211,7 +217,7 @@ def run(context: StageContext, progress: Callable[[float | None, str], None], *,
             frac = 0.05 + 0.9 * min(max(done / total, 0.0), 1.0)
             progress(frac, f"Generating speech with VoxCPM2 ({done}/{total} clips)")
 
-    result = _run_media(
+    result = run_media(
         [sys.executable, str(Path(__file__).with_name("tts_process.py")),
          "--model-path", str(selected_model_dir.resolve()), "--request-path", str(request_path.resolve()),
          "--device", selection.device],
@@ -219,16 +225,12 @@ def run(context: StageContext, progress: Callable[[float | None, str], None], *,
         on_stdout_line=_on_tts_stdout,
     )
     if result.returncode != 0:
-        try:
-            error = json.loads(result.stderr.strip().splitlines()[-1])
-        except (ValueError, IndexError):
-            error = {}
-        if (not isinstance(error, dict) or error.get("code") not in {"MODEL_NOT_READY", "INPUT_MISSING", "INVALID_PROVIDER_RESULT"}
-                or not isinstance(error.get("message"), str)):
-            error = {"code": "WORKER_EXITED", "message": f"VoxCPM2 process exited with code {result.returncode}."}
-        status = 503 if error["code"] == "MODEL_NOT_READY" else 502
-        raise ApiError(status, error["code"], error["message"], stage="tts",
-                       action="adjust_settings" if status == 503 else "retry") from RuntimeError(result.stderr)
+        raise decode_worker_error(
+            result.stderr,
+            result.returncode,
+            process_name="VoxCPM2 process",
+            stage="tts",
+        ) from RuntimeError(result.stderr)
     measured = []
     for clip in clips:
         context.check_cancel()

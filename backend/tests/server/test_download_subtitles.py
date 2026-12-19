@@ -171,7 +171,14 @@ def test_download_subtitles_node_validation_and_end_to_end_task(tmp_path: Path, 
             "metadata": {"title": "YouTube Subtitled Video", "sourceUrl": raw_url, "duration": 2},
         }
 
-    monkeypatch.setattr("backend.app.server.dag.download_subtitles", fake_download_subtitles)
+    from backend.app.server.stage_worker import execute_spec
+
+    monkeypatch.setattr("backend.app.server.video_download.download_subtitles", fake_download_subtitles)
+
+    async def run_in_process(_task_id: str, _node_id: str, spec: dict):
+        return execute_spec(spec)
+
+    monkeypatch.setattr(app.state.runner, "_run_stage_subprocess", run_in_process)
 
     with client:
         client.post("/api/setup", json={"action": "configure", "path": str(tmp_path / "data")})
@@ -656,7 +663,11 @@ def test_download_subtitles_unmatched_outro_blocks_dubbing_until_resolved(tmp_pa
             "metadata": {"title": "Outro Mismatch Video", "sourceUrl": raw_url, "duration": 9},
         }
 
+    from backend.app.server.stage_worker import execute_spec
+
     async def fake_subprocess(task_id: str, node_id: str, spec: dict):
+        if spec["operation"] == "subtitles.download/v1":
+            return execute_spec(spec)
         tr = json.loads(Path(spec["inputFiles"]["transcript"]).read_text(encoding="utf-8"))
         dub_ops.append((spec["operation"], tr))
         if spec["operation"] == "speech.reference/v1":
@@ -695,7 +706,7 @@ def test_download_subtitles_unmatched_outro_blocks_dubbing_until_resolved(tmp_pa
             }
         raise AssertionError(f"Unexpected subprocess op: {spec['operation']}")
 
-    monkeypatch.setattr("backend.app.server.dag.download_subtitles", fake_download_subtitles)
+    monkeypatch.setattr("backend.app.server.video_download.download_subtitles", fake_download_subtitles)
     monkeypatch.setattr(runner, "_run_stage_subprocess", fake_subprocess)
 
     client = TestClient(app)
@@ -924,7 +935,11 @@ def test_download_subtitles_aligned_and_shifted_overlap_auto_continue_to_dubbing
             "metadata": {"title": f"Video {case_id}", "sourceUrl": raw_url, "duration": 6},
         }
 
+    from backend.app.server.stage_worker import execute_spec
+
     async def fake_subprocess(task_id: str, node_id: str, spec: dict):
+        if spec["operation"] == "subtitles.download/v1":
+            return execute_spec(spec)
         tr = json.loads(Path(spec["inputFiles"]["transcript"]).read_text(encoding="utf-8"))
         dub_ops.append((spec["operation"], tr))
         if spec["operation"] == "speech.reference/v1":
@@ -962,7 +977,7 @@ def test_download_subtitles_aligned_and_shifted_overlap_auto_continue_to_dubbing
             }
         raise AssertionError(f"Unexpected subprocess op: {spec['operation']}")
 
-    monkeypatch.setattr("backend.app.server.dag.download_subtitles", fake_download_subtitles)
+    monkeypatch.setattr("backend.app.server.video_download.download_subtitles", fake_download_subtitles)
     monkeypatch.setattr(runner, "_run_stage_subprocess", fake_subprocess)
 
     client = TestClient(app)

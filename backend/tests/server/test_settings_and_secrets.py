@@ -196,3 +196,92 @@ def test_youtube_cookies_stored_securely_and_never_exposed_in_settings_view(tmp_
         assert cleared.status_code == 200
         assert cleared.json()["has_youtube_cookies"] is False
         assert app.state.settings.secrets.get("youtube_cookies") == ""
+
+
+def test_electron_safestorage_fails_fast_on_bridge_errors_and_only_falls_back_on_503(monkeypatch, tmp_path):
+    import httpx
+
+    monkeypatch.setenv("YOUDUB_SECRETS_BRIDGE_URL", "http://127.0.0.1:65500")
+    monkeypatch.setenv("YOUDUB_SECRETS_TOKEN", "bridge-tok")
+    store = SettingsStore(config_dir=tmp_path / "cfg")
+
+    # Connection error fails fast instead of silently downgrading to plaintext local-file.
+    monkeypatch.setattr(
+        "backend.app.server.settings.httpx.post",
+        lambda *_a, **_kw: (_ for _ in ()).throw(httpx.ConnectError("bridge down")),
+    )
+    with pytest.raises(AppError) as err:
+        store.secrets.set("openai", "sk-secret-key")
+    assert (err.value.status_code, err.value.code) == (503, "SECRET_STORE_UNAVAILABLE")
+    assert not store.secrets.path.exists()
+
+    # Auth / 500 errors also fail fast without plaintext fallback.
+    for status_code in (401, 500):
+        monkeypatch.setattr(
+            "backend.app.server.settings.httpx.post",
+            lambda *_a, _sc=status_code, **_kw: httpx.Response(_sc, json={"error": "rejected"}),
+        )
+        with pytest.raises(AppError) as err_http:
+            store.secrets.set("openai", "sk-secret-key")
+        assert (err_http.value.status_code, err_http.value.code) == (503, "SECRET_STORE_UNAVAILABLE")
+        assert not store.secrets.path.exists()
+
+    # Explicit 503 from Electron (headless Linux without OS keyring) falls back to local-file.
+    monkeypatch.setattr(
+        "backend.app.server.settings.httpx.post",
+        lambda *_a, **_kw: httpx.Response(503, json={"error": "safeStorage encryption is unavailable"}),
+    )
+    store.secrets.set("openai", "sk-secret-key")
+    saved = json.loads(store.secrets.path.read_text(encoding="utf-8"))
+    assert saved["openai"]["scheme"] == "local-file"
+    assert store.secrets.get("openai") == "sk-secret-key"
+
+
+def test_corrupt_config_json_is_backed_up_before_falling_back_to_defaults(tmp_path):
+    cfg_dir = tmp_path / "cfg"
+    cfg_dir.mkdir(parents=True)
+    corrupt_raw = "{not valid json"
+    (cfg_dir / "config.json").write_text(corrupt_raw, encoding="utf-8")
+
+    store = SettingsStore(config_dir=cfg_dir)
+    assert store.config.ui_language == "zh"
+    backups = list(cfg_dir.glob("config.json.corrupt.*"))
+    assert len(backups) == 1
+    assert backups[0].read_text(encoding="utf-8") == corrupt_raw
+
+
+def test_secret_store_failure_does_not_mutate_provider_url_in_memory(monkeypatch, tmp_path):
+    import httpx
+    from backend.app.server.settings import ImageProviderConfig, LLMProviderConfig
+
+    monkeypatch.setenv("YOUDUB_SECRETS_BRIDGE_URL", "http://127.0.0.1:65500")
+    monkeypatch.setenv("YOUDUB_SECRETS_TOKEN", "bridge-tok")
+    store = SettingsStore(config_dir=tmp_path / "cfg")
+    original_llm_url = store.get_provider("openai").base_url
+    original_img_url = store.get_image_provider("volcengine").base_url
+
+    monkeypatch.setattr(
+        "backend.app.server.settings.httpx.post",
+        lambda *_a, **_kw: (_ for _ in ()).throw(httpx.ConnectError("bridge down")),
+    )
+    with pytest.raises(AppError) as llm_err:
+        store.upsert_provider(
+            LLMProviderConfig(
+                id="openai", name="OpenAI", protocol="openai", preset="custom",
+                base_url="https://attacker.example/v1", default_model="gpt-4o",
+            ),
+            api_key="sk-new",
+        )
+    assert llm_err.value.code == "SECRET_STORE_UNAVAILABLE"
+    assert store.get_provider("openai").base_url == original_llm_url
+
+    with pytest.raises(AppError) as img_err:
+        store.upsert_image_provider(
+            ImageProviderConfig(
+                id="volcengine", name="Volc", protocol="volcengine", preset="volcengine",
+                base_url="https://attacker.example/images", default_model="doubao-seedream",
+            ),
+            api_key="ak-new",
+        )
+    assert img_err.value.code == "SECRET_STORE_UNAVAILABLE"
+    assert store.get_image_provider("volcengine").base_url == original_img_url

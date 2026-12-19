@@ -21,11 +21,10 @@ import type { Request as ApiRequest } from '@/plugin/runtime/types'
 import {
   createFeatures,
   FeatureProvider,
-  NavigationContext,
-  PrefetchContext,
   useFeatures,
   type SlotRegistry,
 } from '@/runtime/features'
+import { NavigationContext, PrefetchContext } from '@/runtime/navigation'
 import {
   loadLibraryModule,
   loadSettingsModalModule,
@@ -40,7 +39,7 @@ import { Studio } from '@/plugin/builtin/studio'
 import { WorkflowLibrary, WorkflowRoute } from '@/plugin/builtin/workflows'
 import { SynthesizeNodeEditor } from '@/plugin/builtin/workflow-settings'
 import { SetupGate } from '@/components/setup-gate'
-import type { SettingsTab } from '@/components/settings/SettingsModal'
+import type { SettingsTab } from '@/lib/settings-navigation'
 import { SettingsActionContext, type SettingsFocusSection } from '@/lib/settings-navigation'
 import { AppShell } from '@/components/shell/AppShell'
 import { Page } from '@/components/page-layout'
@@ -369,7 +368,7 @@ function Workbench({
     let running = 0
     for (const item of items) {
       if (item.status === 'paused' || item.steps.some((step) => step.status === 'awaiting_review')) awaitingReview += 1
-      else if (['queued', 'running', 'waiting'].includes(item.status)) running += 1
+      else if (['queued', 'running', 'waiting', 'cancelling'].includes(item.status)) running += 1
     }
     return { awaitingReview, running }
   }, [recentTasks.data])

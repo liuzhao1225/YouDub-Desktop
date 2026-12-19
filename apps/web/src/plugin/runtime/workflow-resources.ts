@@ -30,8 +30,12 @@ export function resourceKey(document: WorkflowDocument) {
 export function changesResources(path: string, method: string, body?: BodyInit | null) {
   if (path === '/api/settings' && method === 'PATCH') {
     if (typeof body !== 'string') return true
-    const patch = JSON.parse(body) as Record<string, unknown>
-    return Object.keys(patch).some(key => key !== 'ui_language' && key !== 'theme')
+    try {
+      const patch = JSON.parse(body) as Record<string, unknown>
+      return Object.keys(patch).some(key => key !== 'ui_language' && key !== 'theme')
+    } catch {
+      return true
+    }
   }
   return method === 'POST' && /^\/api\/(?:resources\/(?:prepare|action|yt-dlp\/update)|workflow-documents\/resources\/prepare)$/.test(path)
     || ((path.startsWith('/api/llm/') || path.startsWith('/api/image/')) && ['PUT', 'DELETE'].includes(method))
@@ -111,9 +115,16 @@ export class ResourcesController {
         }
         this.state.setState({ checking: false })
         if (inventory.resources?.status === 'preparing') this.timer = setTimeout(() => void load(false), 1200)
-        else if (this.stale && this.subscribers) this.check()
+        else {
+          if (this.controller === controller) this.controller = undefined
+          if (this.stale && this.subscribers) this.check()
+        }
       } catch (failure) {
-        if (current()) { this.stale = false; this.state.setState({ checking: false, inspection: undefined, result: undefined, error: failure instanceof Error ? failure.message : String(failure) }) }
+        if (current()) {
+          this.controller = undefined
+          this.stale = false
+          this.state.setState({ checking: false, inspection: undefined, result: undefined, error: failure instanceof Error ? failure.message : String(failure) })
+        }
       }
     }
     void (async () => {
@@ -152,7 +163,7 @@ export class ResourcesController {
     if (!operation) void load(action)
     else {
       this.state.setState({ checking: true, error: undefined })
-      void this.request('/api/resources/action', { method: 'POST', body: JSON.stringify(operation), signal: controller.signal })
+      void this.request('/api/resources/action', { method: 'POST', body: JSON.stringify({ action: operation.action, resourceId: operation.id }), signal: controller.signal })
         .then(() => { if (!controller.signal.aborted) return load('check') })
         .catch(failure => { if (!controller.signal.aborted) this.state.setState({ checking: false, error: failure instanceof Error ? failure.message : String(failure) }) })
     }

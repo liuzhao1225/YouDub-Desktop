@@ -1,7 +1,7 @@
-import type { GraphInput, JsonObject, NodeTypeDefinition, WorkflowDocument } from '../contracts'
+import type { GraphInput, InputFile, JsonObject, NodeTypeDefinition, WorkflowDocument } from '../contracts'
 import { nodeDefinition } from './workflow-utils'
 
-export type InputFile = { input: GraphInput; file: File }
+export type { InputFile }
 export function acceptsInputMime(input: GraphInput, file: File) {
   return !file.type || !input.acceptedMimeTypes.length || input.acceptedMimeTypes.some((mime) => mime === '*/*' || mime === file.type || (mime.endsWith('/*') && file.type.startsWith(mime.slice(0, -1))))
 }

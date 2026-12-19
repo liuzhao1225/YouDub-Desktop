@@ -2,17 +2,35 @@
 
 from __future__ import annotations
 
+from typing import Any
 
-class ApiError(Exception):
+
+class AppError(Exception):
+    """Common application error with an HTTP status and JSON envelope."""
+
+    def __init__(self, status_code: int, code: str, message: str, details: Any = None) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.code = code
+        self.message = message
+        self.details = details
+        error: dict[str, Any] = {"code": code, "message": message}
+        if details is not None:
+            error["details"] = details
+        self.content = {"error": error}
+
+    def to_payload(self) -> dict[str, Any]:
+        return self.content
+
+
+class ApiError(AppError):
     def __init__(
         self, status_code: int, code: str, message: str, *,
         field: str | None = None, stage: str | None = None,
         action: str = "adjust_settings",
     ) -> None:
-        super().__init__(message)
-        self.status_code = status_code
-        self.content = {"error": {"code": code, "message": message, "field": field,
-                                  "stage": stage, "action": action}}
+        super().__init__(status_code, code, message)
+        self.content["error"].update(field=field, stage=stage, action=action)
 
 
 class OperationCancelledError(Exception):

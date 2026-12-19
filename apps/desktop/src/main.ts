@@ -17,8 +17,10 @@ import {
   type MenuItemConstructorOptions,
 } from 'electron'
 import { autoUpdater } from 'electron-updater'
+import { BackendLifecycle } from './backend-lifecycle'
 import { resolveDesktopLocale, type DesktopMessages } from './desktop-locale'
 import { YouDubInnoUpdater } from './inno-updater'
+import { QuitCoordinator } from './quit'
 import {
   DesktopUpdateManager,
   RELEASES_PAGE_URL,
@@ -29,7 +31,6 @@ import {
 import { DesktopUpdateDialogCoordinator } from './update-ui'
 import { parseThemeSource } from './theme-source'
 
-const MAX_BACKEND_RESTARTS = 3
 const WIN_TITLEBAR_HEIGHT = 40
 
 const gotSingleInstanceLock = app.requestSingleInstanceLock()
@@ -48,19 +49,11 @@ const secretsToken = randomBytes(32).toString('hex')
 let mainWindow: BrowserWindow | null = null
 let secretsServer: Server | null = null
 let secretsBridgeUrl = ''
-let backendProc: ChildProcess | null = null
 let backendPort = 0
 let backendUrl = ''
 let backendOrigin = ''
 let windowUrl = ''
 let windowOrigin = ''
-let backendRestarts = 0
-let backendStarted = false
-let restartTimer: NodeJS.Timeout | null = null
-let stabilityTimer: NodeJS.Timeout | null = null
-let isQuitting = false
-let quitConfirmed = false
-let quitInFlight = false
 let uiLanguage: string | null = null
 let updateManager: DesktopUpdateManager | null = null
 let updateDialogs: DesktopUpdateDialogCoordinator | null = null
@@ -204,24 +197,24 @@ function resolvePythonBin(): string {
   return win ? 'python' : 'python3'
 }
 
-async function waitForHealth(url: string, child: ChildProcess | null, timeoutMs = 30_000): Promise<void> {
-  const deadline = Date.now() + timeoutMs
-  // A local backend usually becomes healthy within a second; poll quickly at first, then settle at 100ms.
+async function waitForHealth(url: string, signal = new AbortController().signal): Promise<void> {
+  const deadline = Date.now() + 30_000
   let delayMs = 25
+  let lastError: unknown
   while (Date.now() < deadline) {
-    if (child && (child.exitCode !== null || child.signalCode !== null)) {
-      throw new Error(`Backend exited before becoming healthy (code=${child.exitCode ?? child.signalCode}).`)
-    }
+    signal.throwIfAborted()
     try {
-      const res = await fetch(`${url}/api/health`, { signal: AbortSignal.timeout(1500) })
+      const res = await fetch(`${url}/api/health`, { signal: AbortSignal.any([signal, AbortSignal.timeout(1500)]) })
       if (res.ok) return
-    } catch {
-      // keep polling until deadline
+      lastError = new Error(`HTTP ${res.status}`)
+    } catch (error) {
+      signal.throwIfAborted()
+      lastError = error
     }
     await new Promise((r) => setTimeout(r, delayMs))
     delayMs = Math.min(delayMs * 2, 100)
   }
-  throw new Error(`Timed out waiting for backend health check at ${url}/api/health`)
+  throw new Error(`Timed out waiting for backend health check at ${url}/api/health: ${formatErrorMessage(lastError)}`)
 }
 
 function spawnBackend(): ChildProcess {
@@ -258,80 +251,40 @@ function spawnBackend(): ChildProcess {
   })
   proc.stdout?.on('data', appendLog)
   proc.stderr?.on('data', appendLog)
-  proc.on('exit', (code, signal) => {
-    if (stabilityTimer) {
-      clearTimeout(stabilityTimer)
-      stabilityTimer = null
-    }
-    if (backendProc === proc) backendProc = null
-    if (isQuitting || !backendStarted) return
-    if (backendRestarts < MAX_BACKEND_RESTARTS) {
-      backendRestarts += 1
-      console.error(`Backend exited (${code ?? signal}); restarting (${backendRestarts}/${MAX_BACKEND_RESTARTS})...`)
-      restartTimer = setTimeout(() => {
-        restartTimer = null
-        if (isQuitting) return
-        const nextProc = spawnBackend()
-        backendProc = nextProc
-        void waitForHealth(backendUrl, nextProc).catch((err) => {
-          console.error('Backend restart failed:', err)
-        })
-      }, 500)
-      return
-    }
-    const detail = recentBackendLogs.slice(-10).join('\n') || `Exit status: ${code ?? signal}`
-    dialog.showErrorBox('YouDub Backend Error', `The YouDub backend process stopped unexpectedly.\n\n${detail}`)
-    forceQuit()
-  })
-
-  stabilityTimer = setTimeout(() => {
-    backendRestarts = 0
-  }, 60_000)
-  stabilityTimer.unref()
   return proc
 }
 
-async function stopBackend(): Promise<void> {
-  if (restartTimer) {
-    clearTimeout(restartTimer)
-    restartTimer = null
-  }
-  if (stabilityTimer) {
-    clearTimeout(stabilityTimer)
-    stabilityTimer = null
-  }
-  const proc = backendProc
-  backendProc = null
-  if (!proc || proc.exitCode !== null || proc.signalCode !== null) return
-
-  await new Promise<void>((resolveExit) => {
-    const timer = setTimeout(() => {
-      try {
-        proc.kill('SIGKILL')
-      } catch {
-        // ignore if already exited
-      }
-      resolveExit()
-    }, 3000)
-    proc.once('exit', () => {
-      clearTimeout(timer)
-      resolveExit()
+async function requestBackendGracefulStop(): Promise<boolean> {
+  if (!backendUrl || !authToken) return false
+  try {
+    const response = await fetch(`${backendUrl}/api/system/shutdown`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${authToken}` },
+      signal: AbortSignal.timeout(1500),
     })
-    try {
-      proc.kill('SIGTERM')
-    } catch {
-      clearTimeout(timer)
-      resolveExit()
-    }
-  })
+    return response.ok
+  } catch {
+    return false
+  }
 }
 
+const backend = new BackendLifecycle(
+  spawnBackend,
+  (signal) => waitForHealth(backendUrl, signal),
+  (error) => {
+    const detail = recentBackendLogs.slice(-10).join('\n')
+    dialog.showErrorBox('YouDub Backend Error', `${formatErrorMessage(error)}\n\n${detail}`)
+    void quit.forceQuit()
+  },
+  { requestGracefulStop: requestBackendGracefulStop },
+)
+
 async function shutdownServices(): Promise<void> {
-  await stopBackend()
+  await backend.stop()
   if (secretsServer) {
     const srv = secretsServer
     secretsServer = null
-    await new Promise<void>((resolveClose) => srv.close(() => resolveClose()))
+    await new Promise<void>((resolveClose, reject) => srv.close((error) => error ? reject(error) : resolveClose()))
   }
 }
 
@@ -356,10 +309,10 @@ function openExternalIfHttp(rawUrl: string): void {
   try {
     const parsed = new URL(rawUrl)
     if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
-      void shell.openExternal(rawUrl)
+      void shell.openExternal(rawUrl).catch((error) => console.error('Failed to open external URL:', error))
     }
   } catch {
-    // ignore malformed URL
+    console.warn('Cannot open malformed external URL')
   }
 }
 
@@ -376,12 +329,6 @@ function focusMainWindow(): BrowserWindow | null {
   return win
 }
 
-function forceQuit(): void {
-  quitConfirmed = true
-  isQuitting = true
-  app.quit()
-}
-
 function getDesktopLocale() {
   const systemLocale = app.getPreferredSystemLanguages()[0] || app.getLocale()
   return resolveDesktopLocale(uiLanguage, systemLocale)
@@ -396,7 +343,7 @@ function openSettingsInWindow(): void {
   const win = focusMainWindow()
   if (win) {
     win.webContents.send('youdub:open-settings')
-  } else if (windowUrl && !isQuitting) {
+  } else if (windowUrl && !quit.quitting) {
     mainWindow = createWindow(windowUrl)
     mainWindow.webContents.once('did-finish-load', () => {
       getLiveWindow()?.webContents.send('youdub:open-settings')
@@ -456,52 +403,28 @@ function refreshApplicationMenu(): void {
   Menu.setApplicationMenu(Menu.buildFromTemplate(template))
 }
 
-async function hasActiveWork(): Promise<boolean> {
-  if (!backendUrl) return false
-  try {
-    const headers: Record<string, string> = authToken ? { Authorization: `Bearer ${authToken}` } : {}
-    const res = await fetch(`${backendUrl}/api/system/active-work`, {
-      headers,
-      signal: AbortSignal.timeout(2000),
+const quit = new QuitCoordinator(
+  () => fetch(`${backendUrl}/api/system/active-work`, {
+    headers: authToken ? { Authorization: `Bearer ${authToken}` } : {},
+    signal: AbortSignal.timeout(2000),
+  }),
+  async (status) => {
+    const { messages } = getDesktopLocale()
+    const result = await showDesktopDialog({
+      type: 'warning',
+      buttons: [messages.quitButton, messages.cancelButton],
+      defaultId: 1,
+      cancelId: 1,
+      noLink: true,
+      title: 'YouDub',
+      message: status === 'active' ? messages.quitActiveTasksMessage : messages.quitUnknownTasksMessage,
+      detail: messages.quitActiveTasksDetail,
     })
-    if (!res.ok) return false
-    const data = (await res.json()) as { activeTasks?: unknown; preparingResources?: unknown }
-    return (typeof data.activeTasks === 'number' && data.activeTasks > 0) || data.preparingResources === true
-  } catch {
-    return false
-  }
-}
-
-async function confirmQuitIfActiveWork(): Promise<boolean> {
-  if (!(await hasActiveWork())) return true
-  const { messages } = getDesktopLocale()
-  const result = await showDesktopDialog({
-    type: 'warning',
-    buttons: [messages.quitButton, messages.cancelButton],
-    defaultId: 1,
-    cancelId: 1,
-    noLink: true,
-    title: 'YouDub',
-    message: messages.quitActiveTasksMessage,
-    detail: messages.quitActiveTasksDetail,
-  })
-  return result.response === 0
-}
-
-async function confirmAndShutdownForQuit(): Promise<boolean> {
-  if (quitConfirmed) return true
-  if (quitInFlight) return false
-  quitInFlight = true
-  try {
-    if (!(await confirmQuitIfActiveWork())) return false
-    quitConfirmed = true
-    isQuitting = true
-    await shutdownServices()
-    return true
-  } finally {
-    quitInFlight = false
-  }
-}
+    return result.response === 0
+  },
+  shutdownServices,
+  () => app.quit(),
+)
 
 function setupUpdater(): DesktopUpdateManager {
   const isWindowsSetup = app.isPackaged && process.platform === 'win32' && hasWindowsSetupUninstaller(app.getPath('exe'))
@@ -526,7 +449,7 @@ function setupUpdater(): DesktopUpdateManager {
     emitState: (state: DesktopUpdateState) => {
       getLiveWindow()?.webContents.send('youdub:update-state', state)
     },
-    beforeInstall: confirmAndShutdownForQuit,
+    beforeInstall: quit.prepare,
     onReady: (version) => {
       void updateDialogs?.promptReady(version)
     },
@@ -539,9 +462,9 @@ function setupUpdater(): DesktopUpdateManager {
     manager,
     getMessages: () => getDesktopLocale().messages,
     showDialog: showDesktopDialog,
-    isWindowVisible: () => Boolean(getLiveWindow()?.isVisible() && !isQuitting),
+    isWindowVisible: () => Boolean(getLiveWindow()?.isVisible() && !quit.quitting),
     openDownloadsPage: () => openExternalIfHttp(RELEASES_PAGE_URL),
-    onPostStopDialogClosed: forceQuit,
+    onPostStopDialogClosed: quit.forceQuit,
   })
   updateManager = manager
   return manager
@@ -592,6 +515,11 @@ function createWindow(loadUrl: string): BrowserWindow {
   })
   win.on('enter-full-screen', () => win.webContents.send('youdub:fullscreen', true))
   win.on('leave-full-screen', () => win.webContents.send('youdub:fullscreen', false))
+  win.webContents.on('will-prevent-unload', (event) => {
+    // Once shutdown has already started or completed, never strand a window against a dead backend.
+    if (quit.quitting) event.preventDefault()
+  })
+  if (process.platform !== 'darwin') win.on('close', quit.intercept)
   win.on('closed', () => {
     if (mainWindow === win) mainWindow = null
   })
@@ -681,20 +609,12 @@ if (gotSingleInstanceLock) {
   })
 
   app.on('activate', () => {
-    if (BrowserWindow.getAllWindows().length === 0 && windowUrl && !isQuitting) {
+    if (BrowserWindow.getAllWindows().length === 0 && windowUrl && !quit.quitting) {
       mainWindow = createWindow(windowUrl)
     }
   })
 
-  process.on('exit', () => {
-    if (backendProc && backendProc.exitCode === null && backendProc.signalCode === null) {
-      try {
-        backendProc.kill('SIGKILL')
-      } catch {
-        // ignore
-      }
-    }
-  })
+  process.on('exit', () => backend.killOnExit())
 
   app.on('will-quit', () => {
     powerMonitor.off('resume', onSystemResume)
@@ -702,14 +622,7 @@ if (gotSingleInstanceLock) {
     updateManager?.dispose()
   })
 
-  app.on('before-quit', (event) => {
-    if (quitConfirmed) return
-    event.preventDefault()
-    if (quitInFlight) return
-    void confirmAndShutdownForQuit().then((proceed) => {
-      if (proceed) app.quit()
-    })
-  })
+  app.on('before-quit', quit.intercept)
 
   void app.whenReady().then(async () => {
     app.setAboutPanelOptions({ applicationName: 'YouDub', applicationVersion: app.getVersion(), version: '' })
@@ -726,16 +639,15 @@ if (gotSingleInstanceLock) {
     const externalUrl = process.env.YOUDUB_EXTERNAL_BACKEND_URL?.trim()
     if (externalUrl) {
       backendUrl = externalUrl.replace(/\/+$/, '')
-      await waitForHealth(backendUrl, null)
+      await waitForHealth(backendUrl)
     } else {
       const configuredPort = Number(process.env.YOUDUB_PORT || 0)
       backendPort = Number.isInteger(configuredPort) && configuredPort > 0 ? configuredPort : await getFreePort()
       backendUrl = `http://127.0.0.1:${backendPort}`
-      backendProc = spawnBackend()
-      await waitForHealth(backendUrl, backendProc)
-      backendStarted = true
+      await backend.start()
     }
 
+    if (quit.quitting) return
     const loadUrl = process.env.YOUDUB_DEV_URL?.trim() || backendUrl
     backendOrigin = new URL(backendUrl).origin
     windowUrl = loadUrl
@@ -745,11 +657,10 @@ if (gotSingleInstanceLock) {
 
     manager.startPolling()
   }).catch((error) => {
+    if (quit.quitting) return
     const detail = recentBackendLogs.slice(-10).join('\n')
     const message = formatErrorMessage(error)
     dialog.showErrorBox('YouDub Startup Error', detail ? `${message}\n\n${detail}` : message)
-    quitConfirmed = true
-    isQuitting = true
-    void shutdownServices().finally(forceQuit)
+    void quit.forceQuit()
   })
 }

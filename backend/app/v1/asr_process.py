@@ -8,14 +8,13 @@ from __future__ import annotations
 
 import argparse
 import json
-import sys
 import traceback
 from pathlib import Path
 
-
-def _fail(code: str, message: str, field: str | None = None) -> int:
-    print(json.dumps({"code": code, "message": message, "field": field}), file=sys.stderr)
-    return 1
+try:
+    from .worker_protocol import emit_worker_error as _fail
+except ImportError:
+    from worker_protocol import emit_worker_error as _fail
 
 
 def main(argv: list[str] | None = None) -> int:

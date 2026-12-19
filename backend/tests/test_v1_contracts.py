@@ -63,3 +63,49 @@ def test_subtitle_alignment_requires_complete_dubbed_audio_and_subtitle_output(c
     else:
         with pytest.raises(ValidationError, match="subtitle_alignment requires both"):
             TaskConfig.model_validate(config)
+
+
+def test_v1_package_has_no_circular_imports():
+    import ast
+    from pathlib import Path
+
+    v1_dir = Path(__file__).resolve().parents[1] / "app" / "v1"
+    modules = {p.stem: p for p in v1_dir.glob("*.py") if p.stem != "__init__"}
+    graph: dict[str, set[str]] = {name: set() for name in modules}
+
+    for name, path in modules.items():
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom):
+                if node.level == 1:
+                    if node.module:
+                        target = node.module.split(".")[0]
+                        if target in modules:
+                            graph[name].add(target)
+                    else:
+                        for alias in node.names:
+                            if alias.name in modules:
+                                graph[name].add(alias.name)
+                elif node.level == 0 and node.module and node.module.startswith("backend.app.v1."):
+                    target = node.module.removeprefix("backend.app.v1.").split(".")[0]
+                    if target in modules:
+                        graph[name].add(target)
+
+    # Standard DFS cycle check across all backend/app/v1 modules.
+    visiting: set[str] = set()
+    visited: set[str] = set()
+
+    def dfs(mod: str, trail: list[str]) -> None:
+        visiting.add(mod)
+        for dep in sorted(graph[mod]):
+            if dep in visiting:
+                cycle = " -> ".join([*trail, dep])
+                raise AssertionError(f"Circular import detected in backend/app/v1: {cycle}")
+            if dep not in visited:
+                dfs(dep, [*trail, dep])
+        visiting.remove(mod)
+        visited.add(mod)
+
+    for mod in sorted(modules):
+        if mod not in visited:
+            dfs(mod, [mod])

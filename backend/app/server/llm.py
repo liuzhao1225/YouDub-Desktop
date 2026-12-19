@@ -9,7 +9,7 @@ import os
 import re
 import time
 import urllib.parse
-from collections.abc import Awaitable, Callable
+from collections.abc import Callable
 from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
@@ -17,7 +17,7 @@ from typing import Any
 import httpx
 
 from .errors import AppError
-from .settings import LLMProviderConfig, provider_requires_api_key
+from .settings import LLMProviderConfig, is_loopback_host, provider_requires_api_key
 
 _COMPLETION_TIMEOUT = 180.0
 _RETRY_BASE_DELAY_SECONDS = 1.0
@@ -170,11 +170,6 @@ OPENROUTER_APP_HEADERS: dict[str, str] = {
 }
 
 
-def _is_loopback_url(url: str) -> bool:
-    host = (urllib.parse.urlsplit(url).hostname or "").lower()
-    return host in {"127.0.0.1", "localhost", "::1"}
-
-
 def _is_openrouter_url(url: str) -> bool:
     parsed = urllib.parse.urlsplit(url.strip())
     if parsed.scheme.lower() not in {"http", "https"}:
@@ -189,14 +184,14 @@ def openrouter_attribution_headers(base_url: str) -> dict[str, str]:
     return {}
 
 
-def _build_client(
+def build_http_client(
     base_url: str,
     *,
     proxy_url: str = "",
     timeout: float = _COMPLETION_TIMEOUT,
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> httpx.AsyncClient:
-    local = _is_loopback_url(base_url)
+    local = is_loopback_host(base_url)
     proxy = None if local else proxy_url.strip() or None
     try:
         return httpx.AsyncClient(
@@ -235,7 +230,7 @@ def _normalize_gemini_base(base_url: str) -> str:
     return base
 
 
-def _extract_error_message(response: httpx.Response) -> str:
+def extract_http_error_message(response: httpx.Response) -> str:
     try:
         payload = response.json()
         if isinstance(payload, dict):
@@ -256,7 +251,7 @@ def _extract_error_message(response: httpx.Response) -> str:
 def _completion_data(response: httpx.Response) -> dict[str, Any]:
     status = response.status_code
     if status >= 400:
-        message = _extract_error_message(response)
+        message = extract_http_error_message(response)
         if status in (401, 403):
             code = "LLM_AUTH_ERROR"
         elif status == 429 or re.search(
@@ -300,6 +295,24 @@ def _extract_json_object(raw: str) -> dict[str, Any]:
     return parsed
 
 
+def _extract_translated_text(parsed: dict[str, Any], target_language: str) -> str:
+    """Require the requested target language key (exact code, case-insensitive code, or language name)."""
+    candidate = parsed.get(target_language)
+    if candidate is None:
+        clean_target = target_language.strip()
+        accepted = {clean_target.casefold()}
+        lang_name = LANGUAGE_NAMES.get(clean_target) or LANGUAGE_NAMES.get(clean_target.lower())
+        if lang_name:
+            accepted.add(lang_name.casefold())
+        for key, value in parsed.items():
+            if isinstance(key, str) and key.strip().casefold() in accepted:
+                candidate = value
+                break
+    if not isinstance(candidate, str) or not candidate.strip():
+        raise ValueError(f"Missing translated string for {target_language!r}: {json.dumps(parsed, ensure_ascii=False)[:200]}")
+    return candidate.strip()
+
+
 async def _complete_chat_with_client(
     client: httpx.AsyncClient,
     provider: LLMProviderConfig,
@@ -329,7 +342,7 @@ async def _complete_chat_with_client(
             body["response_format"] = {"type": "json_object"}
         response = await client.post(f"{base}/chat/completions", headers=headers, json=body)
         if response.status_code == 400 and json_mode:
-            message = _extract_error_message(response).lower()
+            message = extract_http_error_message(response).lower()
             if re.search(r"response_format|json_object|json mode", message) and re.search(
                 r"unsupported|not support|doesn't support|unknown parameter|unrecognized", message
             ):
@@ -423,7 +436,7 @@ async def complete_chat(
     if requires_key and not api_key.strip():
         raise AppError(422, "PROVIDER_NOT_CONFIGURED", f"API key is missing for provider {provider.name}.")
 
-    context = nullcontext(client) if client is not None else _build_client(
+    context = nullcontext(client) if client is not None else build_http_client(
         provider.base_url, proxy_url=proxy_url, timeout=timeout, transport=transport
     )
     try:
@@ -454,14 +467,14 @@ async def discover_models(
     """Query the provider's model list endpoint using its native protocol."""
     if not provider.base_url.strip():
         raise AppError(422, "PROVIDER_NOT_CONFIGURED", "Base URL is required before fetching models.")
-    async with _build_client(provider.base_url, proxy_url=proxy_url, timeout=20.0, transport=transport) as client:
+    async with build_http_client(provider.base_url, proxy_url=proxy_url, timeout=20.0, transport=transport) as client:
         if provider.protocol == "openai":
             base = _normalize_openai_base(provider.base_url)
             headers = {"Authorization": f"Bearer {api_key.strip()}"} if api_key.strip() else {}
             headers.update(openrouter_attribution_headers(provider.base_url))
             response = await client.get(f"{base}/models", headers=headers)
             if response.status_code >= 400:
-                raise AppError(502, "LLM_REQUEST_FAILED", _extract_error_message(response))
+                raise AppError(502, "LLM_REQUEST_FAILED", extract_http_error_message(response))
             data = response.json()
             items = data.get("data") if isinstance(data, dict) else []
             return sorted({str(item["id"]) for item in items if isinstance(item, dict) and item.get("id")})
@@ -474,7 +487,7 @@ async def discover_models(
             }
             response = await client.get(f"{base}/v1/models", headers=headers)
             if response.status_code >= 400:
-                raise AppError(502, "LLM_REQUEST_FAILED", _extract_error_message(response))
+                raise AppError(502, "LLM_REQUEST_FAILED", extract_http_error_message(response))
             data = response.json()
             items = data.get("data") if isinstance(data, dict) else []
             return sorted({str(item["id"]) for item in items if isinstance(item, dict) and item.get("id")})
@@ -484,7 +497,7 @@ async def discover_models(
             headers = {"x-goog-api-key": api_key.strip()}
             response = await client.get(f"{base}/v1beta/models", headers=headers)
             if response.status_code >= 400:
-                raise AppError(502, "LLM_REQUEST_FAILED", _extract_error_message(response))
+                raise AppError(502, "LLM_REQUEST_FAILED", extract_http_error_message(response))
             data = response.json()
             items = data.get("models") if isinstance(data, dict) else []
             return sorted(
@@ -590,7 +603,7 @@ async def translate_transcript(
     total = len(segments)
     max_history_messages = 60  # 30 prior sentence pairs kept in rolling context window
 
-    async with _build_client(provider.base_url, proxy_url=proxy_url, timeout=timeout, transport=transport) as client:
+    async with build_http_client(provider.base_url, proxy_url=proxy_url, timeout=timeout, transport=transport) as client:
         for index, segment in enumerate(segments, start=1):
             if check_cancel is not None:
                 check_cancel()
@@ -628,12 +641,7 @@ async def translate_transcript(
                             client=client,
                         )
                         parsed = _extract_json_object(raw_reply)
-                        candidate = parsed.get(target_language)
-                        if candidate is None and len(parsed) == 1:
-                            candidate = next(iter(parsed.values()))
-                        if not isinstance(candidate, str) or not candidate.strip():
-                            raise ValueError(f"Missing translated string for {target_language!r}: {raw_reply[:200]}")
-                        translated_text = candidate.strip()
+                        translated_text = _extract_translated_text(parsed, target_language)
                         break
                     except (AppError, ValueError) as exc:
                         code = exc.code if isinstance(exc, AppError) else "INVALID_PROVIDER_RESULT"

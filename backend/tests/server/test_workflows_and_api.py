@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import os
+import subprocess
+import sys
 import time
 import wave
 from io import BytesIO
@@ -12,7 +16,9 @@ from unittest.mock import Mock
 import pytest
 from fastapi.testclient import TestClient
 
+from backend.app.process_utils import STDERR_TAIL_BYTES
 from backend.app.server.api import create_app
+from backend.app.server.errors import AppError
 
 
 def _make_client(tmp_path, *, auth_token: str = ""):
@@ -499,7 +505,7 @@ def test_stage_worker_export_port_mapping_keep_bg_false_and_japanese_alignment(m
             }
         )
 
-    monkeypatch.setattr("backend.app.server.stage_worker.export.run", fake_export_run)
+    monkeypatch.setattr("backend.app.v1.export.run", fake_export_run)
     exp_out = execute_spec(
         {
             "operation": "media.export/v1",
@@ -566,8 +572,6 @@ def test_system_active_work_counts_all_active_tasks_and_prep(tmp_path):
 
 
 def test_parallel_dag_branches_execute_concurrently_and_cancel_sibling_on_failure(monkeypatch, tmp_path):
-    import asyncio
-    from backend.app.server.errors import AppError
 
     app, client = _make_client(tmp_path)
     with client:
@@ -676,10 +680,42 @@ def test_parallel_dag_branches_execute_concurrently_and_cancel_sibling_on_failur
         assert steps_by_id["translate"] == "failed"
 
 
+def _assert_process_gone(pid):
+    if os.name == "nt":
+        listing = subprocess.check_output(
+            ["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+        assert f'"{pid}"'.encode() not in listing
+    else:
+        with pytest.raises(ProcessLookupError):
+            os.kill(pid, 0)
+
+
+def _install_process_tree(monkeypatch, app, marker):
+    # Only replace the command. The actual scheduler owns both process pipes
+    # and the process group. The grandchild reports readiness after exec.
+    real_create = asyncio.create_subprocess_exec
+    grandchild = (
+        "import os, pathlib, signal, sys, time; "
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+        "pathlib.Path(sys.argv[1]).write_text(f'{os.getppid()} {os.getpid()}'); "
+        "time.sleep(30)"
+    )
+    child = (
+        "import subprocess, sys; "
+        "subprocess.run([sys.executable, '-c', sys.argv[1], sys.argv[2]], "
+        "creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))"
+    )
+
+    async def launch(*args, **kwargs):
+        return await real_create(sys.executable, "-c", child, grandchild, str(marker), **kwargs)
+
+    monkeypatch.setattr(app.state.resources, "compute_python", lambda: sys.executable)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", launch)
+
+
 def test_parallel_review_approval_stale_cancel_and_real_subprocess_reap(monkeypatch, tmp_path):
-    import asyncio
-    import sys
-    from backend.app.server.errors import AppError
 
     app, client = _make_client(tmp_path)
     with client:
@@ -725,10 +761,13 @@ def test_parallel_review_approval_stale_cancel_and_real_subprocess_reap(monkeypa
 
         async def fake_translate(transcript, **_kwargs):
             if mode == "real_subproc_fail":
-                await asyncio.wait_for(ref_started.wait(), timeout=3.0)
+                async with asyncio.timeout(5):
+                    while not marker.exists() or not marker.stat().st_size:
+                        await asyncio.sleep(0.01)
                 raise AppError(502, "TRANSLATION_FAILED", "boom")
             return {"source_language": "en", "target_language": "zh", "segments": [{"segment_id": "s1", "text": "嗨"}]}
 
+        orig_run_subproc = app.state.runner._run_stage_subprocess
         monkeypatch.setattr(app.state.runner, "_run_stage_subprocess", fake_subprocess)
         monkeypatch.setattr("backend.app.server.dag.translate_transcript", fake_translate)
 
@@ -807,18 +846,11 @@ def test_parallel_review_approval_stale_cancel_and_real_subprocess_reap(monkeypa
         assert late_approve.status_code == 409
 
         # 3. Real sleeping child subprocess is terminated promptly (no stdout-EOF hang) when sibling fails.
-        orig_run_subproc = app.state.runner._run_stage_subprocess
+        marker = tmp_path / "child-pids"
+        _install_process_tree(monkeypatch, app, marker)
 
         async def hybrid_subproc(task_id: str, node_id: str, spec: dict):
             if spec["operation"] == "speech.reference/v1":
-                ref_started.set()
-                monkeypatch.setattr(app.state.resources, "compute_python", lambda: sys.executable)
-                real_create = asyncio.create_subprocess_exec
-
-                async def sleep_exec(*_args, **kwargs):
-                    return await real_create(sys.executable, "-c", "import time; time.sleep(10)", **kwargs)
-
-                monkeypatch.setattr(asyncio, "create_subprocess_exec", sleep_exec)
                 return await orig_run_subproc(task_id, node_id, spec)
             return await fake_subprocess(task_id, node_id, spec)
 
@@ -832,22 +864,23 @@ def test_parallel_review_approval_stale_cancel_and_real_subprocess_reap(monkeypa
             files={"input.video": ("a.mp4", b"mp4", "video/mp4")},
         )
         assert res_f.status_code == 200
-        for _ in range(400):
+        while time.monotonic() - started_at < 5:
             t = client.get("/api/tasks/par-subproc-fail").json()
             if t["status"] == "failed":
                 break
             time.sleep(0.005)
         assert t["status"] == "failed" and t["error"]["code"] == "TRANSLATION_FAILED"
-        assert time.monotonic() - started_at < 3.0
+        assert time.monotonic() - started_at < 5
+        child, grandchild = map(int, marker.read_text().split())
+        _assert_process_gone(child)
+        _assert_process_gone(grandchild)
 
 
 def test_upload_cover_extraction_cancel_retry_and_delete_races(monkeypatch, tmp_path):
-    import asyncio
     import threading
 
     import httpx
 
-    from backend.app.server.errors import AppError
 
     app = create_app(config_dir=tmp_path / "cfg")
     runner = app.state.runner
@@ -1140,10 +1173,10 @@ def test_upload_cover_extraction_cancel_retry_and_delete_races(monkeypatch, tmp_
             dl_cover_b = b"\xff\xd8DL-B\xff\xd9"
             dl_extract_calls = 0
 
-            def fake_download(_url, work_dir, **_kwargs):
-                video = Path(work_dir) / "source.mp4"
+            async def fake_download(task_id, node_id, spec):
+                video = Path(spec["workDir"]) / "source.mp4"
                 video.write_bytes(b"mp4")
-                return video, {"title": "Video"}
+                return {"artifacts": {"video": str(video)}, "outputs": {"metadata": {"title": "Video"}}}
 
             def dl_gated_extract(_video_path: Path, output_path: Path) -> None:
                 nonlocal dl_extract_calls
@@ -1154,7 +1187,7 @@ def test_upload_cover_extraction_cancel_retry_and_delete_races(monkeypatch, tmp_
                     raise AppError(422, "INVALID_MEDIA", "Late ffmpeg error from task A")
                 output_path.write_bytes(dl_cover_b)
 
-            monkeypatch.setattr("backend.app.server.dag.download_video", fake_download)
+            monkeypatch.setattr(runner, "_run_stage_subprocess", fake_download)
             monkeypatch.setattr(runner, "_extract_cover_frame", dl_gated_extract)
 
             dl_payload = {
@@ -1561,3 +1594,427 @@ def test_export_node_translation_input_is_optional_and_validated(tmp_path: Path)
     srt_text = Path(out["artifacts"]["sourceSubtitles"]).read_text(encoding="utf-8")
     assert "Hello world" in srt_text
     assert "Second line" in srt_text
+
+
+@pytest.mark.parametrize("exit_code,payload", [(0, {"ok": True}), (9, {"ok": True}), (0, {"ok": 1}), (0, None)])
+def test_stage_drains_stderr_and_checks_exit_and_result(tmp_path, monkeypatch, exit_code, payload):
+    app, _ = _make_client(tmp_path)
+    runner = app.state.runner
+    real_create = asyncio.create_subprocess_exec
+    script = """
+import pathlib, sys
+sys.stderr.write('x' * (4 * 1024 * 1024) + 'tail-marker')
+print('worker finished', flush=True)
+pathlib.Path(sys.argv[1]).write_text(sys.argv[2])
+sys.exit(int(sys.argv[3]))
+"""
+
+    async def launch(*args, **kwargs):
+        return await real_create(sys.executable, "-c", script, args[-1], json.dumps(payload), str(exit_code), **kwargs)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", launch)
+    monkeypatch.setattr(app.state.resources, "compute_python", lambda: sys.executable)
+    monkeypatch.setattr(app.state.resources, "child_process_env", os.environ.copy)
+    app.state.settings.configure_data_dir(str(tmp_path))
+    stage = runner._run_stage_subprocess("task", "node", {"workDir": str(tmp_path)})
+    if exit_code == 0 and payload and payload["ok"] is True:
+        assert asyncio.run(asyncio.wait_for(stage, 5)) == payload
+    else:
+        with pytest.raises(AppError) as error:
+            asyncio.run(asyncio.wait_for(stage, 5))
+        assert error.value.code == "STAGE_FAILED"
+        assert error.value.message.endswith("tail-marker")
+        assert len(error.value.message) <= STDERR_TAIL_BYTES
+    assert "worker finished" in runner.log_path("task").read_text()
+
+
+def test_lifespan_reaps_stage_tree_before_closing_db(tmp_path, monkeypatch):
+    app, client = _make_client(tmp_path)
+    marker = tmp_path / "pids"
+    _install_process_tree(monkeypatch, app, marker)
+    with client:
+        client.post("/api/setup", json={"action": "configure", "path": str(tmp_path / "data")})
+        doc = client.get("/api/workflow-documents/youdub.audio-subtitles").json()["document"]
+        response = client.post("/api/tasks", data={"request": json.dumps({"graphDocument": doc})},
+                               files={"input.audio": ("audio.wav", b"wav")})
+        assert response.status_code == 200, response.text
+        deadline = time.monotonic() + 5
+        while not marker.exists() or not marker.stat().st_size:
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+        child, grandchild = map(int, marker.read_text().split())
+    assert not app.state.db.ready
+    assert not app.state.runner.has_active_runs()
+    _assert_process_gone(child)
+    _assert_process_gone(grandchild)
+
+
+@pytest.fixture
+def workspace(tmp_path):
+    app, client = _make_client(tmp_path)
+    with client:
+        assert client.post("/api/setup", json={"action": "configure", "path": str(tmp_path / "data")}).is_success
+        yield app.state.runner, client
+
+
+def _seed_task(runner, graph, *, status="succeeded"):
+    return runner.db.create_task({
+        "id": "parent", "status": status, "sourceName": "clip", "workflowId": "wf", "workflowVersion": "1",
+        "graphSnapshot": graph,
+        "steps": [{"id": n["id"], "status": "awaiting_review" if status == "paused" else "completed"}
+                  for n in graph["nodes"]],
+    })
+
+
+@pytest.mark.parametrize("endpoint", ["approve", "corrections"])
+def test_review_failure_preserves_revision_result_and_action(workspace, endpoint, monkeypatch):
+    runner, client = workspace
+    db = runner.db
+    graph = {"nodes": [{"id": "export"}], "edges": [],
+             "outputs": [{"id": "video", "source": {"nodeId": "export", "portId": "video"}}]}
+    task = _seed_task(runner, graph, status="paused")
+    db.add_node_result("parent", "export", source="computed", outputs={})
+    before = db.get_node_results("parent", "export")
+    db.update_step_fields("parent", "export", progress=0.5, message="progress")
+    assert db.get_task("parent")["revision"] == task["revision"]
+    body = {"actionId": "review", "continue": True, "expectedTaskRevision": task["revision"]}
+    url = f"/api/tasks/parent/nodes/export/{endpoint}"
+    publish = Mock()
+    monkeypatch.setattr(runner.events, "publish", publish)
+    response = client.post(url, json=body)
+    assert response.status_code == 500 and response.json()["error"]["code"] == "MISSING_OUTPUT"
+    assert db.get_node_results("parent", "export") == before
+    assert db.get_action("parent", "review") is None
+    assert db.get_task("parent")["status"] == "paused"
+    assert db.get_task("parent")["revision"] == task["revision"]
+    publish.assert_not_called()
+    video = runner.task_dir("parent") / "video.mp4"
+    video.parent.mkdir()
+    video.write_bytes(b"video")
+    runner._register_node_artifacts("parent", "export", {"video": str(video)})
+    # Exercise rollback even after the nested writes have actually reached SQLite.
+    method = "mark_node_approved" if endpoint == "approve" else "add_node_result"
+    write = getattr(db, method)
+
+    def fail_after_write(*args, **kwargs):
+        write(*args, **kwargs)
+        raise AppError(500, "WRITE_FAILED", "Injected failure")
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(db, method, fail_after_write)
+        assert client.post(url, json=body).json()["error"]["code"] == "WRITE_FAILED"
+    assert db.get_node_results("parent", "export") == before
+    assert db.get_task("parent")["revision"] == task["revision"]
+    assert db.get_action("parent", "review") is None
+    publish.assert_not_called()
+    assert client.post(url, json=body).json()["status"] == "succeeded"
+    assert db.get_action("parent", "review")
+    assert client.post(url, json=body).json()["revision"] == task["revision"] + 1
+
+
+def test_submission_and_rerun_disk_failure_leave_no_task(workspace, monkeypatch):
+    runner, client = workspace
+    doc = client.get("/api/workflow-documents/youdub.audio-subtitles").json()["document"]
+    request = {"id": "retryable", "graphDocument": doc}
+    _seed_task(runner, doc)
+    with monkeypatch.context() as scoped:
+        scoped.setattr(runner, "_persist_artifact_index", Mock(side_effect=OSError("disk full")))
+        with pytest.raises(OSError, match="disk full"):
+            client.post("/api/tasks", data={"request": json.dumps(request)}, files={"input.audio": ("a.wav", b"wav")})
+        assert not runner.db.task_exists("retryable") and not runner.task_dir("retryable").exists()
+        with pytest.raises(OSError, match="disk full"):
+            client.post("/api/tasks/parent/rerun", json=request)
+        assert not runner.db.task_exists("retryable") and not runner.task_dir("retryable").exists()
+    monkeypatch.setattr(runner, "_spawn_runner", Mock())
+    response = client.post("/api/tasks", data={"request": json.dumps(request)}, files={"input.audio": ("a.wav", b"wav")})
+    assert response.status_code == 200 and response.json()["id"] == "retryable"
+    assert runner.resolve_artifact_path("retryable", "input:audio")[0].read_bytes() == b"wav"
+
+
+@pytest.mark.parametrize("endpoint", ["test", "models"])
+def test_llm_probe_secret_origin_and_protocol_validation(workspace, monkeypatch, endpoint):
+    _, client = workspace
+    seen = []
+
+    async def probe(cfg, key, **kwargs):
+        seen.append(key)
+        return {} if endpoint == "test" else []
+
+    monkeypatch.setattr("backend.app.server.api.probe_connection" if endpoint == "test"
+                        else "backend.app.server.api.discover_models", probe)
+    url = "/api/llm/providers/example"
+    assert client.put(url, json={"name": "Example", "protocol": "invalid"}).status_code == 422
+    assert client.put(url, json={"name": "Example", "api_key": "fixture", "base_url": "https://example.org/v1"}).is_success
+    assert client.post(f"{url}/{endpoint}", json={"protocol": "invalid"}).status_code == 422
+    for base in ["https://example.org:443/v2", "https://other.example", "http://example.org", "https://example.org:44"]:
+        assert client.post(f"{url}/{endpoint}", json={"base_url": base}).is_success
+    assert client.post(f"{url}/{endpoint}", json={"base_url": "https://other.example", "api_key": "draft"}).is_success
+    assert seen == ["fixture", "", "", "", "draft"]
+
+
+def test_workspace_paths_and_discard_failures(workspace, tmp_path, monkeypatch):
+    _, client = workspace
+    staging = tmp_path / "data/uploads/valid"
+    staging.mkdir()
+    sentinel = staging / "keep"
+    sentinel.write_text("keep")
+    for component in ("%2E%2E", "%2E", "..%5Coutside"):
+        assert client.delete(f"/api/imports/{component}").status_code == 422
+    doc = client.get("/api/workflow-documents/youdub.audio-subtitles").json()["document"]
+    response = client.post("/api/tasks", data={"request": json.dumps({"id": "../outside", "graphDocument": doc})},
+                           files={"input.audio": ("a.wav", b"wav")})
+    assert response.status_code == 422
+    with monkeypatch.context() as scoped:
+        scoped.setattr("backend.app.server.api.shutil.rmtree", Mock(side_effect=PermissionError("denied")))
+        assert client.delete("/api/imports/valid").status_code == 500
+    assert sentinel.read_text() == "keep"
+    assert client.delete("/api/imports/valid").status_code == 204
+    assert not staging.exists()
+    assert client.delete("/api/imports/valid").status_code == 204
+
+
+def test_disabled_translation_provider_is_rejected_at_execution(workspace, monkeypatch):
+    runner, client = workspace
+    assert client.put("/api/llm/providers/off", json={"name": "Off", "enabled": False}).is_success
+    call = Mock(side_effect=AssertionError("disabled provider executed"))
+    monkeypatch.setattr("backend.app.server.dag.translate_transcript", call)
+    node = {"id": "translate", "type": "youdub.translate", "provider": {"id": "off"}, "typeVersion": "1.0.0"}
+    with pytest.raises(AppError) as error:
+        asyncio.run(runner._execute_node("task", {"nodes": [node], "edges": []}, node, {}))
+    assert error.value.code == "PROVIDER_NOT_CONFIGURED"
+    call.assert_not_called()
+
+
+def test_real_reference_worker_and_derived_audio_survive_parent_deletion(workspace, monkeypatch):
+    runner, client = workspace
+    doc = client.get("/api/workflow-documents/youdub.dubbing").json()["document"]
+    doc["nodes"] = [n for n in doc["nodes"] if n["id"] not in {"mix", "export"}]
+    doc["edges"] = [e for e in doc["edges"] if e["target"]["nodeId"] not in {"mix", "export"}]
+    doc["outputs"] = []
+    _seed_task(runner, doc)
+    parent = runner.task_dir("parent")
+    parent.mkdir()
+    vocals = parent / "vocals.wav"
+    with wave.open(str(vocals), "wb") as audio:
+        audio.setparams((1, 2, 16000, 0, "NONE", ""))
+        audio.writeframes(b"\x01\x00" * 16000)
+    transcript = {"detected_language": "en", "segments": [{"id": "s", "text": "Hello", "start_ms": 0, "end_ms": 1000}]}
+    for nid, outputs in {
+        "prepare": {},
+        "separate": runner._register_node_artifacts("parent", "separate", {"vocals": str(vocals)}),
+        "recognize": {"transcript": transcript},
+        "translate": {"translation": {}},
+    }.items():
+        runner.db.add_node_result("parent", nid, source="computed", outputs=outputs, approved=True)
+    monkeypatch.setattr(runner.resources, "compute_python", lambda: sys.executable)
+    nodes = {n["id"]: n for n in doc["nodes"]}
+    result = asyncio.run(runner._execute_node("parent", doc, nodes["reference"], {}))
+    assert str(parent) not in json.dumps(result)
+    ref_id = "reference:" + result["references"]["s"]["artifactId"]
+    expected = runner.resolve_artifact_path("parent", ref_id)[0].read_bytes()
+    runner.db.add_node_result("parent", "reference", source="computed", outputs=result, approved=True)
+    monkeypatch.setattr(runner, "_spawn_runner", Mock())
+    response = client.post("/api/tasks/parent/rerun", json={"id": "derived"})
+    assert response.status_code == 200, response.text
+    assert client.delete("/api/tasks/parent").status_code == 204
+    assert not parent.exists()
+    assert client.get(f"/api/tasks/derived/artifacts/{ref_id}").content == expected
+    inputs = runner._collect_node_inputs_for_exec("derived", doc, "synthesize", {})
+    ref_path = Path(json.loads(Path(inputs["references"]).read_text())["s"]["path"])
+    assert ref_path.is_relative_to(runner.task_dir("derived"))
+    assert ref_path.read_bytes() == expected
+
+
+def test_branch_audio_is_resolved_by_edges_and_segment_id(workspace, monkeypatch):
+    from backend.app.server.stage_worker import execute_spec
+    from backend.app.v1 import forced_alignment
+
+    runner, client = workspace
+    graph = client.get("/api/workflow-documents/youdub.subtitles-dubbing").json()["document"]
+    align = next(n for n in graph["nodes"] if n["type"] == "youdub.align")
+    align["provider"]["device"] = "cpu"
+    graph["nodes"][:0] = [{"id": "other-synth", "type": "youdub.synthesize"}, {"id": "other-mix", "type": "youdub.mix"}]
+    _seed_task(runner, graph)
+    folder = runner.task_dir("parent")
+    folder.mkdir()
+    for node, keys in {
+        "other-synth": ["speech-000001", "speech-000002"],
+        "other-mix": ["adjusted-0001", "adjusted-0002"],
+        "synthesize": ["speech-000001", "speech-000002"],
+        "mix": ["adjusted-0002"],
+    }.items():
+        paths = {}
+        for key in keys:
+            path = folder / f"{node}-{key}.wav"
+            path.write_text(path.stem)
+            paths[key] = str(path)
+        runner._register_node_artifacts("parent", node, paths)
+    for nid, outputs in {
+        "recognize": {"transcript": {"detected_language": "en", "segments": [
+            {"id": "a", "text": "A", "start_ms": 0, "end_ms": 100},
+            {"id": "b", "text": "B", "start_ms": 100, "end_ms": 200},
+        ]}},
+        "translate": {"translation": {"source_language": "en", "target_language": "zh", "segments": [
+            {"segment_id": "a", "text": "甲"}, {"segment_id": "b", "text": "乙"},
+        ]}},
+        "synthesize": {"speechAudio": {"segments": [
+            {"id": "b", "artifactId": "speech-000001"}, {"id": "a", "artifactId": "speech-000002"},
+        ]}},
+        "mix": {"dubbedTimeline": {"segments": [
+            {"segment_id": "a", "dubbed_start_ms": 20, "dubbed_end_ms": 105},
+            {"segment_id": "b", "dubbed_start_ms": 105, "dubbed_end_ms": 200},
+        ]}},
+    }.items():
+        runner.db.add_node_result("parent", nid, source="computed", outputs=outputs)
+
+    def check_audio(ctx, rows, split, progress, *, audio_paths):
+        assert [p.read_text() for p in audio_paths] == ["synthesize-speech-000002", "mix-adjusted-0002"]
+        assert [row.start_ms for row, text in rows] == [20, 105]
+        return [(20, 105, "甲"), (105, 200, "乙")]
+
+    async def run_stage(task_id, node_id, spec):
+        return execute_spec(spec)
+
+    monkeypatch.setattr(forced_alignment, "align", check_audio)
+    monkeypatch.setattr(runner, "_run_stage_subprocess", run_stage)
+    result = asyncio.run(runner._execute_node("parent", graph, align, {}))
+    assert len(result["alignedSubtitles"]["cues"]) == 2
+
+
+def test_workspace_switch_rechecks_after_validation_and_during_upload(workspace, monkeypatch, tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from backend.app.server import api
+
+    runner, client = workspace
+    new_path = str(tmp_path / "other")
+    started, release = Event(), Event()
+    preparing = Event()
+
+    def gate(*args):
+        started.set()
+        assert release.wait(5)
+
+    monkeypatch.setattr(runner.resources, "validate_ffmpeg_path", gate)
+    monkeypatch.setattr(runner.resources, "is_preparing", preparing.is_set)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        patch = pool.submit(client.patch, "/api/settings", json={"data_dir": new_path, "ffmpeg_path": "test"})
+        assert started.wait(5)
+        preparing.set()
+        release.set()
+        assert patch.result().status_code == 409
+        assert client.post("/api/setup", json={"action": "configure", "path": new_path}).status_code == 409
+        preparing.clear()
+        started.clear()
+        release.clear()
+        save = api._save_upload
+
+        def save_gated(upload, path):
+            gate()
+            save(upload, path)
+
+        monkeypatch.setattr(api, "_save_upload", save_gated)
+        upload = pool.submit(client.post, "/api/tasks", data={"request": "{}"}, files={"input.audio": ("a.wav", b"wav")})
+        assert started.wait(5)
+        try:
+            assert client.patch("/api/settings", json={"data_dir": new_path}).status_code == 409
+        finally:
+            release.set()
+        assert upload.result().status_code == 422
+    assert runner.settings.data_path() == (tmp_path / "data").resolve()
+    assert client.patch("/api/settings", json={"data_dir": new_path}).is_success
+    assert runner.db.db_path == (tmp_path / "other/youdub.sqlite").resolve()
+
+
+def test_workspace_switch_corrupt_sqlite_stays_atomic_and_switch_recovers_stale_tasks(workspace, tmp_path):
+    from backend.app.server.db import Database
+
+    runner, client = workspace
+    orig_data = (tmp_path / "data").resolve()
+
+    # 1. Switching to a directory with a corrupt sqlite file keeps both settings and DB on orig_data.
+    corrupt_dir = tmp_path / "corrupt-ws"
+    corrupt_dir.mkdir()
+    (corrupt_dir / "youdub.sqlite").write_bytes(b"not a valid sqlite database")
+    with pytest.raises(Exception):
+        client.patch("/api/settings", json={"data_dir": str(corrupt_dir)})
+    assert runner.settings.data_path() == orig_data
+    assert runner.db.db_path == orig_data / "youdub.sqlite"
+
+    # 2. Switching into a workspace containing a stale 'running' task recovers it to 'failed' so we can switch away.
+    stale_dir = tmp_path / "stale-ws"
+    stale_dir.mkdir()
+    stale_db = Database(stale_dir / "youdub.sqlite")
+    stale_db.create_task(
+        {
+            "id": "crashed-task",
+            "status": "running",
+            "sourceName": "video.mp4",
+            "workflowId": "youdub.graph",
+            "workflowVersion": "1",
+            "graphSnapshot": {"nodes": [], "edges": []},
+            "steps": [],
+        }
+    )
+    stale_db.close()
+
+    assert client.patch("/api/settings", json={"data_dir": str(stale_dir)}).status_code == 200
+    assert runner.db.get_task("crashed-task")["status"] == "failed"
+    assert client.patch("/api/settings", json={"data_dir": str(orig_data)}).status_code == 200
+
+
+def test_discard_import_blocks_in_flight_upload_and_cleans_leftover_dir(workspace, monkeypatch, tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    from backend.app.server import api
+
+    runner, client = workspace
+    started, release = Event(), Event()
+    real_save = api._save_upload
+
+    def gated_save(upload, path):
+        started.set()
+        assert release.wait(5)
+        real_save(upload, path)
+
+    monkeypatch.setattr(api, "_save_upload", gated_save)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        upload = pool.submit(
+            client.post,
+            "/api/tasks",
+            data={"request": json.dumps({"id": "sub-123"})},
+            files={"input.audio": ("a.wav", b"wav")},
+        )
+        assert started.wait(5)
+        try:
+            assert client.delete("/api/imports/sub-123").status_code == 409
+        finally:
+            release.set()
+        assert upload.result().status_code == 422
+
+    leftover = (tmp_path / "data" / "uploads" / "sub-crashed" / "attempt-1")
+    leftover.mkdir(parents=True)
+    (leftover / "video.mp4").write_bytes(b"partial")
+    assert client.delete("/api/imports/sub-crashed").status_code == 204
+    assert not (tmp_path / "data" / "uploads" / "sub-crashed").exists()
+
+
+def test_system_shutdown_endpoint_requires_token_and_invokes_callback(tmp_path):
+    from fastapi.testclient import TestClient
+    from backend.app.server.api import create_app
+
+    # Without auth token configured, endpoint refuses shutdown.
+    app_no_auth = create_app(config_dir=tmp_path / "cfg1", auth_token="")
+    with TestClient(app_no_auth) as client:
+        assert client.post("/api/system/shutdown").status_code == 403
+
+    # With auth token configured, unauthenticated is 401 and authenticated triggers callback.
+    called = []
+    app_auth = create_app(config_dir=tmp_path / "cfg2", auth_token="secret-tok")
+    app_auth.state.request_shutdown = lambda: called.append(True)
+    with TestClient(app_auth) as client:
+        assert client.post("/api/system/shutdown").status_code == 401
+        resp = client.post("/api/system/shutdown", headers={"Authorization": "Bearer secret-tok"})
+        assert resp.status_code == 202
+        assert called == [True]
