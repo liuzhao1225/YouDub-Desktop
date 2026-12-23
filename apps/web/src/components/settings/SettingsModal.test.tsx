@@ -390,7 +390,7 @@ function mountImageSettings(imageProviders: ImageProviderView[] = []) {
     if (init?.method === 'POST' && path.endsWith('/test')) {
       return path === arkPath + '/test'
         ? { ok: true, model: seedream4, profile: 'seedream-4.x', latencyMs: 187 }
-        : { ok: true, model: 'gpt-image-1.5', profile: 'openai-images', latencyMs: 120 }
+        : { ok: true, model: 'gpt-image-2.6-sunburst', profile: 'openai-images', latencyMs: 120 }
     }
     if (init?.method === 'PUT') {
       const { name, protocol, preset, base_url, default_model, models, enabled } = JSON.parse(String(init.body))
@@ -450,15 +450,15 @@ it('adds, tests, saves, and deletes a custom OpenAI-compatible image provider', 
   const { request, body } = mountImageSettings()
   await screen.findByRole('button', { name: /火山方舟 \(Seedream\)/ })
   await user.click(screen.getByRole('button', { name: '添加生图服务' }))
-  expect(screen.getByRole('textbox', { name: '默认模型' })).toHaveValue('gpt-image-1.5')
+  expect(screen.getByRole('textbox', { name: '默认模型' })).toHaveValue('gpt-image-2.6-sunburst')
   expect(screen.getByRole('button', { name: '接口协议' })).toHaveTextContent('OpenAI 兼容')
 
   await user.type(screen.getByLabelText('API Key'), 'sk-openai-img')
   await user.click(screen.getByRole('button', { name: '测试连接' }))
-  expect(await screen.findByText('连接成功（gpt-image-1.5 · OpenAI Images 模式，120 ms）')).toBeVisible()
+  expect(await screen.findByText('连接成功（gpt-image-2.6-sunburst · OpenAI Images 模式，120 ms）')).toBeVisible()
   await user.click(screen.getByRole('button', { name: '保存' }))
   expect(await screen.findByText('已保存')).toBeVisible()
-  expect(body('/api/image/providers/openai-image', 'PUT')).toMatchObject({ protocol: 'openai', default_model: 'gpt-image-1.5', api_key: 'sk-openai-img' })
+  expect(body('/api/image/providers/openai-image', 'PUT')).toMatchObject({ protocol: 'openai', default_model: 'gpt-image-2.6-sunburst', api_key: 'sk-openai-img' })
 
   await user.click(screen.getByRole('button', { name: '删除' }))
   await waitFor(() => expect(request).toHaveBeenCalledWith('/api/image/providers/openai-image', { method: 'DELETE' }))
