@@ -41,8 +41,8 @@ PRESETS: dict[str, dict[str, Any]] = {
         "name": "OpenAI",
         "protocol": "openai",
         "base_url": "https://api.openai.com/v1",
-        "default_model": "gpt-4o-mini",
-        "models": ["gpt-4o-mini", "gpt-4o", "gpt-4.1-mini"],
+        "default_model": "gpt-6-luna",
+        "models": ["gpt-6-luna"],
         "requires_api_key": True,
     },
     "anthropic": {
@@ -176,6 +176,13 @@ def _is_openrouter_url(url: str) -> bool:
         return False
     host = (parsed.hostname or "").lower()
     return host == "openrouter.ai" or host.endswith(".openrouter.ai")
+
+
+def _is_official_openai_url(url: str) -> bool:
+    parsed = urllib.parse.urlsplit(url.strip())
+    if parsed.scheme.lower() not in {"http", "https"}:
+        return False
+    return (parsed.hostname or "").lower() == "api.openai.com"
 
 
 def openrouter_attribution_headers(base_url: str) -> dict[str, str]:
@@ -336,7 +343,14 @@ async def _complete_chat_with_client(
             "messages": openai_messages,
             "temperature": 0.2,
         }
-        if max_tokens:
+        # GPT-6 models on the official API reject max_tokens and reject a
+        # non-default temperature while reasoning; reasoning_effort="none"
+        # is OpenAI's recommended starting point for GPT-4.x workloads.
+        if _is_official_openai_url(provider.base_url) and chosen_model.startswith("gpt-6"):
+            body["reasoning_effort"] = "none"
+            if max_tokens:
+                body["max_completion_tokens"] = max_tokens
+        elif max_tokens:
             body["max_tokens"] = max_tokens
         if json_mode:
             body["response_format"] = {"type": "json_object"}

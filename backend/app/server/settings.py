@@ -33,9 +33,8 @@ SEEDREAM_MODEL_PRESETS = [
     "doubao-seededit-3-0-i2i-250628",
 ]
 OPENAI_IMAGE_MODEL_PRESETS = [
-    "gpt-image-1.5",
-    "gpt-image-1",
-    "gpt-image-1-mini",
+    "gpt-image-2.6-sunburst",
+    "gpt-image-2.6-flare",
 ]
 GEMINI_IMAGE_MODEL_PRESETS = [
     "gemini-2.5-flash-image",

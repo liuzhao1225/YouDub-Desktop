@@ -12,8 +12,8 @@ const FALLBACK_LLM_PRESETS: LLMPreset[] = [
     name: 'OpenAI',
     protocol: 'openai',
     base_url: 'https://api.openai.com/v1',
-    default_model: 'gpt-4o-mini',
-    models: ['gpt-4o-mini'],
+    default_model: 'gpt-6-luna',
+    models: ['gpt-6-luna'],
     requires_api_key: true,
   },
   {
@@ -39,7 +39,7 @@ const SEEDREAM_MODELS = [
   'doubao-seededit-3-0-i2i-250628',
 ]
 
-const OPENAI_IMAGE_MODELS = ['gpt-image-1.5', 'gpt-image-1', 'gpt-image-1-mini']
+const OPENAI_IMAGE_MODELS = ['gpt-image-2.6-sunburst', 'gpt-image-2.6-flare']
 
 const GEMINI_IMAGE_MODELS = ['gemini-2.5-flash-image', 'gemini-3-pro-image-preview']
 
