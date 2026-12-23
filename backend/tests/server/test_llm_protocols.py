@@ -16,7 +16,7 @@ from backend.app.server.llm import (
     probe_connection,
     translate_transcript,
 )
-from backend.app.server.settings import LLMProviderConfig
+from backend.app.server.settings import OPENAI_IMAGE_MODEL_PRESETS, LLMProviderConfig
 
 
 @pytest.mark.parametrize("protocol,url_part", [
@@ -456,3 +456,39 @@ async def test_translation_accepts_case_insensitive_code_or_language_name(tmp_pa
 
     result = await translate_one(tmp_path, provider, handler)
     assert result["segments"][0]["text"] == "你好"
+
+
+def test_openai_preset_uses_supported_models():
+    preset = PRESETS["openai"]
+    assert preset["default_model"] == "gpt-6-luna"
+    assert preset["models"] == ["gpt-6-luna"]
+    assert OPENAI_IMAGE_MODEL_PRESETS == ["gpt-image-2.6-sunburst", "gpt-image-2.6-flare"]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "base_url,model,expected",
+    [
+        ("https://api.openai.com/v1", "gpt-6-luna",
+         {"reasoning_effort": "none", "max_completion_tokens": 16}),
+        ("https://api.example.com/v1", "gpt-6-luna", {"max_tokens": 16}),
+        ("https://api.openai.com/v1", "custom-model", {"max_tokens": 16}),
+    ],
+)
+async def test_gpt6_official_openai_probe_params(base_url, model, expected):
+    seen = []
+
+    def handler(request):
+        seen.append(json.loads(request.content.decode()))
+        return httpx.Response(200, json={"choices": [{"message": {"content": "OK"}}]})
+
+    provider = LLMProviderConfig(
+        id="p", name="P", protocol="openai", preset="openai",
+        base_url=base_url, default_model=model,
+    )
+    probe = await probe_connection(provider, "sk-test", transport=httpx.MockTransport(handler))
+    assert probe["ok"] is True
+    for key, value in expected.items():
+        assert seen[0][key] == value
+    assert ("max_tokens" in seen[0]) == ("max_tokens" in expected)
+    assert ("reasoning_effort" in seen[0]) == ("reasoning_effort" in expected)
