@@ -44,6 +44,23 @@ def test_parse_subtitle_cues_cleans_webvtt_tags_rolling_duplicates_and_overlaps(
     ]
 
 
+@pytest.mark.parametrize("cue_id", ["NOTE-1", "notebook", "style-2", "REGION-east", "webvtt-4"])
+def test_parse_subtitle_cues_keeps_ids_starting_with_webvtt_keywords(cue_id):
+    vtt = (
+        "WEBVTT\n\n"
+        "NOTE editor comment\n\n"
+        f"{cue_id}\n"
+        "00:01.250 --> 00:03.500\n"
+        "First line\n\n"
+        "00:04.000 --> 00:05.000\n"
+        "Second line\n"
+    )
+    assert parse_subtitle_cues(vtt) == [
+        {"start_ms": 1250, "end_ms": 3500, "text": "First line"},
+        {"start_ms": 4000, "end_ms": 5000, "text": "Second line"},
+    ]
+
+
 def test_build_downloaded_subtitle_pair_checks_timing_for_equal_length_tracks():
     source_cues = [
         {"start_ms": 0, "end_ms": 1000, "text": "First part"},

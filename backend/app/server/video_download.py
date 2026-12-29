@@ -512,7 +512,8 @@ def parse_subtitle_cues(raw_text: str) -> list[dict[str, Any]]:
         if not lines:
             continue
         head = lines[0].upper()
-        if head.startswith("WEBVTT") or head.startswith("NOTE") or head.startswith("STYLE") or head.startswith("REGION"):
+        # A cue identifier can start with a block keyword, e.g. "NOTE-1".
+        if head in {"STYLE", "REGION"} or re.match(r"(?:WEBVTT|NOTE)(?:[ \t]|$)", head):
             continue
         timing_idx = next((idx for idx, line in enumerate(lines) if SUBTITLE_TIMING_RE.match(line)), None)
         if timing_idx is None or timing_idx + 1 >= len(lines):
