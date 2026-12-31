@@ -97,29 +97,46 @@ function mount(request: (path: string, init?: RequestInit) => Promise<unknown>, 
 
 afterEach(() => { cleanup(); window.localStorage.clear() })
 
-it('describes each local ASR model on the quick selector trigger and options', async () => {
+it('describes local ASR models and submits the selected SenseVoice model with an automatic device', async () => {
   const template = makeWorkflow()
+  template.nodes[0].provider.device = 'cuda'
   const [base] = baseDefinitions
   const asrDefinitions: NodeTypeDefinition[] = [
     { ...base, provider: { id: 'whisper', operations: [], label: 'Whisper', models: [{ id: 'large-v3-turbo' }, { id: 'large-v3' }, { id: 'tiny' }] } },
     { ...base, providerId: 'qwen_asr', provider: { id: 'qwen_asr', operations: [], label: 'Qwen3-ASR', models: [{ id: 'Qwen3-ASR-0.6B-hf' }, { id: 'custom-asr' }] } },
+    { ...base, providerId: 'sensevoice', provider: { id: 'sensevoice', operations: [], label: 'SenseVoice', models: [{ id: 'SenseVoiceSmall-int8', name: 'SenseVoice Small INT8 (CPU)', devices: ['cpu'] }] } },
   ]
-  const request = vi.fn(async (path: string) => {
+  const request = vi.fn(async (path: string, init?: RequestInit) => {
     if (path.startsWith('/api/workflow-documents?')) return { items: [{ id: template.id, revision: 1, origin: 'builtin', document: template }] }
     if (path === '/api/node-types') return { items: asrDefinitions }
     if (path.includes('/resources/check')) return { status: 'ready', requirements: [] }
     if (path.includes('/validate')) return { valid: true, diagnostics: [] }
     if (path.startsWith('/api/tasks?')) return { items: [] }
+    if (path === '/api/tasks' && init?.method === 'POST') throw new Error('Connection interrupted')
     throw new Error(`Unexpected request ${path}`)
   })
   mount(request, true)
   const trigger = await screen.findByLabelText('识别模型')
   expect(trigger).toHaveAttribute('title', '快且准确（推荐）')
-  await userEvent.setup().click(trigger)
+  const user = userEvent.setup()
+  await user.click(trigger)
   expect(await screen.findByRole('menuitem', { name: /large-v3 / })).toHaveAttribute('title', '准确度最高，体积最大')
   expect(screen.getByRole('menuitem', { name: /tiny/ })).toHaveAttribute('title', '最小最快，适合测试')
   expect(screen.getByRole('menuitem', { name: /Qwen3-ASR-0.6B/ })).toHaveAttribute('title', '轻量快速，中文与中英混合表现优秀（推荐）')
   expect(screen.getByRole('menuitem', { name: /custom-asr/ })).not.toHaveAttribute('title')
+  await user.click(screen.getByRole('menuitem', { name: /SenseVoice Small INT8/ }))
+  expect(trigger).toHaveTextContent('SenseVoiceSmall-int8')
+
+  const input = screen.getByLabelText('视频 *')
+  fireEvent.drop(input.parentElement!, { dataTransfer: { files: [new File(['video'], 'speech.mp4', { type: 'video/mp4' })] } })
+  const start = screen.getByRole('button', { name: '开始处理' })
+  await waitFor(() => expect(start).toBeEnabled())
+  await user.click(start)
+  await screen.findByText('Connection interrupted')
+  const body = request.mock.calls.find(([path, init]) => path === '/api/tasks' && init?.method === 'POST')![1]!.body as FormData
+  const { graphDocument } = JSON.parse(String(body.get('request')))
+  expect(graphDocument.nodes[0].provider).toEqual({ id: 'sensevoice', model: 'SenseVoiceSmall-int8', device: 'auto' })
+  expect(graphDocument.nodes[1].provider).toEqual({ id: 'whisper' })
 })
 
 it('keeps dropped media across workflows and edits only each node’s declared basic settings for this run', async () => {

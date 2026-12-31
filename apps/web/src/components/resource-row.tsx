@@ -10,7 +10,7 @@ import { ENV_DISPLAY_NAMES } from '@/lib/resource-state'
 import { Progress } from './ui/progress'
 import { sizeLabel } from '@/lib/format'
 
-const purposes: Record<string, MessageKey> = { whisper: 'setup.whisper', qwen_asr: 'setup.qwen_asr', voxcpm: 'setup.voxcpm', voxcpm_mlx: 'setup.voxcpm', demucs: 'setup.demucs', qwen: 'setup.qwen' }
+const purposes: Record<string, MessageKey> = { whisper: 'setup.whisper', qwen_asr: 'setup.qwen_asr', sensevoice: 'setup.sensevoice', voxcpm: 'setup.voxcpm', voxcpm_mlx: 'setup.voxcpm', demucs: 'setup.demucs', qwen: 'setup.qwen' }
 const icons = { prepare: Download, retry: RotateCcw, pause: Pause, resume: Play }
 export function ResourceRow({
   entry,

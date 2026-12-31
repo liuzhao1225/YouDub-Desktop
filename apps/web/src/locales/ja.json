@@ -444,6 +444,7 @@
     "setup.voxcpm": "音声クローン",
     "setup.demucs": "ボーカル分離",
     "setup.qwen": "字幕のタイミング調整",
+    "setup.sensevoice": "CPU でオフライン認識 · 中国語、広東語、英語、日本語、韓国語",
     "setup.qwen_asr": "中国語・多言語音声認識",
     "setup.logs": "診断ログ",
     "setup.copyFailed": "コピー失敗：{error}。下のログを選択してコピーしてください。",

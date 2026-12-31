@@ -43,6 +43,10 @@ def run(context: StageContext, progress: Callable[[float | None, str], None]) ->
 
     context.check_cancel()
     selected = context.config.asr
+    if selected.adapter == "sensevoice":
+        from . import sensevoice
+
+        return sensevoice.run(context, progress)
     if selected.adapter == "qwen_asr":
         return qwen_asr.run(context, progress)
     if selected.adapter != "whisper" or selected.device == "remote":

@@ -1493,7 +1493,9 @@ class TaskRunner:
             for n in graph["nodes"]
         )
         resolved_provider = dict(provider)
-        if operation in _GPU_OPERATIONS and resolved_provider.get("device") in (None, "", "auto"):
+        if operation == "speech.transcribe/v1" and resolved_provider.get("id") == "sensevoice":
+            resolved_provider["device"] = "cpu"
+        elif operation in _GPU_OPERATIONS and resolved_provider.get("device") in (None, "", "auto"):
             allow_mps = operation != "speech.transcribe/v1" or resolved_provider.get("id") == "qwen_asr"
             allow_mlx = (
                 operation == "speech.synthesize/v1"

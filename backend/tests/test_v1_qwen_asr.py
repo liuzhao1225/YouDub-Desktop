@@ -260,10 +260,10 @@ def test_resources_and_workflows_expose_optional_qwen_asr(monkeypatch, tmp_path)
     assert inv["hardwareGuidance"]["tier"] == "recommended"
     assert inv["hardwareGuidance"]["memoryGb"] == 32.0
 
-    # Workflow node catalog exposes both whisper and qwen_asr providers for youdub.transcribe.
+    # Workflow node catalog exposes all built-in providers for youdub.transcribe.
     node_types = build_node_types(settings, rm)
     transcribe_nodes = [n for n in node_types if n["type"] == "youdub.transcribe"]
-    assert {n["providerId"] for n in transcribe_nodes} == {"whisper", "qwen_asr"}
+    assert {n["providerId"] for n in transcribe_nodes} == {"whisper", "qwen_asr", "sensevoice"}
     qwen_node = next(n for n in transcribe_nodes if n["providerId"] == "qwen_asr")
     assert qwen_node["provider"]["available"] is False
     assert "mps" in qwen_node["provider"]["models"][0]["devices"]

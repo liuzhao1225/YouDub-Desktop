@@ -14,6 +14,8 @@ _LANG_LABELS: dict[str, Any] = {
     "zh": "中文",
     "en": "English",
     "ja": "日本語",
+    "yue": "粵語",
+    "ko": "한국어",
     "auto": {"default": "Auto-detect", "translations": {"zh": "自动识别", "ja": "自動検出"}},
     "none": {"default": "Do not download", "translations": {"zh": "不下载", "ja": "ダウンロードしない"}},
 }
@@ -54,7 +56,7 @@ def _transcribe_node_def(
     models: list[dict[str, Any]],
     source_language_order: tuple[str, ...],
 ) -> dict[str, Any]:
-    return {
+    node = {
         "type": "youdub.transcribe",
         "version": "1.0.0",
         "label": _lt("Transcribe Speech", zh="语音识别", ja="音声認識"),
@@ -117,6 +119,9 @@ def _transcribe_node_def(
         "ui": {"quickFields": ["sourceLanguage"]},
         "corrections": {"outputPorts": ["transcript"], "schemaIds": ["youdub.transcript/v1"]},
     }
+    if provider_id == "sensevoice":
+        del node["configSchema"]["properties"]["initialPrompt"]
+    return node
 
 
 def _download_node(
@@ -185,6 +190,7 @@ def build_node_types(settings: SettingsStore, resources: ResourceManager) -> lis
     whisper_devices = _resolve_model_devices(resources, allow_mps=False)
     installed_whisper = set(resources.installed_whisper_variants())
     installed_qwen_asr = set(resources.installed_qwen_asr_variants())
+    sensevoice_ready = resources.is_model_ready("sensevoice")
     voxcpm_torch_ready = resources.is_model_ready("voxcpm")
     mlx_device_available = any(
         d.get("id") == "mlx" and d.get("available") for d in resources.detect_compute_devices()
@@ -607,6 +613,20 @@ def build_node_types(settings: SettingsStore, resources: ResourceManager) -> lis
             available=bool(installed_qwen_asr),
             models=qwen_asr_models,
             source_language_order=("auto", "zh", "en", "ja"),
+        ),
+        _transcribe_node_def(
+            provider_id="sensevoice",
+            provider_label=_lt("SenseVoice (FunASR)", zh="SenseVoice 本地识别", ja="SenseVoice 音声認識"),
+            available=sensevoice_ready,
+            models=[{
+                "id": "SenseVoiceSmall-int8",
+                "name": "SenseVoice Small INT8 (CPU)",
+                "available": sensevoice_ready,
+                **({} if sensevoice_ready else {"unavailableReason": "Download SenseVoice Small in Settings."}),
+                "devices": ["cpu"],
+                "source_languages": ["auto", "zh", "yue", "en", "ja", "ko"],
+            }],
+            source_language_order=("auto", "zh", "yue", "en", "ja", "ko"),
         ),
         *translation_nodes,
         *cover_nodes,
