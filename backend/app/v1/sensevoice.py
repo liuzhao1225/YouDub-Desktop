@@ -11,8 +11,6 @@ from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
-import numpy as np
-
 from ..config import ffmpeg_binary
 from ..paths import data_directory
 from .audio import audio_info

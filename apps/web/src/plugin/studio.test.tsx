@@ -124,8 +124,12 @@ it('describes local ASR models and submits the selected SenseVoice model with an
   expect(screen.getByRole('menuitem', { name: /tiny/ })).toHaveAttribute('title', '最小最快，适合测试')
   expect(screen.getByRole('menuitem', { name: /Qwen3-ASR-0.6B/ })).toHaveAttribute('title', '轻量快速，中文与中英混合表现优秀（推荐）')
   expect(screen.getByRole('menuitem', { name: /custom-asr/ })).not.toHaveAttribute('title')
-  await user.click(screen.getByRole('menuitem', { name: /SenseVoice Small INT8/ }))
+  const senseVoiceHint = '离线 CPU 识别 · 普通话、粤语、英语、日语和韩语'
+  const senseVoice = screen.getByRole('menuitem', { name: /SenseVoice Small INT8/ })
+  expect(senseVoice).toHaveAttribute('title', senseVoiceHint)
+  await user.click(senseVoice)
   expect(trigger).toHaveTextContent('SenseVoiceSmall-int8')
+  expect(trigger).toHaveAttribute('title', senseVoiceHint)
 
   const input = screen.getByLabelText('视频 *')
   fireEvent.drop(input.parentElement!, { dataTransfer: { files: [new File(['video'], 'speech.mp4', { type: 'video/mp4' })] } })

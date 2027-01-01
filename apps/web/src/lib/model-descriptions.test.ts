@@ -4,7 +4,7 @@ import en from '@/locales/en.json'
 import zh from '@/locales/zh.json'
 import ja from '@/locales/ja.json'
 
-const MODEL_IDS = ['large-v3-turbo', 'large-v3', 'medium', 'small', 'tiny', 'Qwen3-ASR-0.6B-hf', 'Qwen3-ASR-1.7B-hf']
+const MODEL_IDS = ['large-v3-turbo', 'large-v3', 'medium', 'small', 'tiny', 'Qwen3-ASR-0.6B-hf', 'Qwen3-ASR-1.7B-hf', 'SenseVoiceSmall-int8']
 
 it('maps every local ASR model id to a description key present in all locales', () => {
   expect(Object.keys(LOCAL_ASR_MODEL_DESC_KEYS).sort()).toEqual([...MODEL_IDS].sort())
