@@ -101,6 +101,12 @@ First startup prepares the base runtime. Models and inference dependencies are p
 2. Import a video in the workspace, choose a workflow and adjust its node options, then prepare the required resources and create a task.
 3. In the task library, follow progress and play or download the result.
 
+### Transcribe offline on CPU
+
+Download **SenseVoice Small** in Settings, then select **SenseVoice Small INT8 (CPU)** in the transcription node. The three model files total about 240 MB. This optional recognizer runs locally with sherpa-onnx and requires no PyTorch installation or transcription server. Translation and dubbing still use their configured providers.
+
+Choose automatic language detection for Mandarin, Cantonese, English, Japanese or Korean. Speech pauses split long recordings. Word boundaries are estimated from token onsets. Check timing in the review step, especially for fast speech or language switches. SenseVoice ignores recognition prompts.
+
 ## Community
 
 QQ group: `618246010`

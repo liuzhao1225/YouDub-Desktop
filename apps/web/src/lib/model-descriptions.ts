@@ -2,10 +2,11 @@ import type { MessageKey } from '@/locales'
 
 /**
  * Single source of truth for the short, localized description of each local
- * ASR model (Whisper variants and Qwen3-ASR). Resources page, Workbench quick
- * selector and Workflow node settings all read from here.
+ * ASR model. The Resources page, Workbench quick selector and Workflow node
+ * settings all read from here.
  */
 export const LOCAL_ASR_MODEL_DESC_KEYS: Readonly<Record<string, MessageKey>> = {
+  'SenseVoiceSmall-int8': 'setup.sensevoice',
   'large-v3-turbo': 'settings.resources.whisper.desc.large-v3-turbo',
   'large-v3': 'settings.resources.whisper.desc.large-v3',
   medium: 'settings.resources.whisper.desc.medium',

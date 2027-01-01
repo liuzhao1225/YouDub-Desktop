@@ -443,6 +443,7 @@
     "setup.voxcpm": "Voice cloning",
     "setup.demucs": "Vocal separation",
     "setup.qwen": "Subtitle alignment",
+    "setup.sensevoice": "Offline speech recognition on CPU · Chinese, Cantonese, English, Japanese and Korean",
     "setup.qwen_asr": "Chinese & multilingual ASR",
     "setup.logs": "Diagnostic logs",
     "setup.copyFailed": "Copy failed: {error}. Select and copy the logs below.",

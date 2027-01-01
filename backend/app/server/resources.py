@@ -1280,7 +1280,7 @@ class ResourceManager:
                 **({"reason": " ".join(reasons)} if reasons else {}),
             }
 
-        if provider_id in {"whisper", "voxcpm", "voxcpm_mlx", "demucs", "qwen", "qwen_forced_aligner", "qwen_asr"}:
+        if provider_id in {"whisper", "voxcpm", "voxcpm_mlx", "demucs", "qwen", "qwen_forced_aligner", "qwen_asr", "sensevoice"}:
             base_id = "qwen" if provider_id in {"qwen", "qwen_forced_aligner"} else provider_id
             ff, fp = self.resolve_ffmpeg()
             req_key = "qwen_forced_aligner" if base_id == "qwen" else base_id
@@ -1771,7 +1771,11 @@ class ResourceManager:
         full = not targets or "all" in names or ("dependencies" in names and not selected)
         if full:
             selected = {pid for pid, provider in providers.items() if not provider.get("optional")}
-        if full or any("model" in providers[pid] for pid in selected):
+        model_providers = {pid for pid in selected if "model" in providers[pid]}
+        if not full and model_providers == {"sensevoice"} and "acceleration" not in names:
+            # Media and download prerequisites can accompany the CPU recognizer on first use.
+            groups = {"base"}
+        elif full or model_providers:
             groups = {"acceleration", "base", "media", "download"}
         else:
             groups = names & {"acceleration"}

@@ -52,9 +52,10 @@ def _base_task_config(spec: dict[str, Any]) -> TaskConfig:
     output_mode = "both" if (has_dubbing and has_subtitles) else "dubbing" if has_dubbing else "subtitles"
 
     asr_adapter = str(provider.get("id") or "whisper") if operation == "speech.transcribe/v1" else "whisper"
-    if asr_adapter not in {"whisper", "qwen_asr"}:
+    asr_models = {"whisper": "tiny", "qwen_asr": "Qwen3-ASR-0.6B-hf", "sensevoice": "SenseVoiceSmall-int8"}
+    if asr_adapter not in asr_models:
         asr_adapter = "whisper"
-    default_asr_model = "Qwen3-ASR-0.6B-hf" if asr_adapter == "qwen_asr" else "tiny"
+    default_asr_model = asr_models[asr_adapter]
     asr_model = str(provider.get("model") or default_asr_model) if operation == "speech.transcribe/v1" else "tiny"
     keep_bg = bool(cfg.get("keepBackground", True)) if has_dubbing else False
     voice_cfg = cfg.get("voice") if isinstance(cfg.get("voice"), dict) else {"mode": "source_clone"}
@@ -64,7 +65,7 @@ def _base_task_config(spec: dict[str, Any]) -> TaskConfig:
     requested = provider.get("device")
     asr_device = (
         _resolve_device(requested, allow_mps=(asr_adapter == "qwen_asr"))
-        if operation == "speech.transcribe/v1"
+        if operation == "speech.transcribe/v1" and asr_adapter != "sensevoice"
         else "cpu"
     )
     tts_device = "cpu"

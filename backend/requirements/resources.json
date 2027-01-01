@@ -4,6 +4,7 @@
     "base": { "modules": { "dotenv": "python-dotenv", "pydantic": "pydantic", "packaging": "packaging", "sentencex": "sentencex" } },
     "media": { "modules": { "soundfile": "soundfile", "numpy": "numpy" } },
     "download": { "modules": { "yt_dlp": "yt-dlp" } },
+    "sensevoice": { "modules": { "sherpa_onnx": "sherpa-onnx" } },
     "whisper": { "accelerated": true, "modules": { "torch": "torch", "torchaudio": "torchaudio", "whisper": "openai-whisper" } },
     "voxcpm": { "accelerated": true, "modules": { "torch": "torch", "torchaudio": "torchaudio", "torchcodec": "torchcodec", "voxcpm": "voxcpm", "transformers": "transformers", "librosa": "librosa", "einops": "einops", "huggingface_hub": "huggingface-hub", "safetensors": "safetensors", "tqdm": "tqdm" } },
     "voxcpm_mlx": { "modules": { "mlx": "mlx", "mlx_audio": "mlx-audio" } },
@@ -18,6 +19,7 @@
     "voxcpm_mlx": { "dependencyGroups": ["media", "voxcpm_mlx"], "optional": true, "model": { "id": "VoxCPM2-8bit", "downloadId": "voxcpm_mlx" } },
     "demucs": { "dependencyGroups": ["media", "demucs"], "model": { "id": "htdemucs", "downloadId": "demucs" } },
     "qwen_forced_aligner": { "dependencyGroups": ["media", "qwen_forced_aligner"], "model": { "id": "Qwen3-ForcedAligner-0.6B-hf", "downloadId": "qwen" } },
+    "sensevoice": { "dependencyGroups": ["media", "sensevoice"], "optional": true, "model": { "id": "SenseVoiceSmall-int8", "downloadId": "sensevoice" } },
     "qwen_asr": { "dependencyGroups": ["media", "qwen_forced_aligner"], "optional": true, "model": { "id": "Qwen3-ASR-0.6B-hf", "downloadId": "qwen_asr:Qwen3-ASR-0.6B-hf" } }
   }
 }

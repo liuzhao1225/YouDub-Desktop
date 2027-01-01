@@ -444,6 +444,7 @@
     "setup.voxcpm": "声音克隆",
     "setup.demucs": "人声分离",
     "setup.qwen": "字幕对齐",
+    "setup.sensevoice": "离线 CPU 识别 · 普通话、粤语、英语、日语和韩语",
     "setup.qwen_asr": "中文与多语种语音识别",
     "setup.logs": "诊断日志",
     "setup.copyFailed": "复制失败：{error}。请在下方日志中全选并复制。",
